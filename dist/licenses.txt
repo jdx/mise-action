@@ -885,7 +885,7 @@ Author: Amit Gupta (https://solothought.com)
 ---
 
 Name: xml-naming
-Version: 0.3.0
+Version: 0.3.1
 License: MIT
 Private: false
 Description: Validates XML name productions — Name, NCName, QName, NMToken, NMTokens — for XML 1.0 and 1.1
@@ -3386,7 +3386,7 @@ USE OR PERFORMANCE OF THIS SOFTWARE.
 ---
 
 Name: lru-cache
-Version: 11.5.3
+Version: 11.5.4
 License: BlueOak-1.0.0
 Private: false
 Description: A cache object that deletes the least-recently-used items.
@@ -3714,7 +3714,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ---
 
 Name: ip-address
-Version: 10.7.6
+Version: 10.7.7
 License: MIT
 Private: false
 Description: A library for parsing IPv4 and IPv6 IP addresses in node and the browser.
