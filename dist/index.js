@@ -142054,6 +142054,47 @@ function workspaceDataDir(env, platform) {
     return path$2.win32.join(root, 'mise');
 }
 
+/**
+ * Parses a mise version such as `2026.12.0` or `v2026.12.0` into its numeric
+ * parts. Returns undefined for anything else, including prereleases.
+ */
+function parseMiseVersion(version) {
+    const match = version.trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+    if (!match)
+        return undefined;
+    return match.slice(1).map(Number);
+}
+/**
+ * Validates the `min_version` input and returns it without a leading `v`, or
+ * an empty string when it is unset.
+ */
+function parseMinVersion(input) {
+    const trimmed = input.trim();
+    if (!trimmed)
+        return '';
+    if (!parseMiseVersion(trimmed)) {
+        throw new Error(`min_version must be a mise version such as 2026.12.0, got: ${input}`);
+    }
+    return trimmed.replace(/^v/, '');
+}
+/**
+ * Whether `version` is older than `minVersion`. A version that can't be parsed
+ * counts as older, so an unknown cached binary is replaced.
+ */
+function isOlderThan(version, minVersion) {
+    const min = parseMiseVersion(minVersion);
+    if (!min)
+        return false;
+    const actual = parseMiseVersion(version);
+    if (!actual)
+        return true;
+    for (let i = 0; i < min.length; i++) {
+        if (actual[i] !== min[i])
+            return actual[i] < min[i];
+    }
+    return false;
+}
+
 // Default cache key template
 const DEFAULT_CACHE_KEY_TEMPLATE = '{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if mise_env}}-{{mise_env}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if bootstrap_hash}}-{{bootstrap_hash}}{{/if}}{{#if plugins_hash}}-{{plugins_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-{{#if file_hash}}{{file_hash}}{{else}}no-config{{/if}}';
 const ROOT_MISE_LOCK_FILE_PATTERNS = [/^\.?mise(?:\.[^.]+)?\.lock$/];
@@ -142103,8 +142144,9 @@ async function run() {
         const version = getInput('version');
         const minimumReleaseAge = getInput('minimum_release_age');
         const autoUpdate = getBooleanInput('auto_update');
+        const minVersion = parseMinVersion(getInput('min_version'));
         const fetchFromGitHub = getBooleanInput('fetch_from_github');
-        await setupMise(version, fetchFromGitHub, minimumReleaseAge, autoUpdate);
+        await setupMise(version, fetchFromGitHub, minimumReleaseAge, autoUpdate, minVersion);
         await setEnvVars();
         addMiseToPath();
         if (getBooleanInput('reshim')) {
@@ -142432,7 +142474,7 @@ async function restoreMiseCache() {
     }
     return cacheKeyToSave(primaryKey, cacheKey);
 }
-async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '', autoUpdate = false) {
+async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '', autoUpdate = false, minVersion = '') {
     const miseBinDir = path$2.join(miseDir(), 'bin');
     const miseBinPath = path$2.join(miseBinDir, process.platform === 'win32' ? 'mise.exe' : 'mise');
     const miseShimPath = path$2.join(miseBinDir, 'mise-shim.exe');
@@ -142444,6 +142486,20 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
         // Validate even when a cached binary means no release is resolved.
         minimumReleaseAgeCutoff(minimumReleaseAge);
     }
+    if (version && minVersion && isOlderThan(cleanVersion(version), minVersion)) {
+        throw new Error(`version ${version} is older than min_version ${minVersion}`);
+    }
+    // The newest release allowed by `minimum_release_age`, raised to
+    // `min_version` when that release is older. `min_version` wins over the age
+    // policy because it names a release the workflow knows it needs.
+    const resolveLatest = async () => {
+        const latest = cleanVersion(await latestMiseVersion(useMinimumReleaseAge ? minimumReleaseAge : undefined));
+        if (minVersion && isOlderThan(latest, minVersion)) {
+            info(`Using mise@${minVersion} because the selected mise@${latest} is older than min_version`);
+            return minVersion;
+        }
+        return latest;
+    };
     const versionFile = path$2.join(miseBinDir, 'mise-version');
     // Read before a binary-cache restore can overwrite the record.
     const originalRecordedVersion = readRecordedMiseVersion(versionFile);
@@ -142471,8 +142527,32 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
         await restoreMiseBinCache(binCacheKey, binCacheFiles);
     };
     if (!resolvedVersion && autoUpdate) {
-        resolvedVersion = cleanVersion(await latestMiseVersion(useMinimumReleaseAge ? minimumReleaseAge : undefined));
+        resolvedVersion = await resolveLatest();
         await useBinCache(resolvedVersion);
+    }
+    // A cached mise older than `min_version` is updated like `auto_update` does.
+    // Caches without a record are resolved below, which applies the minimum.
+    const recordedBeforeMin = readRecordedMiseVersion(versionFile);
+    if (!resolvedVersion &&
+        minVersion &&
+        fs.existsSync(miseBinPath) &&
+        recordedBeforeMin &&
+        isOlderThan(recordedBeforeMin, minVersion)) {
+        info(`Cached mise@${recordedBeforeMin} is older than min_version ${minVersion}; updating`);
+        resolvedVersion = await resolveLatest();
+        await useBinCache(resolvedVersion);
+        // Without a binary cache hit the old binary is still in place. Remove it
+        // so it is replaced rather than reported as failing verification. If
+        // Windows holds it open, the in-use handling below takes over.
+        if (readRecordedMiseVersion(versionFile) !== resolvedVersion) {
+            try {
+                await fs.promises.rm(miseBinPath, { force: true });
+            }
+            catch (err) {
+                if (!isFileInUseError(err))
+                    throw err;
+            }
+        }
     }
     let needsInstall = !fs.existsSync(miseBinPath);
     if (!needsInstall) {
@@ -142489,7 +142569,7 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
         // release exists.
         let existingVersion = resolvedVersion || readRecordedMiseVersion(versionFile);
         if (!existingVersion) {
-            existingVersion = resolvedVersion = cleanVersion(await latestMiseVersion(useMinimumReleaseAge ? minimumReleaseAge : undefined));
+            existingVersion = resolvedVersion = await resolveLatest();
             await useBinCache(existingVersion);
         }
         let existingInUse = false;
@@ -142535,7 +142615,7 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
         }
     }
     if (needsInstall && !resolvedVersion) {
-        resolvedVersion = cleanVersion(await latestMiseVersion(useMinimumReleaseAge ? minimumReleaseAge : undefined));
+        resolvedVersion = await resolveLatest();
     }
     const rawAssetName = assetNameFor(resolvedVersion);
     const installedVersion = resolvedVersion;
