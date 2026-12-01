@@ -142592,7 +142592,11 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
                     if (!isFileInUseError(rmErr))
                         throw rmErr;
                     const recorded = version ? '' : originalRecordedVersion;
-                    if (recorded && recorded !== existingVersion) {
+                    // A binary below min_version is not an acceptable fallback; fail
+                    // with the in-use error below instead.
+                    if (recorded &&
+                        recorded !== existingVersion &&
+                        !(minVersion && isOlderThan(recorded, minVersion))) {
                         try {
                             await verifyExistingMiseAsset(miseBinPath, recorded, assetNameFor(recorded));
                             warning(`Could not update mise because ${miseBinPath} is in use (${errorMessage(rmErr)}); continuing with the verified existing mise@${recorded}`);

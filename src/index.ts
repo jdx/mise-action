@@ -646,7 +646,13 @@ async function setupMise(
           // long-running process still uses the action-managed mise.
           if (!isFileInUseError(rmErr)) throw rmErr
           const recorded = version ? '' : originalRecordedVersion
-          if (recorded && recorded !== existingVersion) {
+          // A binary below min_version is not an acceptable fallback; fail
+          // with the in-use error below instead.
+          if (
+            recorded &&
+            recorded !== existingVersion &&
+            !(minVersion && isOlderThan(recorded, minVersion))
+          ) {
             try {
               await verifyExistingMiseAsset(
                 miseBinPath,
