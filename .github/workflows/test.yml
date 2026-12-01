@@ -246,7 +246,8 @@ jobs:
       - name: Check min_version replaced the older release
         shell: bash
         run: |
-          actual=$("$RUNNER_TEMP/mise-age-2024/bin/mise" version --json | jq -r '.version | split(" ")[0]')
+          # mise 2024.10.0 has no `mise version --json`.
+          actual=$("$RUNNER_TEMP/mise-age-2024/bin/mise" --version | cut -d' ' -f1)
           test "$actual" = 2024.10.0
       - name: Reject a version older than min_version
         id: version-below-min
