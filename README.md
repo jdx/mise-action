@@ -76,6 +76,10 @@ A cached mise older than `min_version` is replaced with the newest release that
 older. A cached mise at or above `min_version` is kept as before. Setting
 `version` to a release older than `min_version` fails the step.
 
+This also lets one release through `minimum_release_age` early. If mise
+2026.12.0 shipped an hour ago, `min_version: 2026.12.0` installs it now, and
+releases after it still wait out the age as usual.
+
 ## Minimum Release Age
 
 By default, the action installs the newest stable mise release that is at least
