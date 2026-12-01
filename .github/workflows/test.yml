@@ -25,6 +25,7 @@ jobs:
       - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           cache: false
+          minimum_release_age: 0s
       - run: aube install
       - run: aubr all
   test: # make sure the action works on a clean machine without building
@@ -640,6 +641,7 @@ jobs:
       - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           cache: false
+          minimum_release_age: 0s
 
       - name: Install Dependencies
         id: aube-ci
@@ -680,6 +682,7 @@ jobs:
       - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           cache: false
+          minimum_release_age: 0s
 
       - name: Install Dependencies
         id: install
@@ -784,6 +787,7 @@ jobs:
       - uses: jdx/mise-action@90f833d396d0cc3674b631d2d225e306476c303a # v5.2.10
         with:
           cache: false
+          minimum_release_age: 0s
       # Online checks run in CI only; locally: JACTIONLINT_ONLINE=1 hk check --all
       - run: mise x hk -- hk check --all
         env:
