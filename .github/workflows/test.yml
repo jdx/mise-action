@@ -234,35 +234,6 @@ jobs:
           install: false
           minimum_release_age: 2024-09-06
           mise_dir: ${{ runner.temp }}/mise-age-2024
-      - name: Raise the cached 2024 mise to min_version
-        uses: $/
-        with:
-          cache: false
-          env: false
-          install: false
-          minimum_release_age: 2024-09-06
-          min_version: 2024.10.0
-          mise_dir: ${{ runner.temp }}/mise-age-2024
-      - name: Check min_version replaced the older release
-        shell: bash
-        run: |
-          # mise 2024.10.0 has no `mise version --json`.
-          actual=$("$RUNNER_TEMP/mise-age-2024/bin/mise" --version | cut -d' ' -f1)
-          test "$actual" = 2024.10.0
-      - name: Reject a version older than min_version
-        id: version-below-min
-        uses: $/
-        continue-on-error: true
-        with:
-          cache: false
-          env: false
-          install: false
-          version: 2024.9.6
-          min_version: 2024.10.0
-          mise_dir: ${{ runner.temp }}/mise-below-min
-      - name: Check version below min_version rejection
-        if: steps.version-below-min.outcome != 'failure'
-        run: exit 1
       - name: Install the latest mise release
         uses: $/
         with:
@@ -297,6 +268,90 @@ jobs:
             "map(select(.draft == false and .prerelease == false and ((.published_at // .created_at) | fromdateiso8601) <= $cutoff)) | max_by(.tag_name | ltrimstr(\"v\") | split(\".\") | map(tonumber)).tag_name" | sed 's/^v//')
           actual=$(mise version --json | jq -r '.version | split(" ")[0]')
           test "$actual" = "$expected"
+
+  min_version:
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    env:
+      # 2026.10.x is older than min_version, so min_version itself is installed.
+      MIN_VERSION_AGE: 2026-10-10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install mise 2026.10.0
+        uses: $/
+        with:
+          cache: false
+          env: false
+          install: false
+          mise_dir: ${{ runner.temp }}/mise-min-version
+          version: 2026.10.0
+      - name: Raise it to min_version and cache the new binary
+        uses: $/
+        with:
+          cache_key: mise-min-version-${{ github.run_id }}-${{ github.run_attempt }}-first
+          env: false
+          install: false
+          minimum_release_age: ${{ env.MIN_VERSION_AGE }}
+          min_version: 2026.11.0
+          mise_dir: ${{ runner.temp }}/mise-min-version
+      - name: Check min_version replaced the older release
+        shell: bash
+        run: test "$("$RUNNER_TEMP/mise-min-version/bin/mise" version --json | jq -r '.version | split(" ")[0]')" = 2026.11.0
+      - name: Install mise 2026.10.0 again
+        uses: $/
+        with:
+          cache: false
+          env: false
+          install: false
+          mise_dir: ${{ runner.temp }}/mise-min-version
+          version: 2026.10.0
+      - name: Block mise release downloads
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/no-mise-download-bin"
+          real_curl=$(command -v curl)
+          cat > "$RUNNER_TEMP/no-mise-download-bin/curl" <<EOF
+          #!/usr/bin/env bash
+          for arg in "\$@"; do
+            case "\$arg" in
+              *github.com/jdx/mise/releases/download/*)
+                echo "unexpected mise download: \$arg" >&2
+                exit 1
+                ;;
+            esac
+          done
+          exec "$real_curl" "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/no-mise-download-bin/curl"
+          echo "$RUNNER_TEMP/no-mise-download-bin" >> "$GITHUB_PATH"
+      - name: Raise it again from the binary cache
+        uses: $/
+        with:
+          cache_key: mise-min-version-${{ github.run_id }}-${{ github.run_attempt }}-second
+          env: false
+          install: false
+          minimum_release_age: ${{ env.MIN_VERSION_AGE }}
+          min_version: 2026.11.0
+          mise_dir: ${{ runner.temp }}/mise-min-version
+      - name: Check the cached binary was restored
+        shell: bash
+        run: test "$("$RUNNER_TEMP/mise-min-version/bin/mise" version --json | jq -r '.version | split(" ")[0]')" = 2026.11.0
+      - name: Reject a version older than min_version
+        id: version-below-min
+        uses: $/
+        continue-on-error: true
+        with:
+          cache: false
+          env: false
+          install: false
+          version: 2026.10.0
+          min_version: 2026.11.0
+          mise_dir: ${{ runner.temp }}/mise-below-min
+      - name: Check version below min_version rejection
+        if: steps.version-below-min.outcome != 'failure'
+        run: exit 1
 
   checksum_failure:
     timeout-minutes: 10
@@ -745,6 +800,7 @@ jobs:
       - path_opt_out
       - specific_version
       - minimum_release_age
+      - min_version
       - checksum_failure
       - cached_version_change
       - pre_minisign_cached
