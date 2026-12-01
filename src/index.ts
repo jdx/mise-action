@@ -674,8 +674,7 @@ async function setupMise(
           if (!existingInUse) {
             // Pinning the installed version only helps when it meets min_version.
             const pinAdvice =
-              minVersion &&
-              (!recorded || isOlderThan(recorded, minVersion))
+              minVersion && (!recorded || isOlderThan(recorded, minVersion))
                 ? ''
                 : ', or set `version` to the installed mise version'
             throw new Error(
