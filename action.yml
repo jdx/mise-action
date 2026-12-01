@@ -12,6 +12,11 @@ inputs:
     required: false
     default: "false"
     description: When `version` is unset, reinstall a cached mise if a newer release is available. By default a cached mise is kept until the cache key changes.
+  min_version:
+    required: false
+    description: |
+      When version is not specified, the oldest mise to accept, such as 2026.12.0. A cached mise older than this is updated, and this version is installed if the newest release allowed by minimum_release_age is older.
+      Fails if version is set to an older release.
   minimum_release_age:
     required: false
     default: "24h"

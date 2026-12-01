@@ -62,6 +62,24 @@ newer release is available, set `auto_update: true`. The updated binary is cache
 separately by version, so mise is downloaded once per release rather than on every
 run. Pinning `version` remains the way to upgrade deliberately.
 
+To keep following the cache but rule out releases you know are broken for your
+workflow, set `min_version`:
+
+```yaml
+- uses: jdx/mise-action@v5
+  with:
+    min_version: 2026.12.0
+```
+
+A cached mise older than `min_version` is replaced with the newest release that
+`minimum_release_age` allows, or with `min_version` itself when that release is
+older. A cached mise at or above `min_version` is kept as before. Setting
+`version` to a release older than `min_version` fails the step.
+
+This also lets one release through `minimum_release_age` early. If mise
+2026.12.0 shipped an hour ago, `min_version: 2026.12.0` installs it now, and
+releases after it still wait out the age as usual.
+
 ## Minimum Release Age
 
 By default, the action installs the newest stable mise release that is at least

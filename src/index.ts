@@ -37,6 +37,7 @@ import { buildInstallCommand } from './install-args.js'
 import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
 import { misePathDirs } from './mise-path.js'
 import { workspaceDataDir } from './data-dir.js'
+import { isOlderThan, parseMinVersion } from './min-version.js'
 
 // Default cache key template
 const DEFAULT_CACHE_KEY_TEMPLATE =
@@ -94,8 +95,15 @@ async function run(): Promise<void> {
     const version = core.getInput('version')
     const minimumReleaseAge = core.getInput('minimum_release_age')
     const autoUpdate = core.getBooleanInput('auto_update')
+    const minVersion = parseMinVersion(core.getInput('min_version'))
     const fetchFromGitHub = core.getBooleanInput('fetch_from_github')
-    await setupMise(version, fetchFromGitHub, minimumReleaseAge, autoUpdate)
+    await setupMise(
+      version,
+      fetchFromGitHub,
+      minimumReleaseAge,
+      autoUpdate,
+      minVersion
+    )
     await setEnvVars()
     addMiseToPath()
     if (core.getBooleanInput('reshim')) {
@@ -500,7 +508,8 @@ async function setupMise(
   version: string,
   fetchFromGitHub = false,
   minimumReleaseAge = '',
-  autoUpdate = false
+  autoUpdate = false,
+  minVersion = ''
 ): Promise<void> {
   const miseBinDir = path.join(miseDir(), 'bin')
   const miseBinPath = path.join(
@@ -517,6 +526,28 @@ async function setupMise(
   if (useMinimumReleaseAge) {
     // Validate even when a cached binary means no release is resolved.
     minimumReleaseAgeCutoff(minimumReleaseAge)
+  }
+  if (version && minVersion && isOlderThan(cleanVersion(version), minVersion)) {
+    throw new Error(
+      `version ${version} is older than min_version ${minVersion}`
+    )
+  }
+  // The newest release allowed by `minimum_release_age`, raised to
+  // `min_version` when that release is older. `min_version` wins over the age
+  // policy because it names a release the workflow knows it needs.
+  const resolveLatest = async (): Promise<string> => {
+    const latest = cleanVersion(
+      await latestMiseVersion(
+        useMinimumReleaseAge ? minimumReleaseAge : undefined
+      )
+    )
+    if (minVersion && isOlderThan(latest, minVersion)) {
+      core.info(
+        `Using mise@${minVersion} because the selected mise@${latest} is older than min_version`
+      )
+      return minVersion
+    }
+    return latest
   }
   const versionFile = path.join(miseBinDir, 'mise-version')
   // Read before a binary-cache restore can overwrite the record.
@@ -545,12 +576,34 @@ async function setupMise(
     await restoreMiseBinCache(binCacheKey, binCacheFiles)
   }
   if (!resolvedVersion && autoUpdate) {
-    resolvedVersion = cleanVersion(
-      await latestMiseVersion(
-        useMinimumReleaseAge ? minimumReleaseAge : undefined
-      )
-    )
+    resolvedVersion = await resolveLatest()
     await useBinCache(resolvedVersion)
+  }
+  // A cached mise older than `min_version` is updated like `auto_update` does.
+  // Caches without a record are resolved below, which applies the minimum.
+  const recordedBeforeMin = readRecordedMiseVersion(versionFile)
+  if (
+    !resolvedVersion &&
+    minVersion &&
+    fs.existsSync(miseBinPath) &&
+    recordedBeforeMin &&
+    isOlderThan(recordedBeforeMin, minVersion)
+  ) {
+    core.info(
+      `Cached mise@${recordedBeforeMin} is older than min_version ${minVersion}; updating`
+    )
+    resolvedVersion = await resolveLatest()
+    await useBinCache(resolvedVersion)
+    // Without a binary cache hit the old binary is still in place. Remove it
+    // so it is replaced rather than reported as failing verification. If
+    // Windows holds it open, the in-use handling below takes over.
+    if (readRecordedMiseVersion(versionFile) !== resolvedVersion) {
+      try {
+        await fs.promises.rm(miseBinPath, { force: true })
+      } catch (err) {
+        if (!isFileInUseError(err)) throw err
+      }
+    }
   }
   let needsInstall = !fs.existsSync(miseBinPath)
   if (!needsInstall) {
@@ -568,11 +621,7 @@ async function setupMise(
     let existingVersion =
       resolvedVersion || readRecordedMiseVersion(versionFile)
     if (!existingVersion) {
-      existingVersion = resolvedVersion = cleanVersion(
-        await latestMiseVersion(
-          useMinimumReleaseAge ? minimumReleaseAge : undefined
-        )
-      )
+      existingVersion = resolvedVersion = await resolveLatest()
       await useBinCache(existingVersion)
     }
     let existingInUse = false
@@ -597,7 +646,13 @@ async function setupMise(
           // long-running process still uses the action-managed mise.
           if (!isFileInUseError(rmErr)) throw rmErr
           const recorded = version ? '' : originalRecordedVersion
-          if (recorded && recorded !== existingVersion) {
+          // A binary below min_version is not an acceptable fallback; fail
+          // with the in-use error below instead.
+          if (
+            recorded &&
+            recorded !== existingVersion &&
+            !(minVersion && isOlderThan(recorded, minVersion))
+          ) {
             try {
               await verifyExistingMiseAsset(
                 miseBinPath,
@@ -617,8 +672,13 @@ async function setupMise(
             }
           }
           if (!existingInUse) {
+            // Pinning the installed version only helps when it meets min_version.
+            const pinAdvice =
+              minVersion && (!recorded || isOlderThan(recorded, minVersion))
+                ? ''
+                : ', or set `version` to the installed mise version'
             throw new Error(
-              `Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}). Stop the process using it and rerun, or set \`version\` to the installed mise version.`,
+              `Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}). Stop the process using it and rerun${pinAdvice}.`,
               { cause: rmErr }
             )
           }
@@ -628,11 +688,7 @@ async function setupMise(
     }
   }
   if (needsInstall && !resolvedVersion) {
-    resolvedVersion = cleanVersion(
-      await latestMiseVersion(
-        useMinimumReleaseAge ? minimumReleaseAge : undefined
-      )
-    )
+    resolvedVersion = await resolveLatest()
   }
   const rawAssetName = assetNameFor(resolvedVersion)
   const installedVersion = resolvedVersion
