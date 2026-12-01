@@ -672,8 +672,14 @@ async function setupMise(
             }
           }
           if (!existingInUse) {
+            // Pinning the installed version only helps when it meets min_version.
+            const pinAdvice =
+              minVersion &&
+              (!recorded || isOlderThan(recorded, minVersion))
+                ? ''
+                : ', or set `version` to the installed mise version'
             throw new Error(
-              `Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}). Stop the process using it and rerun, or set \`version\` to the installed mise version.`,
+              `Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}). Stop the process using it and rerun${pinAdvice}.`,
               { cause: rmErr }
             )
           }
