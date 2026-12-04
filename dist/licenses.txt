@@ -233,7 +233,7 @@ SOFTWARE.
 ---
 
 Name: brace-expansion
-Version: 5.1.0
+Version: 5.1.2
 License: MIT
 Private: false
 Description: Brace expansion as known from sh/bash
@@ -2338,7 +2338,7 @@ License Text:
 ---
 
 Name: @sigstore/sign
-Version: 5.1.0
+Version: 5.1.1
 License: Apache-2.0
 Private: false
 Description: Sigstore signing library
@@ -3483,7 +3483,7 @@ IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ---
 
 Name: glob
-Version: 14.0.6
+Version: 14.0.7
 License: BlueOak-1.0.0
 Private: false
 Description: the most correct and second fastest glob implementation in JavaScript
@@ -3801,7 +3801,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ---
 
 Name: @sigstore/tuf
-Version: 5.0.1
+Version: 5.0.2
 License: Apache-2.0
 Private: false
 Description: Client for the Sigstore TUF repository
