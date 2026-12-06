@@ -112,6 +112,10 @@ async function run(): Promise<void> {
     }
     await testMise()
     await miseInstallPlugins()
+    // Before install, since bootstrap can run tasks that read the cache.
+    if (core.getBooleanInput('cache') && core.getBooleanInput('cache_tasks')) {
+      await restoreTaskCache()
+    }
     if (core.getBooleanInput('install')) {
       if (core.getBooleanInput('bootstrap')) {
         await miseBootstrap()
@@ -127,9 +131,6 @@ async function run(): Promise<void> {
           await saveCache(cacheKey)
         }
       }
-    }
-    if (core.getBooleanInput('cache') && core.getBooleanInput('cache_tasks')) {
-      await restoreTaskCache()
     }
     await miseLs()
     await setToolVersionOutputs()
@@ -1705,13 +1706,15 @@ async function resolveTaskCacheDir(): Promise<string> {
 async function restoreTaskCache(): Promise<void> {
   await core.group('Restoring mise task cache', async () => {
     const dir = await resolveTaskCacheDir()
+    const custom = core.getInput('cache_tasks_key')
     const prefix = `${await processCacheKeyTemplate(
       '{{cache_key_prefix}}-tasks-{{platform}}'
-    )}`
+    )}${custom ? `-${custom}` : ''}`
     const { saveKey, restoreKeys } = taskCacheKeys(
       prefix,
       process.env.GITHUB_RUN_ID ?? '0',
-      process.env.GITHUB_RUN_ATTEMPT ?? '1'
+      process.env.GITHUB_RUN_ATTEMPT ?? '1',
+      crypto.randomBytes(4).toString('hex')
     )
     core.saveState('TASK_CACHE_DIR', dir)
     core.saveState('TASK_CACHE_KEY', saveKey)

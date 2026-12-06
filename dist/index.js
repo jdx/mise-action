@@ -142051,9 +142051,11 @@ function taskCacheDir(env, miseCacheDir) {
  * Keys for the task artifact cache. Entries are immutable, so each run saves
  * under a key of its own and later runs restore the newest one by prefix.
  */
-function taskCacheKeys(prefix, runId, runAttempt) {
+function taskCacheKeys(prefix, runId, runAttempt, unique) {
+    // `unique` keeps matrix jobs, which share a run id and attempt, from
+    // reserving the same key so that only one of them could save.
     return {
-        saveKey: `${prefix}-${runId}-${runAttempt}`,
+        saveKey: `${prefix}-${runId}-${runAttempt}-${unique}`,
         restoreKeys: [`${prefix}-`]
     };
 }
@@ -142194,6 +142196,10 @@ async function run() {
         }
         await testMise();
         await miseInstallPlugins();
+        // Before install, since bootstrap can run tasks that read the cache.
+        if (getBooleanInput('cache') && getBooleanInput('cache_tasks')) {
+            await restoreTaskCache();
+        }
         if (getBooleanInput('install')) {
             if (getBooleanInput('bootstrap')) {
                 await miseBootstrap();
@@ -142211,9 +142217,6 @@ async function run() {
                     await saveCache(cacheKey);
                 }
             }
-        }
-        if (getBooleanInput('cache') && getBooleanInput('cache_tasks')) {
-            await restoreTaskCache();
         }
         await miseLs();
         await setToolVersionOutputs();
@@ -143450,8 +143453,9 @@ async function resolveTaskCacheDir() {
 async function restoreTaskCache() {
     await group('Restoring mise task cache', async () => {
         const dir = await resolveTaskCacheDir();
-        const prefix = `${await processCacheKeyTemplate('{{cache_key_prefix}}-tasks-{{platform}}')}`;
-        const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1');
+        const custom = getInput('cache_tasks_key');
+        const prefix = `${await processCacheKeyTemplate('{{cache_key_prefix}}-tasks-{{platform}}')}${custom ? `-${custom}` : ''}`;
+        const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1', crypto$1.randomBytes(4).toString('hex'));
         saveState('TASK_CACHE_DIR', dir);
         saveState('TASK_CACHE_KEY', saveKey);
         const restored = await retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys));

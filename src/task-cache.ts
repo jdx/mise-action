@@ -19,10 +19,13 @@ export function taskCacheDir(
 export function taskCacheKeys(
   prefix: string,
   runId: string,
-  runAttempt: string
+  runAttempt: string,
+  unique: string
 ): { saveKey: string; restoreKeys: string[] } {
+  // `unique` keeps matrix jobs, which share a run id and attempt, from
+  // reserving the same key so that only one of them could save.
   return {
-    saveKey: `${prefix}-${runId}-${runAttempt}`,
+    saveKey: `${prefix}-${runId}-${runAttempt}-${unique}`,
     restoreKeys: [`${prefix}-`]
   }
 }

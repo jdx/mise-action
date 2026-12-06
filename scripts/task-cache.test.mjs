@@ -15,8 +15,8 @@ test('MISE_TASK_CACHE_DIR wins', () => {
 })
 
 test('saves under a per-run key and restores by prefix', () => {
-  assert.deepEqual(taskCacheKeys('mise-tasks-linux', '12', '2'), {
-    saveKey: 'mise-tasks-linux-12-2',
+  assert.deepEqual(taskCacheKeys('mise-tasks-linux', '12', '2', 'ab'), {
+    saveKey: 'mise-tasks-linux-12-2-ab',
     restoreKeys: ['mise-tasks-linux-']
   })
 })

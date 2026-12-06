@@ -90,6 +90,10 @@ inputs:
     required: false
     default: "false"
     description: "[experimental] Also restore and save mise's task artifact cache (MISE_TASK_CACHE_DIR, else the task-artifacts directory under mise's cache directory) when `cache` is true. It is restored after mise is installed and saved in the post step, after your tasks have run. mise still decides whether a cached entry applies. Task outputs and logs are stored, so don't enable it for tasks that write secrets."
+  cache_tasks_key:
+    required: false
+    default: ""
+    description: Added to the task cache key prefix, so jobs that should not share task artifacts (for example, matrix entries running different tasks) restore and save separately. Each job always saves under a key of its own.
   cache_tasks_save_on_pull_request:
     required: false
     default: "false"
