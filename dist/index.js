@@ -142040,6 +142040,40 @@ function misePathDirs(binDir, shimsDir, addShims) {
 }
 
 /**
+ * The directory mise keeps task artifacts in: `MISE_TASK_CACHE_DIR` when set,
+ * else `task-artifacts` under mise's cache directory. mise stores its entries
+ * in a versioned subdirectory of it, so the whole directory is cached.
+ */
+function taskCacheDir(env, miseCacheDir, cwd) {
+    // mise resolves a relative value from its working directory, and the cache
+    // calls would resolve it from the workspace root.
+    if (env.MISE_TASK_CACHE_DIR)
+        return path$2.resolve(cwd, env.MISE_TASK_CACHE_DIR);
+    return path$2.join(miseCacheDir, 'task-artifacts');
+}
+/**
+ * Keys for the task artifact cache. Entries are immutable, so each run saves
+ * under a key of its own and later runs restore the newest one by prefix.
+ */
+function taskCacheKeys(prefix, runId, runAttempt, unique) {
+    // `unique` keeps matrix jobs, which share a run id and attempt, from
+    // reserving the same key so that only one of them could save.
+    return {
+        saveKey: `${prefix}-${runId}-${runAttempt}-${unique}`,
+        restoreKeys: [`${prefix}-`]
+    };
+}
+/**
+ * Whether this run may save the task cache. Task outputs can hold anything a
+ * task wrote, so a pull request does not write a cache later runs restore.
+ */
+function maySaveTaskCache(eventName, saveOnPullRequest) {
+    if (saveOnPullRequest)
+        return true;
+    return !(eventName ?? '').startsWith('pull_request');
+}
+
+/**
  * The data directory to use on a GitHub-hosted Windows runner whose workspace
  * is not on the system drive, or undefined to keep mise's default.
  *
@@ -142166,6 +142200,10 @@ async function run() {
         }
         await testMise();
         await miseInstallPlugins();
+        // Before install, since bootstrap can run tasks that read the cache.
+        if (getBooleanInput('cache') && getBooleanInput('cache_tasks')) {
+            await restoreTaskCache();
+        }
         if (getBooleanInput('install')) {
             if (getBooleanInput('bootstrap')) {
                 await miseBootstrap();
@@ -143394,15 +143432,89 @@ const writeFile = async (p, body) => await group(`Writing ${p}`, async () => {
 /** Post step: save the cache deferred by `cache_save_post`. */
 async function post() {
     const cacheKey = getState('SAVE_CACHE_KEY');
-    if (!cacheKey)
-        return;
+    if (cacheKey) {
+        try {
+            await saveCache(cacheKey);
+        }
+        catch (err) {
+            // The job's work is done; a failed cache save should not fail it.
+            warning(`Failed to save mise cache: ${errorMessage(err)}`);
+        }
+    }
     try {
-        await saveCache(cacheKey);
+        await saveTaskCache();
     }
     catch (err) {
-        // The job's work is done; a failed cache save should not fail it.
-        warning(`Failed to save mise cache: ${errorMessage(err)}`);
+        warning(`Failed to save mise task cache: ${errorMessage(err)}`);
     }
+}
+async function resolveTaskCacheDir() {
+    const cwd = getCwd();
+    // Config `[env]` can set MISE_TASK_CACHE_DIR or MISE_CACHE_DIR; later steps
+    // get those values, so use them here too.
+    const env = { ...process.env };
+    const loaded = await getExecOutput(quotedMiseBin(), ['env', '--json'], {
+        cwd,
+        silent: true,
+        ignoreReturnCode: true
+    });
+    if (loaded.exitCode === 0) {
+        try {
+            const vars = JSON.parse(loaded.stdout);
+            for (const key of ['MISE_TASK_CACHE_DIR', 'MISE_CACHE_DIR']) {
+                if (typeof vars[key] === 'string')
+                    env[key] = vars[key];
+            }
+        }
+        catch {
+            // Fall back to the process environment.
+        }
+    }
+    const output = await getExecOutput(quotedMiseBin(), ['cache', 'path'], {
+        cwd,
+        env: env,
+        silent: true
+    });
+    return taskCacheDir(env, output.stdout.trim(), cwd);
+}
+async function restoreTaskCache() {
+    await group('Restoring mise task cache', async () => {
+        const dir = await resolveTaskCacheDir();
+        // A fixed-length hash of the whole value (empty included), so one group's
+        // restore prefix can't match another's keys.
+        const group = crypto$1
+            .createHash('sha256')
+            .update(getInput('cache_tasks_key'))
+            .digest('hex')
+            .slice(0, 12);
+        const prefix = `${await processCacheKeyTemplate('{{cache_key_prefix}}-tasks-{{platform}}')}-g${group}`;
+        const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1', crypto$1.randomBytes(4).toString('hex'));
+        saveState('TASK_CACHE_DIR', dir);
+        saveState('TASK_CACHE_KEY', saveKey);
+        const restored = await retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys));
+        info(restored
+            ? `mise task cache restored from key: ${restored}`
+            : `mise task cache not found for ${restoreKeys[0]}`);
+    });
+}
+async function saveTaskCache() {
+    const dir = getState('TASK_CACHE_DIR');
+    const key = getState('TASK_CACHE_KEY');
+    if (!dir || !key || !getBooleanInput('cache_save'))
+        return;
+    if (!maySaveTaskCache(process.env.GITHUB_EVENT_NAME, getBooleanInput('cache_tasks_save_on_pull_request'))) {
+        info('Not saving the mise task cache on a pull request');
+        return;
+    }
+    if (!fs.existsSync(dir)) {
+        info(`No mise task cache to save at ${dir}`);
+        return;
+    }
+    await group('Saving mise task cache', async () => {
+        const id = await retryCache('save', () => saveCache$1([dir], key));
+        if (id !== -1)
+            info(`Task cache saved from ${dir} with key: ${key}`);
+    });
 }
 /**
  * End the process once `work` settles instead of waiting for the event loop to

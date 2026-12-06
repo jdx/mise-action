@@ -86,6 +86,18 @@ inputs:
     required: false
     default: "false"
     description: if true, save the cache in the post step instead of right after install, so tools installed by later steps (e.g. monorepo sub-projects or task tools) are included. Only applies on a cache miss. The post step runs even if a later step fails, as the immediate save would have.
+  cache_tasks:
+    required: false
+    default: "false"
+    description: "[experimental] Also restore and save mise's task artifact cache (MISE_TASK_CACHE_DIR, else the task-artifacts directory under mise's cache directory) when `cache` is true. It is restored after mise is installed and saved in the post step, after your tasks have run. mise still decides whether a cached entry applies. Task outputs and logs are stored, so don't enable it for tasks that write secrets."
+  cache_tasks_key:
+    required: false
+    default: ""
+    description: Added to the task cache key prefix, so jobs that should not share task artifacts (for example, matrix entries running different tasks) restore and save separately. Each job always saves under a key of its own.
+  cache_tasks_save_on_pull_request:
+    required: false
+    default: "false"
+    description: if true, `cache_tasks` also saves the task cache on pull_request events. By default pull requests only restore it, so an untrusted change can't write entries that later runs restore.
   cache_restore_retry_budget:
     required: false
     default: "0s"

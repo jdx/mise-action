@@ -36,6 +36,7 @@ import { toolVersionOutputs } from './tool-versions.js'
 import { buildInstallCommand } from './install-args.js'
 import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
 import { misePathDirs } from './mise-path.js'
+import { maySaveTaskCache, taskCacheDir, taskCacheKeys } from './task-cache.js'
 import { workspaceDataDir } from './data-dir.js'
 import { isOlderThan, parseMinVersion } from './min-version.js'
 
@@ -111,6 +112,10 @@ async function run(): Promise<void> {
     }
     await testMise()
     await miseInstallPlugins()
+    // Before install, since bootstrap can run tasks that read the cache.
+    if (core.getBooleanInput('cache') && core.getBooleanInput('cache_tasks')) {
+      await restoreTaskCache()
+    }
     if (core.getBooleanInput('install')) {
       if (core.getBooleanInput('bootstrap')) {
         await miseBootstrap()
@@ -1676,13 +1681,102 @@ const writeFile = async (p: fs.PathLike, body: string): Promise<void> =>
 /** Post step: save the cache deferred by `cache_save_post`. */
 async function post(): Promise<void> {
   const cacheKey = core.getState('SAVE_CACHE_KEY')
-  if (!cacheKey) return
-  try {
-    await saveCache(cacheKey)
-  } catch (err) {
-    // The job's work is done; a failed cache save should not fail it.
-    core.warning(`Failed to save mise cache: ${errorMessage(err)}`)
+  if (cacheKey) {
+    try {
+      await saveCache(cacheKey)
+    } catch (err) {
+      // The job's work is done; a failed cache save should not fail it.
+      core.warning(`Failed to save mise cache: ${errorMessage(err)}`)
+    }
   }
+  try {
+    await saveTaskCache()
+  } catch (err) {
+    core.warning(`Failed to save mise task cache: ${errorMessage(err)}`)
+  }
+}
+
+async function resolveTaskCacheDir(): Promise<string> {
+  const cwd = getCwd()
+  // Config `[env]` can set MISE_TASK_CACHE_DIR or MISE_CACHE_DIR; later steps
+  // get those values, so use them here too.
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  const loaded = await exec.getExecOutput(quotedMiseBin(), ['env', '--json'], {
+    cwd,
+    silent: true,
+    ignoreReturnCode: true
+  })
+  if (loaded.exitCode === 0) {
+    try {
+      const vars = JSON.parse(loaded.stdout) as Record<string, unknown>
+      for (const key of ['MISE_TASK_CACHE_DIR', 'MISE_CACHE_DIR']) {
+        if (typeof vars[key] === 'string') env[key] = vars[key]
+      }
+    } catch {
+      // Fall back to the process environment.
+    }
+  }
+  const output = await exec.getExecOutput(quotedMiseBin(), ['cache', 'path'], {
+    cwd,
+    env: env as Record<string, string>,
+    silent: true
+  })
+  return taskCacheDir(env, output.stdout.trim(), cwd)
+}
+
+async function restoreTaskCache(): Promise<void> {
+  await core.group('Restoring mise task cache', async () => {
+    const dir = await resolveTaskCacheDir()
+    // A fixed-length hash of the whole value (empty included), so one group's
+    // restore prefix can't match another's keys.
+    const group = crypto
+      .createHash('sha256')
+      .update(core.getInput('cache_tasks_key'))
+      .digest('hex')
+      .slice(0, 12)
+    const prefix = `${await processCacheKeyTemplate(
+      '{{cache_key_prefix}}-tasks-{{platform}}'
+    )}-g${group}`
+    const { saveKey, restoreKeys } = taskCacheKeys(
+      prefix,
+      process.env.GITHUB_RUN_ID ?? '0',
+      process.env.GITHUB_RUN_ATTEMPT ?? '1',
+      crypto.randomBytes(4).toString('hex')
+    )
+    core.saveState('TASK_CACHE_DIR', dir)
+    core.saveState('TASK_CACHE_KEY', saveKey)
+    const restored = await retryCache('restore', () =>
+      cache.restoreCache([dir], saveKey, restoreKeys)
+    )
+    core.info(
+      restored
+        ? `mise task cache restored from key: ${restored}`
+        : `mise task cache not found for ${restoreKeys[0]}`
+    )
+  })
+}
+
+async function saveTaskCache(): Promise<void> {
+  const dir = core.getState('TASK_CACHE_DIR')
+  const key = core.getState('TASK_CACHE_KEY')
+  if (!dir || !key || !core.getBooleanInput('cache_save')) return
+  if (
+    !maySaveTaskCache(
+      process.env.GITHUB_EVENT_NAME,
+      core.getBooleanInput('cache_tasks_save_on_pull_request')
+    )
+  ) {
+    core.info('Not saving the mise task cache on a pull request')
+    return
+  }
+  if (!fs.existsSync(dir)) {
+    core.info(`No mise task cache to save at ${dir}`)
+    return
+  }
+  await core.group('Saving mise task cache', async () => {
+    const id = await retryCache('save', () => cache.saveCache([dir], key))
+    if (id !== -1) core.info(`Task cache saved from ${dir} with key: ${key}`)
+  })
 }
 
 /**

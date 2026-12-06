@@ -25,6 +25,7 @@ jobs:
           bootstrap_skip: "tools,task" # [default: ""] comma-separated parts to skip when bootstrapping
           bootstrap_args: "--yes" # [default: ""] additional arguments to `mise bootstrap`
           cache: true # [default: true] cache mise using GitHub's cache
+          cache_tasks: false # [default: false] also cache mise's task artifacts (experimental), saved in the post step
           cache_restore_retry_budget: 60s # [default: 0s] keep retrying a cache restore throttled with HTTP 429 for up to this long
           cache_save_retry_budget: 60s # [default: 0s] same, for cache saves
           cache_save_post: false # [default: false] save the cache in the post step, after later steps install more tools
