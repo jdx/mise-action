@@ -142040,6 +142040,34 @@ function misePathDirs(binDir, shimsDir, addShims) {
 }
 
 /**
+ * The directory mise keeps task artifacts in: `MISE_TASK_CACHE_DIR` when set,
+ * else `task-artifacts` under mise's cache directory. mise stores its entries
+ * in a versioned subdirectory of it, so the whole directory is cached.
+ */
+function taskCacheDir(env, miseCacheDir) {
+    return env.MISE_TASK_CACHE_DIR || path$2.join(miseCacheDir, 'task-artifacts');
+}
+/**
+ * Keys for the task artifact cache. Entries are immutable, so each run saves
+ * under a key of its own and later runs restore the newest one by prefix.
+ */
+function taskCacheKeys(prefix, runId, runAttempt) {
+    return {
+        saveKey: `${prefix}-${runId}-${runAttempt}`,
+        restoreKeys: [`${prefix}-`]
+    };
+}
+/**
+ * Whether this run may save the task cache. Task outputs can hold anything a
+ * task wrote, so a pull request does not write a cache later runs restore.
+ */
+function maySaveTaskCache(eventName, saveOnPullRequest) {
+    if (saveOnPullRequest)
+        return true;
+    return !(eventName ?? '').startsWith('pull_request');
+}
+
+/**
  * The data directory to use on a GitHub-hosted Windows runner whose workspace
  * is not on the system drive, or undefined to keep mise's default.
  *
@@ -142183,6 +142211,9 @@ async function run() {
                     await saveCache(cacheKey);
                 }
             }
+        }
+        if (getBooleanInput('cache') && getBooleanInput('cache_tasks')) {
+            await restoreTaskCache();
         }
         await miseLs();
         await setToolVersionOutputs();
@@ -143394,15 +143425,59 @@ const writeFile = async (p, body) => await group(`Writing ${p}`, async () => {
 /** Post step: save the cache deferred by `cache_save_post`. */
 async function post() {
     const cacheKey = getState('SAVE_CACHE_KEY');
-    if (!cacheKey)
-        return;
+    if (cacheKey) {
+        try {
+            await saveCache(cacheKey);
+        }
+        catch (err) {
+            // The job's work is done; a failed cache save should not fail it.
+            warning(`Failed to save mise cache: ${errorMessage(err)}`);
+        }
+    }
     try {
-        await saveCache(cacheKey);
+        await saveTaskCache();
     }
     catch (err) {
-        // The job's work is done; a failed cache save should not fail it.
-        warning(`Failed to save mise cache: ${errorMessage(err)}`);
+        warning(`Failed to save mise task cache: ${errorMessage(err)}`);
     }
+}
+async function resolveTaskCacheDir() {
+    const output = await getExecOutput(quotedMiseBin(), ['cache', 'path'], {
+        silent: true
+    });
+    return taskCacheDir(process.env, output.stdout.trim());
+}
+async function restoreTaskCache() {
+    await group('Restoring mise task cache', async () => {
+        const dir = await resolveTaskCacheDir();
+        const prefix = `${await processCacheKeyTemplate('{{cache_key_prefix}}-tasks-{{platform}}')}`;
+        const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1');
+        saveState('TASK_CACHE_DIR', dir);
+        saveState('TASK_CACHE_KEY', saveKey);
+        const restored = await retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys));
+        info(restored
+            ? `mise task cache restored from key: ${restored}`
+            : `mise task cache not found for ${restoreKeys[0]}`);
+    });
+}
+async function saveTaskCache() {
+    const dir = getState('TASK_CACHE_DIR');
+    const key = getState('TASK_CACHE_KEY');
+    if (!dir || !key || !getBooleanInput('cache_save'))
+        return;
+    if (!maySaveTaskCache(process.env.GITHUB_EVENT_NAME, getBooleanInput('cache_tasks_save_on_pull_request'))) {
+        info('Not saving the mise task cache on a pull request');
+        return;
+    }
+    if (!fs.existsSync(dir)) {
+        info(`No mise task cache to save at ${dir}`);
+        return;
+    }
+    await group('Saving mise task cache', async () => {
+        const id = await retryCache('save', () => saveCache$1([dir], key));
+        if (id !== -1)
+            info(`Task cache saved from ${dir} with key: ${key}`);
+    });
 }
 /**
  * End the process once `work` settles instead of waiting for the event loop to
