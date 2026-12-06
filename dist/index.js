@@ -143453,8 +143453,14 @@ async function resolveTaskCacheDir() {
 async function restoreTaskCache() {
     await group('Restoring mise task cache', async () => {
         const dir = await resolveTaskCacheDir();
-        const custom = getInput('cache_tasks_key');
-        const prefix = `${await processCacheKeyTemplate('{{cache_key_prefix}}-tasks-{{platform}}')}${custom ? `-${custom}` : ''}`;
+        // A fixed-length hash of the whole value (empty included), so one group's
+        // restore prefix can't match another's keys.
+        const group = crypto$1
+            .createHash('sha256')
+            .update(getInput('cache_tasks_key'))
+            .digest('hex')
+            .slice(0, 12);
+        const prefix = `${await processCacheKeyTemplate('{{cache_key_prefix}}-tasks-{{platform}}')}-g${group}`;
         const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1', crypto$1.randomBytes(4).toString('hex'));
         saveState('TASK_CACHE_DIR', dir);
         saveState('TASK_CACHE_KEY', saveKey);

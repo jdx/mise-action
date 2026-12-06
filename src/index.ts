@@ -1706,10 +1706,16 @@ async function resolveTaskCacheDir(): Promise<string> {
 async function restoreTaskCache(): Promise<void> {
   await core.group('Restoring mise task cache', async () => {
     const dir = await resolveTaskCacheDir()
-    const custom = core.getInput('cache_tasks_key')
+    // A fixed-length hash of the whole value (empty included), so one group's
+    // restore prefix can't match another's keys.
+    const group = crypto
+      .createHash('sha256')
+      .update(core.getInput('cache_tasks_key'))
+      .digest('hex')
+      .slice(0, 12)
     const prefix = `${await processCacheKeyTemplate(
       '{{cache_key_prefix}}-tasks-{{platform}}'
-    )}${custom ? `-${custom}` : ''}`
+    )}-g${group}`
     const { saveKey, restoreKeys } = taskCacheKeys(
       prefix,
       process.env.GITHUB_RUN_ID ?? '0',
