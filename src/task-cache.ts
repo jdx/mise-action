@@ -7,9 +7,13 @@ import * as path from 'path'
  */
 export function taskCacheDir(
   env: NodeJS.ProcessEnv,
-  miseCacheDir: string
+  miseCacheDir: string,
+  cwd: string
 ): string {
-  return env.MISE_TASK_CACHE_DIR || path.join(miseCacheDir, 'task-artifacts')
+  // mise resolves a relative value from its working directory, and the cache
+  // calls would resolve it from the workspace root.
+  if (env.MISE_TASK_CACHE_DIR) return path.resolve(cwd, env.MISE_TASK_CACHE_DIR)
+  return path.join(miseCacheDir, 'task-artifacts')
 }
 
 /**

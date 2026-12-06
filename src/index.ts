@@ -1697,10 +1697,31 @@ async function post(): Promise<void> {
 }
 
 async function resolveTaskCacheDir(): Promise<string> {
+  const cwd = getCwd()
+  // Config `[env]` can set MISE_TASK_CACHE_DIR or MISE_CACHE_DIR; later steps
+  // get those values, so use them here too.
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  const loaded = await exec.getExecOutput(quotedMiseBin(), ['env', '--json'], {
+    cwd,
+    silent: true,
+    ignoreReturnCode: true
+  })
+  if (loaded.exitCode === 0) {
+    try {
+      const vars = JSON.parse(loaded.stdout) as Record<string, unknown>
+      for (const key of ['MISE_TASK_CACHE_DIR', 'MISE_CACHE_DIR']) {
+        if (typeof vars[key] === 'string') env[key] = vars[key]
+      }
+    } catch {
+      // Fall back to the process environment.
+    }
+  }
   const output = await exec.getExecOutput(quotedMiseBin(), ['cache', 'path'], {
+    cwd,
+    env: env as Record<string, string>,
     silent: true
   })
-  return taskCacheDir(process.env, output.stdout.trim())
+  return taskCacheDir(env, output.stdout.trim(), cwd)
 }
 
 async function restoreTaskCache(): Promise<void> {

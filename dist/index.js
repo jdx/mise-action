@@ -142044,8 +142044,12 @@ function misePathDirs(binDir, shimsDir, addShims) {
  * else `task-artifacts` under mise's cache directory. mise stores its entries
  * in a versioned subdirectory of it, so the whole directory is cached.
  */
-function taskCacheDir(env, miseCacheDir) {
-    return env.MISE_TASK_CACHE_DIR || path$2.join(miseCacheDir, 'task-artifacts');
+function taskCacheDir(env, miseCacheDir, cwd) {
+    // mise resolves a relative value from its working directory, and the cache
+    // calls would resolve it from the workspace root.
+    if (env.MISE_TASK_CACHE_DIR)
+        return path$2.resolve(cwd, env.MISE_TASK_CACHE_DIR);
+    return path$2.join(miseCacheDir, 'task-artifacts');
 }
 /**
  * Keys for the task artifact cache. Entries are immutable, so each run saves
@@ -143445,10 +143449,33 @@ async function post() {
     }
 }
 async function resolveTaskCacheDir() {
+    const cwd = getCwd();
+    // Config `[env]` can set MISE_TASK_CACHE_DIR or MISE_CACHE_DIR; later steps
+    // get those values, so use them here too.
+    const env = { ...process.env };
+    const loaded = await getExecOutput(quotedMiseBin(), ['env', '--json'], {
+        cwd,
+        silent: true,
+        ignoreReturnCode: true
+    });
+    if (loaded.exitCode === 0) {
+        try {
+            const vars = JSON.parse(loaded.stdout);
+            for (const key of ['MISE_TASK_CACHE_DIR', 'MISE_CACHE_DIR']) {
+                if (typeof vars[key] === 'string')
+                    env[key] = vars[key];
+            }
+        }
+        catch {
+            // Fall back to the process environment.
+        }
+    }
     const output = await getExecOutput(quotedMiseBin(), ['cache', 'path'], {
+        cwd,
+        env: env,
         silent: true
     });
-    return taskCacheDir(process.env, output.stdout.trim());
+    return taskCacheDir(env, output.stdout.trim(), cwd);
 }
 async function restoreTaskCache() {
     await group('Restoring mise task cache', async () => {

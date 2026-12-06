@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import * as path from 'node:path'
 import test from 'node:test'
 import {
   maySaveTaskCache,
@@ -7,11 +8,22 @@ import {
 } from '../src/task-cache.ts'
 
 test('defaults to task-artifacts under the mise cache directory', () => {
-  assert.equal(taskCacheDir({}, '/c/mise'), '/c/mise/task-artifacts')
+  assert.equal(
+    taskCacheDir({}, path.join('/c', 'mise'), '/w'),
+    path.join('/c', 'mise', 'task-artifacts')
+  )
 })
 
 test('MISE_TASK_CACHE_DIR wins', () => {
-  assert.equal(taskCacheDir({ MISE_TASK_CACHE_DIR: '/t' }, '/c/mise'), '/t')
+  const abs = path.resolve('/t')
+  assert.equal(taskCacheDir({ MISE_TASK_CACHE_DIR: abs }, '/c/mise', '/w'), abs)
+})
+
+test('a relative MISE_TASK_CACHE_DIR resolves from the working directory', () => {
+  assert.equal(
+    taskCacheDir({ MISE_TASK_CACHE_DIR: '.cache/tasks' }, '/c/mise', '/w/app'),
+    path.resolve('/w/app', '.cache/tasks')
+  )
 })
 
 test('saves under a per-run key and restores by prefix', () => {
