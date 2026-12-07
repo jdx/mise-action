@@ -1,6 +1,13 @@
 # Changelog
 
 ---
+## [5.6.0](https://github.com/jdx/mise-action/compare/v5.5.0..v5.6.0) - 2026-12-06
+
+### 🚀 Features
+
+- cache mise task artifacts with cache_tasks (#771) by [@jdx](https://github.com/jdx) in [#771](https://github.com/jdx/mise-action/pull/771)
+
+---
 ## [5.5.0](https://github.com/jdx/mise-action/compare/v5.4.0..v5.5.0) - 2026-12-01
 
 ### 🚀 Features
