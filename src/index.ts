@@ -26,7 +26,7 @@ import {
   shasumsPaths,
   writeCachedShasums
 } from './shasums-cache.js'
-import { setupGitHubToken } from './github-token.js'
+import { setupGitHubToken, takeJobToken } from './github-token.js'
 import * as packslip from 'packslip'
 import { verifyAgainstPackslip } from './packslip.js'
 import { moveFile, tempRoot } from './file-move.js'
@@ -442,7 +442,7 @@ async function setEnvVars(): Promise<void> {
     core.exportVariable('MISE_DATA_DIR', dataDir)
   }
 
-  setupGitHubToken()
+  setupGitHubToken(jobToken)
 
   set('MISE_TRUSTED_CONFIG_PATHS', process.cwd())
   set('MISE_YES', '1')
@@ -1801,6 +1801,9 @@ async function exitWhenDone(work: Promise<void>): Promise<void> {
   ])
   process.exit()
 }
+
+// Before anything can start a child process.
+const jobToken = takeJobToken()
 
 if (core.getState('IS_POST')) {
   void exitWhenDone(post())

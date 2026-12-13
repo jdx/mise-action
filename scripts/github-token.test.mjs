@@ -201,6 +201,8 @@ for (const entry of fallbackCases) {
 
     assert.equal(process.env.GITHUB_TOKEN, entry.kept)
     assert.equal(process.env.GITHUB_API_TOKEN, entry.kept)
+    // Child processes must not inherit the job token from the input.
+    assert.equal(process.env.INPUT_GITHUB_JOB_TOKEN, undefined)
   })
 }
 

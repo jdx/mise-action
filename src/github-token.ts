@@ -1,7 +1,17 @@
 import * as core from '@actions/core'
 
+/**
+ * Read the job token and remove it from the environment, so that child
+ * processes (plugins, hooks, tasks) never inherit it from this input.
+ */
+export function takeJobToken(): string {
+  const jobToken = core.getInput('github_job_token')
+  delete process.env.INPUT_GITHUB_JOB_TOKEN
+  return jobToken
+}
+
 /** Authenticate this action; persist a token only when explicitly requested. */
-export function setupGitHubToken(): void {
+export function setupGitHubToken(jobToken = takeJobToken()): void {
   const githubToken = core.getInput('github_token')
   const actionToken = process.env.MISE_GITHUB_TOKEN || githubToken
   const persist = core.getInput('persist_github_token')
@@ -26,7 +36,7 @@ export function setupGitHubToken(): void {
   if (process.env.GITHUB_SERVER_URL !== 'https://github.com' && !actionToken) {
     const serverTokens = [
       // github_server_token may be overridden, so the job's token is separate.
-      core.getInput('github_job_token'),
+      jobToken,
       core.getInput('github_server_token'),
       process.env.MISE_GITHUB_ENTERPRISE_TOKEN
     ].filter(Boolean)

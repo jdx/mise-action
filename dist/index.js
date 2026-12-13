@@ -94253,8 +94253,17 @@ function writeCachedShasums(dir, version, shasums, minisig) {
     }
 }
 
+/**
+ * Read the job token and remove it from the environment, so that child
+ * processes (plugins, hooks, tasks) never inherit it from this input.
+ */
+function takeJobToken() {
+    const jobToken = getInput('github_job_token');
+    delete process.env.INPUT_GITHUB_JOB_TOKEN;
+    return jobToken;
+}
 /** Authenticate this action; persist a token only when explicitly requested. */
-function setupGitHubToken() {
+function setupGitHubToken(jobToken = takeJobToken()) {
     const githubToken = getInput('github_token');
     const actionToken = process.env.MISE_GITHUB_TOKEN || githubToken;
     const persist = getInput('persist_github_token');
@@ -94276,7 +94285,7 @@ function setupGitHubToken() {
     if (process.env.GITHUB_SERVER_URL !== 'https://github.com' && !actionToken) {
         const serverTokens = [
             // github_server_token may be overridden, so the job's token is separate.
-            getInput('github_job_token'),
+            jobToken,
             getInput('github_server_token'),
             process.env.MISE_GITHUB_ENTERPRISE_TOKEN
         ].filter(Boolean);
@@ -142502,7 +142511,7 @@ async function setEnvVars() {
         info(`Setting MISE_DATA_DIR=${dataDir}`);
         exportVariable('MISE_DATA_DIR', dataDir);
     }
-    setupGitHubToken();
+    setupGitHubToken(jobToken);
     set('MISE_TRUSTED_CONFIG_PATHS', process.cwd());
     set('MISE_YES', '1');
 }
@@ -143564,6 +143573,8 @@ async function exitWhenDone(work) {
     ]);
     process.exit();
 }
+// Before anything can start a child process.
+const jobToken = takeJobToken();
 if (getState('IS_POST')) {
     void exitWhenDone(post());
 }
