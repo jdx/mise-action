@@ -382,6 +382,8 @@ When installing tools hosted on GitHub (like `gh`, `node`, `bun`, etc.), mise ne
 
 ### GitHub Enterprise Server
 
+The behavior in this section needs a release newer than v5.6.0.
+
 On GitHub Enterprise Server and other hosts that run Actions, `${{ github.token }}` belongs to that server and github.com rejects it, so `github_token` defaults to empty there. Most tools are downloaded from github.com, so pass a github.com token, stored as a secret, to avoid rate limits:
 
 ```yaml
