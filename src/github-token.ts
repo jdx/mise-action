@@ -21,6 +21,20 @@ export function setupGitHubToken(): void {
     )
   }
 
+  // Outside github.com the workflow token only works on its own server, so it
+  // goes in the variable mise never sends to github.com.
+  const serverToken =
+    process.env.MISE_GITHUB_ENTERPRISE_TOKEN ||
+    core.getInput('github_server_token')
+  if (serverToken) {
+    core.setSecret(serverToken)
+    process.env.MISE_GITHUB_ENTERPRISE_TOKEN = serverToken
+    if (/^true$/i.test(persist)) {
+      core.info('Persisting MISE_GITHUB_ENTERPRISE_TOKEN for subsequent steps')
+      core.exportVariable('MISE_GITHUB_ENTERPRISE_TOKEN', serverToken)
+    }
+  }
+
   if (persistedToken) {
     core.setSecret(persistedToken)
     core.info('Persisting MISE_GITHUB_TOKEN for subsequent steps')

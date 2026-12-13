@@ -390,15 +390,15 @@ On GitHub Enterprise Server and other hosts that run Actions, `${{ github.token 
     github_token: ${{ secrets.GH_DOTCOM_TOKEN }}
 ```
 
-If you also install tools from your own server (for example a `github:` tool with `api_url` set), give mise that server's token separately. mise does not send `MISE_GITHUB_ENTERPRISE_TOKEN` to github.com:
+Tools installed from your own server (for example a `github:` tool with `api_url` set) need no setup: the action passes that server's `${{ github.token }}` to mise as `MISE_GITHUB_ENTERPRISE_TOKEN`, which mise does not send to github.com. For your own server, mise prefers this variable over `MISE_GITHUB_TOKEN`, so to use a different token there, for example to read other private repositories, set it yourself or pass it as `github_server_token`:
 
 ```yaml
 - uses: jdx/mise-action@v5
-  env:
-    MISE_GITHUB_ENTERPRISE_TOKEN: ${{ github.token }}
   with:
-    github_token: ${{ secrets.GH_DOTCOM_TOKEN }}
+    github_server_token: ${{ secrets.GHES_TOKEN }}
 ```
+
+With `persist_github_token: true`, `MISE_GITHUB_ENTERPRISE_TOKEN` is also exported to later steps.
 
 ### GitHub token persistence (unreleased)
 

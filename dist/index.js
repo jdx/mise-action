@@ -94271,6 +94271,18 @@ function setupGitHubToken() {
     else {
         warning('No MISE_GITHUB_TOKEN provided. You may hit GitHub API rate limits when installing tools from GitHub.');
     }
+    // Outside github.com the workflow token only works on its own server, so it
+    // goes in the variable mise never sends to github.com.
+    const serverToken = process.env.MISE_GITHUB_ENTERPRISE_TOKEN ||
+        getInput('github_server_token');
+    if (serverToken) {
+        setSecret(serverToken);
+        process.env.MISE_GITHUB_ENTERPRISE_TOKEN = serverToken;
+        if (/^true$/i.test(persist)) {
+            info('Persisting MISE_GITHUB_ENTERPRISE_TOKEN for subsequent steps');
+            exportVariable('MISE_GITHUB_ENTERPRISE_TOKEN', serverToken);
+        }
+    }
     if (persistedToken) {
         setSecret(persistedToken);
         info('Persisting MISE_GITHUB_TOKEN for subsequent steps');
