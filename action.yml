@@ -144,8 +144,10 @@ inputs:
     required: false
     description: |
       GitHub token for API authentication to avoid rate limits when installing GitHub-hosted tools.
-      Defaults to the automatic GitHub token. Used only during this action unless persist_github_token is set.
-    default: ${{ github.token }}
+      Defaults to the automatic GitHub token on github.com. On GitHub Enterprise Server and other hosts it
+      defaults to empty, because their token is not valid on github.com; pass a github.com token to avoid rate limits.
+      Used only during this action unless persist_github_token is set.
+    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
   persist_github_token:
     required: false
     default: "false"

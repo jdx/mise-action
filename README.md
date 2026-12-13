@@ -43,7 +43,7 @@ jobs:
           reshim: false # [default: false] run `mise reshim -f`
           env: true # [default: true] export mise environment variables
           export_path: true # [default: true] add mise PATH entries to subsequent steps
-          github_token: ${{ secrets.GITHUB_TOKEN }} # [default: ${{ github.token }}] GitHub token for API authentication
+          github_token: ${{ secrets.GITHUB_TOKEN }} # [default: ${{ github.token }} on github.com] GitHub token for API authentication
       - run: shellcheck scripts/*.sh
   test:
     runs-on: ubuntu-latest
@@ -378,7 +378,27 @@ When installing tools hosted on GitHub (like `gh`, `node`, `bun`, etc.), mise ne
     # your other configuration
 ```
 
-**Note:** The action automatically uses `${{ github.token }}` as the default, so in most cases you don't need to explicitly provide it. However, if you encounter rate limit errors, make sure the token is being passed correctly.
+**Note:** On github.com the action uses `${{ github.token }}` by default, so in most cases you don't need to explicitly provide it. However, if you encounter rate limit errors, make sure the token is being passed correctly.
+
+### GitHub Enterprise Server
+
+On GitHub Enterprise Server and other hosts that run Actions, `${{ github.token }}` belongs to that server and github.com rejects it, so `github_token` defaults to empty there. Most tools are downloaded from github.com, so pass a github.com token, stored as a secret, to avoid rate limits:
+
+```yaml
+- uses: jdx/mise-action@v5
+  with:
+    github_token: ${{ secrets.GH_DOTCOM_TOKEN }}
+```
+
+If you also install tools from your own server (for example a `github:` tool with `api_url` set), give mise that server's token separately. mise does not send `MISE_GITHUB_ENTERPRISE_TOKEN` to github.com:
+
+```yaml
+- uses: jdx/mise-action@v5
+  env:
+    MISE_GITHUB_ENTERPRISE_TOKEN: ${{ github.token }}
+  with:
+    github_token: ${{ secrets.GH_DOTCOM_TOKEN }}
+```
 
 ### GitHub token persistence (unreleased)
 
