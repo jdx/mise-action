@@ -143,6 +143,60 @@ for (const entry of serverCases) {
   })
 }
 
+const fallbackCases = [
+  {
+    name: 'a GHES token in the fallback variables is not left for github.com',
+    token: 'server-token',
+    kept: undefined
+  },
+  {
+    name: 'an unrelated fallback token is kept',
+    token: 'dotcom-token',
+    kept: 'dotcom-token'
+  },
+  {
+    name: 'github.com keeps the fallback variables',
+    url: 'https://github.com',
+    token: 'server-token',
+    kept: 'server-token'
+  }
+]
+
+for (const entry of fallbackCases) {
+  test(entry.name, t => {
+    const keys = [
+      'GITHUB_SERVER_URL',
+      'GITHUB_TOKEN',
+      'GITHUB_API_TOKEN',
+      'INPUT_GITHUB_TOKEN',
+      'INPUT_GITHUB_SERVER_TOKEN',
+      'INPUT_PERSIST_GITHUB_TOKEN',
+      'MISE_GITHUB_TOKEN',
+      'MISE_GITHUB_ENTERPRISE_TOKEN'
+    ]
+    const previous = Object.fromEntries(
+      keys.map(key => [key, process.env[key]])
+    )
+    t.after(() => {
+      for (const key of keys) {
+        if (previous[key] === undefined) delete process.env[key]
+        else process.env[key] = previous[key]
+      }
+    })
+
+    for (const key of keys) delete process.env[key]
+    process.env.GITHUB_SERVER_URL = entry.url || 'https://ghes.example.com'
+    process.env.INPUT_GITHUB_SERVER_TOKEN = 'server-token'
+    process.env.GITHUB_TOKEN = entry.token
+    process.env.GITHUB_API_TOKEN = entry.token
+
+    setupGitHubToken()
+
+    assert.equal(process.env.GITHUB_TOKEN, entry.kept)
+    assert.equal(process.env.GITHUB_API_TOKEN, entry.kept)
+  })
+}
+
 for (const entry of cases) {
   test(entry.name, t => {
     const keys = [

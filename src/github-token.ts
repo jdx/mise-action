@@ -21,6 +21,18 @@ export function setupGitHubToken(): void {
     )
   }
 
+  // mise falls back to these for github.com. Outside it, drop a copy of the
+  // server's token so this action's mise does not send it there.
+  if (process.env.GITHUB_SERVER_URL !== 'https://github.com' && !actionToken) {
+    const serverTokens = [
+      core.getInput('github_server_token'),
+      process.env.MISE_GITHUB_ENTERPRISE_TOKEN
+    ].filter(Boolean)
+    for (const name of ['GITHUB_API_TOKEN', 'GITHUB_TOKEN']) {
+      if (serverTokens.includes(process.env[name])) delete process.env[name]
+    }
+  }
+
   // Outside github.com the workflow token only works on its own server, so it
   // goes in the variable mise never sends to github.com.
   const serverToken =

@@ -400,6 +400,8 @@ Tools installed from your own server (for example a `github:` tool with `api_url
 
 With `persist_github_token: true`, `MISE_GITHUB_ENTERPRISE_TOKEN` is also exported to later steps.
 
+mise also reads `GITHUB_TOKEN` and `GITHUB_API_TOKEN` for github.com. When you give no github.com token, the action removes either one from its own mise commands if it holds the server's token. Later steps still see your variables, so do not put the server's token in them for steps that run mise.
+
 ### GitHub token persistence (unreleased)
 
 `persist_github_token` is not available in the published `@v4`, `@v5`, or
