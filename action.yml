@@ -155,6 +155,12 @@ inputs:
       to github.com. Defaults to the automatic GitHub token outside github.com, and to empty on github.com.
       An existing env.MISE_GITHUB_ENTERPRISE_TOKEN takes precedence. Set to "" to not give mise the automatic token.
     default: ${{ github.server_url != 'https://github.com' && github.token || '' }}
+  github_job_token:
+    required: false
+    description: |
+      Internal, do not set. The automatic GitHub token, used only to recognize it in GITHUB_TOKEN and
+      GITHUB_API_TOKEN outside github.com so that it is not sent to github.com.
+    default: ${{ github.token }}
   persist_github_token:
     required: false
     default: "false"

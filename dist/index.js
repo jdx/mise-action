@@ -94275,6 +94275,8 @@ function setupGitHubToken() {
     // server's token so this action's mise does not send it there.
     if (process.env.GITHUB_SERVER_URL !== 'https://github.com' && !actionToken) {
         const serverTokens = [
+            // github_server_token may be overridden, so the job's token is separate.
+            getInput('github_job_token'),
             getInput('github_server_token'),
             process.env.MISE_GITHUB_ENTERPRISE_TOKEN
         ].filter(Boolean);

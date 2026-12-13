@@ -150,6 +150,11 @@ const fallbackCases = [
     kept: undefined
   },
   {
+    name: 'the job token is dropped when the server token is overridden',
+    token: 'job-token',
+    kept: undefined
+  },
+  {
     name: 'an unrelated fallback token is kept',
     token: 'dotcom-token',
     kept: 'dotcom-token'
@@ -170,6 +175,7 @@ for (const entry of fallbackCases) {
       'GITHUB_API_TOKEN',
       'INPUT_GITHUB_TOKEN',
       'INPUT_GITHUB_SERVER_TOKEN',
+      'INPUT_GITHUB_JOB_TOKEN',
       'INPUT_PERSIST_GITHUB_TOKEN',
       'MISE_GITHUB_TOKEN',
       'MISE_GITHUB_ENTERPRISE_TOKEN'
@@ -187,6 +193,7 @@ for (const entry of fallbackCases) {
     for (const key of keys) delete process.env[key]
     process.env.GITHUB_SERVER_URL = entry.url || 'https://ghes.example.com'
     process.env.INPUT_GITHUB_SERVER_TOKEN = 'server-token'
+    process.env.INPUT_GITHUB_JOB_TOKEN = 'job-token'
     process.env.GITHUB_TOKEN = entry.token
     process.env.GITHUB_API_TOKEN = entry.token
 
