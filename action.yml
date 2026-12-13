@@ -144,14 +144,30 @@ inputs:
     required: false
     description: |
       GitHub token for API authentication to avoid rate limits when installing GitHub-hosted tools.
-      Defaults to the automatic GitHub token. Used only during this action unless persist_github_token is set.
+      Defaults to the automatic GitHub token on github.com. On GitHub Enterprise Server and other hosts it
+      defaults to empty, because their token is not valid on github.com; pass a github.com token to avoid rate limits.
+      Used only during this action unless persist_github_token is set.
+    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+  github_server_token:
+    required: false
+    description: |
+      Token for your own GitHub server, passed to mise as MISE_GITHUB_ENTERPRISE_TOKEN, which mise never sends
+      to github.com. Defaults to the automatic GitHub token outside github.com, and to empty on github.com.
+      An existing env.MISE_GITHUB_ENTERPRISE_TOKEN takes precedence. Set to "" to not give mise the automatic token.
+    default: ${{ github.server_url != 'https://github.com' && github.token || '' }}
+  github_job_token:
+    required: false
+    description: |
+      Internal, do not set. The automatic GitHub token, used only to recognize it in GITHUB_TOKEN and
+      GITHUB_API_TOKEN outside github.com so that it is not sent to github.com.
     default: ${{ github.token }}
   persist_github_token:
     required: false
     default: "false"
     description: |
       Persist MISE_GITHUB_TOKEN for subsequent steps. false (default) keeps github_token local to this action.
-      true exports the token used by this action (env.MISE_GITHUB_TOKEN takes precedence over github_token).
+      true exports the token used by this action (env.MISE_GITHUB_TOKEN takes precedence over github_token),
+      and the server token as MISE_GITHUB_ENTERPRISE_TOKEN.
       A token value exports that credential instead, while this action continues to use github_token or env.MISE_GITHUB_TOKEN.
   fetch_from_github:
     required: false

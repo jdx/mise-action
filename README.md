@@ -43,7 +43,7 @@ jobs:
           reshim: false # [default: false] run `mise reshim -f`
           env: true # [default: true] export mise environment variables
           export_path: true # [default: true] add mise PATH entries to subsequent steps
-          github_token: ${{ secrets.GITHUB_TOKEN }} # [default: ${{ github.token }}] GitHub token for API authentication
+          github_token: ${{ secrets.GITHUB_TOKEN }} # [default: ${{ github.token }} on github.com] GitHub token for API authentication
       - run: shellcheck scripts/*.sh
   test:
     runs-on: ubuntu-latest
@@ -378,7 +378,31 @@ When installing tools hosted on GitHub (like `gh`, `node`, `bun`, etc.), mise ne
     # your other configuration
 ```
 
-**Note:** The action automatically uses `${{ github.token }}` as the default, so in most cases you don't need to explicitly provide it. However, if you encounter rate limit errors, make sure the token is being passed correctly.
+**Note:** On github.com the action uses `${{ github.token }}` by default, so in most cases you don't need to explicitly provide it. However, if you encounter rate limit errors, make sure the token is being passed correctly.
+
+### GitHub Enterprise Server
+
+The behavior in this section needs a release newer than v5.6.0.
+
+On GitHub Enterprise Server and other hosts that run Actions, `${{ github.token }}` belongs to that server and github.com rejects it, so `github_token` defaults to empty there. Most tools are downloaded from github.com, so pass a github.com token, stored as a secret, to avoid rate limits:
+
+```yaml
+- uses: jdx/mise-action@v5
+  with:
+    github_token: ${{ secrets.GH_DOTCOM_TOKEN }}
+```
+
+Tools installed from your own server (for example a `github:` tool with `api_url` set) need no setup: the action passes that server's `${{ github.token }}` to mise as `MISE_GITHUB_ENTERPRISE_TOKEN`, which mise does not send to github.com. For your own server, mise prefers this variable over `MISE_GITHUB_TOKEN`, so to use a different token there, for example to read other private repositories, set it yourself or pass it as `github_server_token`:
+
+```yaml
+- uses: jdx/mise-action@v5
+  with:
+    github_server_token: ${{ secrets.GHES_TOKEN }}
+```
+
+With `persist_github_token: true`, `MISE_GITHUB_ENTERPRISE_TOKEN` is also exported to later steps.
+
+mise also reads `GITHUB_TOKEN` and `GITHUB_API_TOKEN` for github.com. When you give no github.com token, the action removes either one from its own mise commands if it holds the server's token, including the automatic one when you override `github_server_token`. Later steps still see your variables, so do not put the server's token in them for steps that run mise.
 
 ### GitHub token persistence (unreleased)
 

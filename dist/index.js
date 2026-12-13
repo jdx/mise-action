@@ -94253,8 +94253,17 @@ function writeCachedShasums(dir, version, shasums, minisig) {
     }
 }
 
+/**
+ * Read the job token and remove it from the environment, so that child
+ * processes (plugins, hooks, tasks) never inherit it from this input.
+ */
+function takeJobToken() {
+    const jobToken = getInput('github_job_token');
+    delete process.env.INPUT_GITHUB_JOB_TOKEN;
+    return jobToken;
+}
 /** Authenticate this action; persist a token only when explicitly requested. */
-function setupGitHubToken() {
+function setupGitHubToken(jobToken = takeJobToken()) {
     const githubToken = getInput('github_token');
     const actionToken = process.env.MISE_GITHUB_TOKEN || githubToken;
     const persist = getInput('persist_github_token');
@@ -94270,6 +94279,32 @@ function setupGitHubToken() {
     }
     else {
         warning('No MISE_GITHUB_TOKEN provided. You may hit GitHub API rate limits when installing tools from GitHub.');
+    }
+    // mise falls back to these for github.com. Outside it, drop a copy of the
+    // server's token so this action's mise does not send it there.
+    if (process.env.GITHUB_SERVER_URL !== 'https://github.com' && !actionToken) {
+        const serverTokens = [
+            // github_server_token may be overridden, so the job's token is separate.
+            jobToken,
+            getInput('github_server_token'),
+            process.env.MISE_GITHUB_ENTERPRISE_TOKEN
+        ].filter(Boolean);
+        for (const name of ['GITHUB_API_TOKEN', 'GITHUB_TOKEN']) {
+            if (serverTokens.includes(process.env[name]))
+                delete process.env[name];
+        }
+    }
+    // Outside github.com the workflow token only works on its own server, so it
+    // goes in the variable mise never sends to github.com.
+    const serverToken = process.env.MISE_GITHUB_ENTERPRISE_TOKEN ||
+        getInput('github_server_token');
+    if (serverToken) {
+        setSecret(serverToken);
+        process.env.MISE_GITHUB_ENTERPRISE_TOKEN = serverToken;
+        if (/^true$/i.test(persist)) {
+            info('Persisting MISE_GITHUB_ENTERPRISE_TOKEN for subsequent steps');
+            exportVariable('MISE_GITHUB_ENTERPRISE_TOKEN', serverToken);
+        }
     }
     if (persistedToken) {
         setSecret(persistedToken);
@@ -142476,7 +142511,7 @@ async function setEnvVars() {
         info(`Setting MISE_DATA_DIR=${dataDir}`);
         exportVariable('MISE_DATA_DIR', dataDir);
     }
-    setupGitHubToken();
+    setupGitHubToken(jobToken);
     set('MISE_TRUSTED_CONFIG_PATHS', process.cwd());
     set('MISE_YES', '1');
 }
@@ -143538,6 +143573,8 @@ async function exitWhenDone(work) {
     ]);
     process.exit();
 }
+// Before anything can start a child process.
+const jobToken = takeJobToken();
 if (getState('IS_POST')) {
     void exitWhenDone(post());
 }
