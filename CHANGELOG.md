@@ -1,7 +1,14 @@
 # Changelog
 
 ---
-## [5.6.0](https://github.com/jdx/mise-action/compare/v5.5.0..v5.6.0) - 2026-12-06
+## [5.6.1](https://github.com/jdx/mise-action/compare/v5.6.0..v5.6.1) - 2026-12-13
+
+### 🐛 Bug Fixes
+
+- do not send the server token to github.com on GitHub Enterprise (#774) by [@jdx](https://github.com/jdx) in [#774](https://github.com/jdx/mise-action/pull/774)
+
+---
+## [5.6.0](https://github.com/jdx/mise-action/compare/v5.5.0..v5.6.0) - 2026-12-07
 
 ### 🚀 Features
 
