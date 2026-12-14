@@ -11,6 +11,7 @@ import * as Handlebars from 'handlebars'
 import { cacheKeyToSave } from './cache-save.js'
 import { cachePeriod } from './cache-period.js'
 import { configFileGlobs, templateUsesFileHash } from './config-hash.js'
+import { quoteForLog, withGuardedStdout } from './stdout-guard.js'
 import { parseDuration, withThrottleRetry } from './cache-retry.js'
 import {
   CURL_WRITE_OUT,
@@ -48,7 +49,7 @@ import {
 } from './shasums-cache.js'
 import { setupGitHubToken, takeJobToken } from './github-token.js'
 import * as packslip from 'packslip'
-import { verifyAgainstPackslip } from './packslip.js'
+import { tufCacheDirIn, verifyAgainstPackslip } from './packslip.js'
 import { moveFile, tempRoot } from './file-move.js'
 import {
   runQuiet,
@@ -82,7 +83,12 @@ import {
   type VerifiedFile
 } from './restored-bin.js'
 import { exitProcess, exitWhenDone } from './exit-when-done.js'
-import { maySaveTaskCache, taskCacheDir, taskCacheKeys } from './task-cache.js'
+import {
+  maySaveTaskCache,
+  taskCacheDir,
+  taskCacheKeys,
+  taskCacheSkipReason
+} from './task-cache.js'
 import { workspaceDataDir } from './data-dir.js'
 import {
   cachedMiseUpdateReason,
@@ -586,7 +592,9 @@ async function restoreMiseCache(): Promise<string | undefined> {
   const cacheKey = await restoreChecked(
     cachePath,
     () =>
-      retryCache('restore', () => cache.restoreCache([cachePath], primaryKey)),
+      retryCache('restore', () =>
+        withGuardedStdout(() => cache.restoreCache([cachePath], primaryKey))
+      ),
     core.warning
   )
   core.setOutput('cache-hit', Boolean(cacheKey))
@@ -594,7 +602,7 @@ async function restoreMiseCache(): Promise<string | undefined> {
   if (!cacheKey) {
     core.info(`mise cache not found for ${primaryKey}`)
   } else {
-    core.info(`mise cache restored from key: ${cacheKey}`)
+    core.info(`mise cache restored from key: ${quoteForLog(cacheKey)}`)
   }
 
   return cacheKeyToSave(primaryKey, cacheKey)
@@ -1026,7 +1034,10 @@ async function restoreMiseBinCache(
     // The restored files are untrusted like the main cache's.
     const restored = await restoreChecked(
       dir,
-      () => retryCache('restore', () => cache.restoreCache(paths, key)),
+      () =>
+        retryCache('restore', () =>
+          withGuardedStdout(() => cache.restoreCache(paths, key))
+        ),
       core.warning
     )
     if (restored) core.info(`mise binary restored from key: ${key}`)
@@ -1439,7 +1450,9 @@ async function verifyDownloadedMiseAsset(
       version,
       assetName,
       fetchPackslipBundle,
-      packslip
+      packslip,
+      tufCacheDirIn(tempRoot(process.env, os.tmpdir())),
+      core.warning
     )
   ) {
     core.info(`Verified ${assetName} against the signed packslip`)
@@ -2014,6 +2027,11 @@ async function resolveTaskCacheDir(): Promise<string> {
 async function restoreTaskCache(): Promise<void> {
   await core.group('Restoring mise task cache', async () => {
     const dir = await resolveTaskCacheDir()
+    const skip = taskCacheSkipReason(dir, miseDir())
+    if (skip) {
+      core.warning(`Skipping the mise task cache: ${skip}`)
+      return
+    }
     // A fixed-length hash of the whole value (empty included), so one group's
     // restore prefix can't match another's keys.
     const group = crypto
@@ -2039,14 +2057,16 @@ async function restoreTaskCache(): Promise<void> {
         dir,
         () =>
           retryCache('restore', () =>
-            cache.restoreCache([dir], saveKey, restoreKeys)
+            withGuardedStdout(() =>
+              cache.restoreCache([dir], saveKey, restoreKeys)
+            )
           ),
         core.warning
       )
     )
     core.info(
       restored
-        ? `mise task cache restored from key: ${restored}`
+        ? `mise task cache restored from key: ${quoteForLog(restored)}`
         : `mise task cache not found for ${restoreKeys[0]}`
     )
   })
@@ -2067,6 +2087,13 @@ async function saveTaskCache(): Promise<void> {
   }
   if (!fs.existsSync(dir)) {
     core.info(`No mise task cache to save at ${dir}`)
+    return
+  }
+  // Checked again: a link on the way to the directory may have been pointed
+  // into the mise data directory since the restore.
+  const skip = taskCacheSkipReason(dir, miseDir())
+  if (skip) {
+    core.warning(`Not saving the mise task cache: ${skip}`)
     return
   }
   await core.group('Saving mise task cache', async () => {
