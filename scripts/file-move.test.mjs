@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import test from 'node:test'
 import { moveFile, tempRoot } from '../src/file-move.ts'
 
@@ -13,7 +14,7 @@ const exdev = () =>
 function realOps(mv) {
   return {
     mv,
-    copyFile: (s, d) => fs.promises.copyFile(s, d),
+    copyFile: (s, d, mode) => fs.promises.copyFile(s, d, mode),
     unlink: p => fs.promises.unlink(p)
   }
 }
@@ -48,6 +49,26 @@ test('copies and removes the source when the rename hits EXDEV', async () => {
   )
   assert.equal(fs.readFileSync(dest, 'utf8'), 'mise')
   assert.equal(fs.existsSync(src), false)
+})
+
+test('replaces a link at the destination on EXDEV instead of copying through it', { skip: process.platform === 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'file-move-'))
+  const src = path.join(dir, 'src')
+  const dest = path.join(dir, 'mise')
+  const target = path.join(dir, 'target')
+  fs.writeFileSync(src, 'mise')
+  fs.writeFileSync(target, 'other')
+  fs.symlinkSync(target, dest)
+  await moveFile(
+    src,
+    dest,
+    realOps(async () => {
+      throw exdev()
+    })
+  )
+  assert.equal(fs.readFileSync(target, 'utf8'), 'other')
+  assert.equal(fs.lstatSync(dest).isFile(), true)
+  assert.equal(fs.readFileSync(dest, 'utf8'), 'mise')
 })
 
 test('does not copy when the rename succeeds', async () => {
