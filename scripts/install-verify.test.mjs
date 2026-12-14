@@ -5,7 +5,9 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import {
   runQuiet,
+  createShimRunState,
   sanitizeToolOutput,
+  settleShimDecision,
   shimInstallDecision,
   verifyExtractedBinary,
   verifyInstalledBinary
@@ -190,6 +192,7 @@ test('shim is skipped when the zip does not verify', async () => {
     }
   })
   assert.equal(d.install, false)
+  assert.equal(d.removeExisting, true)
   assert.match(d.reason, /SHA256 mismatch/)
 })
 
@@ -203,4 +206,27 @@ test('shim needs no extra check without sha256, and is never used off Windows', 
     (await shimInstallDecision({ platform: 'linux', sha256: 'a', verifyArchive: never })).install,
     false
   )
+})
+
+const denied = { install: false, removeExisting: true, reason: 'bad zip' }
+
+test('a denied check removes a shim left by the cache and is not retried', () => {
+  const state = createShimRunState()
+  assert.equal(state.skipped, false)
+  assert.equal(settleShimDecision(state, denied), 'remove')
+  assert.equal(state.skipped, true)
+})
+
+test('a denied check does not remove a shim verified earlier in the same run', () => {
+  const state = createShimRunState()
+  assert.equal(settleShimDecision(state, { install: true }), 'install')
+  assert.equal(state.installed, true)
+  assert.equal(settleShimDecision(state, denied), 'leave')
+  assert.equal(state.skipped, true)
+})
+
+test('a decision that is not a denial leaves the shim alone', () => {
+  const state = createShimRunState()
+  assert.equal(settleShimDecision(state, { install: false }), 'leave')
+  assert.equal(state.skipped, false)
 })

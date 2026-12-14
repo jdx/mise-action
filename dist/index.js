@@ -142036,8 +142036,30 @@ async function shimInstallDecision(opts) {
     }
     catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        return { install: false, reason: sanitizeToolOutput(message) };
+        return {
+            install: false,
+            removeExisting: true,
+            reason: sanitizeToolOutput(message)
+        };
     }
+}
+function createShimRunState() {
+    return { installed: false, skipped: false };
+}
+/**
+ * Records a decision and says what to do with the shim file. A refusal removes
+ * a shim that is already there (for example restored from the cache), unless
+ * this run verified and installed it.
+ */
+function settleShimDecision(state, decision) {
+    if (decision.install) {
+        state.installed = true;
+        return 'install';
+    }
+    if (!decision.removeExisting)
+        return 'leave';
+    state.skipped = true;
+    return state.installed ? 'leave' : 'remove';
 }
 
 /**
@@ -142297,6 +142319,7 @@ const MISE_MINISIGN_PUBLIC_KEY = 'RWTC3g8W3z4RZK3V3qv7fa1QY4JEWyBtqIHW+85QlJpZc5
 const MISE_MINISIGN_STARTED_AT = { year: 2024, month: 12, patch: 24 };
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const verifiedShasums = new Map();
+const shimRunState = createShimRunState();
 let cachedDownloadTool;
 class MiseIntegrityMismatchError extends Error {
 }
@@ -143036,6 +143059,8 @@ async function installWindowsMiseShim(extractedMiseBinDir, miseShimPath) {
  * and mise falls back to file shims.
  */
 async function installShimFromZip(extractedMiseBinDir, miseShimPath, zipPath, version, assetName) {
+    if (shimRunState.skipped)
+        return;
     const decision = await shimInstallDecision({
         platform: process.platform,
         sha256: getInput('sha256'),
@@ -143046,6 +143071,11 @@ async function installShimFromZip(extractedMiseBinDir, miseShimPath, zipPath, ve
             await verifyDownloadedMiseAsset(zipPath, version, assetName, true);
         }
     });
+    const action = settleShimDecision(shimRunState, decision);
+    if (action === 'remove') {
+        // A shim restored from the cache was not verified in this run.
+        await fs.promises.rm(miseShimPath, { force: true });
+    }
     if (!decision.install) {
         if (decision.reason) {
             warning(`Not installing mise-shim.exe because the mise archive could not be verified as a release asset (${decision.reason}). mise can fall back to file shim mode on Windows.`);
@@ -143056,6 +143086,10 @@ async function installShimFromZip(extractedMiseBinDir, miseShimPath, zipPath, ve
 }
 async function ensureWindowsMiseShim(miseBinPath, miseShimPath, version) {
     if (process.platform !== 'win32')
+        return;
+    // The install step already refused the shim; downloading the same zip again
+    // would repeat the same failing check.
+    if (shimRunState.skipped)
         return;
     if (fs.existsSync(miseShimPath))
         return;

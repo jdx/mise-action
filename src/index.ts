@@ -32,6 +32,8 @@ import { verifyAgainstPackslip } from './packslip.js'
 import { moveFile, tempRoot } from './file-move.js'
 import {
   runQuiet,
+  createShimRunState,
+  settleShimDecision,
   shimInstallDecision,
   verifyExtractedBinary,
   verifyInstalledBinary,
@@ -61,6 +63,7 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const verifiedShasums = new Map<string, string>()
 
 type DownloadTool = 'curl' | 'wget'
+const shimRunState = createShimRunState()
 let cachedDownloadTool: DownloadTool | undefined
 class MiseIntegrityMismatchError extends Error {}
 
@@ -1010,6 +1013,7 @@ async function installShimFromZip(
   version: string,
   assetName: string
 ): Promise<void> {
+  if (shimRunState.skipped) return
   const decision = await shimInstallDecision({
     platform: process.platform,
     sha256: core.getInput('sha256'),
@@ -1020,6 +1024,11 @@ async function installShimFromZip(
       await verifyDownloadedMiseAsset(zipPath, version, assetName, true)
     }
   })
+  const action = settleShimDecision(shimRunState, decision)
+  if (action === 'remove') {
+    // A shim restored from the cache was not verified in this run.
+    await fs.promises.rm(miseShimPath, { force: true })
+  }
   if (!decision.install) {
     if (decision.reason) {
       core.warning(
@@ -1037,6 +1046,9 @@ async function ensureWindowsMiseShim(
   version?: string
 ): Promise<void> {
   if (process.platform !== 'win32') return
+  // The install step already refused the shim; downloading the same zip again
+  // would repeat the same failing check.
+  if (shimRunState.skipped) return
   if (fs.existsSync(miseShimPath)) return
 
   core.info(

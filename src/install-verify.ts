@@ -135,6 +135,13 @@ export async function verifyInstalledBinary(
   )
 }
 
+export interface ShimDecision {
+  install: boolean
+  /** The zip failed the check, so a shim already on disk is not trusted. */
+  removeExisting?: boolean
+  reason?: string
+}
+
 /**
  * With `sha256` set only `mise.exe` is checked against the configured digest,
  * so `mise-shim.exe` from the same zip is installed only when the zip itself
@@ -144,7 +151,7 @@ export async function shimInstallDecision(opts: {
   platform: string
   sha256: string
   verifyArchive: () => Promise<void>
-}): Promise<{ install: boolean; reason?: string }> {
+}): Promise<ShimDecision> {
   if (opts.platform !== 'win32') return { install: false }
   if (!opts.sha256) return { install: true }
   try {
@@ -152,6 +159,40 @@ export async function shimInstallDecision(opts: {
     return { install: true }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    return { install: false, reason: sanitizeToolOutput(message) }
+    return {
+      install: false,
+      removeExisting: true,
+      reason: sanitizeToolOutput(message)
+    }
   }
+}
+
+/** What this run has done about `mise-shim.exe`. */
+export interface ShimRunState {
+  /** A shim was verified and installed in this run. */
+  installed: boolean
+  /** The shim was refused in this run; do not try again. */
+  skipped: boolean
+}
+
+export function createShimRunState(): ShimRunState {
+  return { installed: false, skipped: false }
+}
+
+/**
+ * Records a decision and says what to do with the shim file. A refusal removes
+ * a shim that is already there (for example restored from the cache), unless
+ * this run verified and installed it.
+ */
+export function settleShimDecision(
+  state: ShimRunState,
+  decision: ShimDecision
+): 'install' | 'remove' | 'leave' {
+  if (decision.install) {
+    state.installed = true
+    return 'install'
+  }
+  if (!decision.removeExisting) return 'leave'
+  state.skipped = true
+  return state.installed ? 'leave' : 'remove'
 }
