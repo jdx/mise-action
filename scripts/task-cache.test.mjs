@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import test from 'node:test'
 import {
@@ -62,7 +64,7 @@ test('spaces and ordinary characters are safe', () => {
   assert.equal(unsafeTaskCacheDirReason('/c/a.b_c-d~e@f'), undefined)
   // Not patterns to the cache library, and common in Windows paths.
   assert.equal(
-    unsafeTaskCacheDirReason('C:\\Program Files (x86)\\{a}!b'),
+    unsafeTaskCacheDirReason('C:\\Program Files (x86)\\{a}!b', 'win32'),
     undefined
   )
 })
@@ -91,4 +93,37 @@ test('the task cache is skipped when unsafe or overlapping the data directory', 
   assert.match(nested, /\/d\/mise\/cache\/task-artifacts/)
   assert.match(nested, /\/d\/mise\b/)
   assert.ok(taskCacheSkipReason('/d', '/d/mise', 'linux'))
+})
+
+test('a path that changes under trim is unsafe, inner spaces are not', () => {
+  for (const dir of ['/c/tasks ', ' /c/tasks', '/c/tasks\t']) {
+    assert.match(unsafeTaskCacheDirReason(dir, 'linux'), /whitespace/, JSON.stringify(dir))
+  }
+  assert.equal(unsafeTaskCacheDirReason('/c/my tasks', 'linux'), undefined)
+})
+
+test('a backslash is unsafe on POSIX only', () => {
+  assert.match(unsafeTaskCacheDirReason('/tmp/a\\b', 'linux'), /backslash/)
+  assert.match(unsafeTaskCacheDirReason('/tmp/a\\b', 'darwin'), /backslash/)
+  assert.equal(unsafeTaskCacheDirReason('C:\\a\\b', 'win32'), undefined)
+})
+
+test('links are resolved before the overlap check', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-')))
+  const data = path.join(root, 'data', 'mise')
+  fs.mkdirSync(data, { recursive: true })
+  fs.mkdirSync(path.join(root, 'other'))
+  fs.symlinkSync(data, path.join(root, 'link'))
+  fs.symlinkSync(path.join(root, 'other'), path.join(root, 'olink'))
+  // A link into the data directory.
+  assert.match(taskCacheSkipReason(path.join(root, 'link'), data, 'linux'), /overlap/)
+  assert.match(taskCacheSkipReason(path.join(root, 'link', 'tasks'), data, 'linux'), /overlap/)
+  // A missing leaf under a linked parent.
+  assert.match(
+    taskCacheSkipReason(path.join(root, 'link', 'a', 'b'), data, 'linux'),
+    /overlap/
+  )
+  // Unrelated directories, one behind a link.
+  assert.equal(taskCacheSkipReason(path.join(root, 'olink', 'tasks'), data, 'linux'), undefined)
+  assert.equal(taskCacheSkipReason(path.join(root, 'nope', 'tasks'), data, 'linux'), undefined)
 })

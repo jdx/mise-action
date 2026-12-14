@@ -1,3 +1,4 @@
+import * as fs from 'fs'
 import * as path from 'path'
 
 /**
@@ -50,10 +51,20 @@ export function maySaveTaskCache(
  * Why the task cache directory can't go through `@actions/cache`, or undefined
  * when it can. The cache library joins paths with newlines and expands each as
  * a glob pattern, so a directory name holding a line break or a glob character
- * would save other paths. Spaces are fine.
+ * would save other paths. The library also trims each pattern, and on Linux
+ * and macOS reads a backslash as an escape. Spaces inside a name are fine.
  */
-export function unsafeTaskCacheDirReason(dir: string): string | undefined {
+export function unsafeTaskCacheDirReason(
+  dir: string,
+  platform: NodeJS.Platform = process.platform
+): string | undefined {
   if (/[\r\n]/.test(dir)) return 'its path contains a line break'
+  if (dir !== dir.trim()) {
+    return 'its path starts or ends with whitespace, which the cache library trims'
+  }
+  if (platform !== 'win32' && dir.includes('\\')) {
+    return 'its path contains a backslash, which the cache library reads as an escape'
+  }
   // The cache library's glob matching has braces, extended patterns and
   // negation turned off, so only these are patterns in an absolute path.
   const glob = /[*?[\]]/.exec(dir)
@@ -87,6 +98,31 @@ export function directoriesNest(
 }
 
 /**
+ * The path with links resolved: the real path of `p` when it exists, else the
+ * real path of its deepest existing ancestor with the missing parts appended.
+ * `realpath` throws when a path does not exist.
+ */
+export function resolveExisting(
+  p: string,
+  platform: NodeJS.Platform = process.platform,
+  realpath: (p: string) => string = fs.realpathSync
+): string {
+  const pp = platform === 'win32' ? path.win32 : path.posix
+  const rest: string[] = []
+  let cur = pp.resolve(p)
+  for (;;) {
+    try {
+      return pp.join(realpath(cur), ...rest.reverse())
+    } catch {
+      const parent = pp.dirname(cur)
+      if (parent === cur) return pp.resolve(p)
+      rest.push(pp.basename(cur))
+      cur = parent
+    }
+  }
+}
+
+/**
  * Why the task cache must be skipped, or undefined when it may be used. A
  * directory inside the mise data directory is already saved by the main cache
  * under a key that ignores `cache_tasks_key`.
@@ -94,11 +130,18 @@ export function directoriesNest(
 export function taskCacheSkipReason(
   dir: string,
   miseDataDir: string,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  realpath: (p: string) => string = fs.realpathSync
 ): string | undefined {
-  const unsafe = unsafeTaskCacheDirReason(dir)
+  const unsafe = unsafeTaskCacheDirReason(dir, platform)
   if (unsafe) return unsafe
-  if (directoriesNest(dir, miseDataDir, platform)) {
+  if (
+    directoriesNest(
+      resolveExisting(dir, platform, realpath),
+      resolveExisting(miseDataDir, platform, realpath),
+      platform
+    )
+  ) {
     return `the task cache directory ${dir} and the mise data directory ${miseDataDir} overlap, so the main cache already holds it`
   }
   return undefined

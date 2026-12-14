@@ -11,6 +11,7 @@ import * as Handlebars from 'handlebars'
 import { cacheKeyToSave } from './cache-save.js'
 import { cachePeriod } from './cache-period.js'
 import { configFileGlobs, templateUsesFileHash } from './config-hash.js'
+import { withGuardedStdout } from './stdout-guard.js'
 import { parseDuration, withThrottleRetry } from './cache-retry.js'
 import {
   CURL_WRITE_OUT,
@@ -501,7 +502,7 @@ async function restoreMiseCache(): Promise<string | undefined> {
   core.saveState('MISE_DIR', cachePath)
 
   const cacheKey = await retryCache('restore', () =>
-    cache.restoreCache([cachePath], primaryKey)
+    withGuardedStdout(() => cache.restoreCache([cachePath], primaryKey))
   )
   core.setOutput('cache-hit', Boolean(cacheKey))
 
@@ -893,7 +894,11 @@ async function restoreMiseBinCache(
   paths: string[]
 ): Promise<void> {
   try {
-    if (await retryCache('restore', () => cache.restoreCache(paths, key))) {
+    if (
+      await retryCache('restore', () =>
+        withGuardedStdout(() => cache.restoreCache(paths, key))
+      )
+    ) {
       core.info(`mise binary restored from key: ${key}`)
     }
   } catch (err) {
@@ -1757,7 +1762,7 @@ async function restoreTaskCache(): Promise<void> {
     core.saveState('TASK_CACHE_DIR', dir)
     core.saveState('TASK_CACHE_KEY', saveKey)
     const restored = await retryCache('restore', () =>
-      cache.restoreCache([dir], saveKey, restoreKeys)
+      withGuardedStdout(() => cache.restoreCache([dir], saveKey, restoreKeys))
     )
     core.info(
       restored

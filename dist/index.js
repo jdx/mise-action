@@ -93950,6 +93950,39 @@ function configFileGlobs(cwd) {
 }
 
 /**
+ * `@actions/core` writes each workflow command as a write of its own that
+ * starts with `::`, with newlines in its data escaped. So inside one string
+ * chunk, a line after the first that starts with `::` can only come from text
+ * we do not control, such as a cache key logged by `@actions/cache`.
+ */
+function neutralizeWorkflowCommands(chunk) {
+    const nl = chunk.search(/[\r\n]/);
+    if (nl === -1)
+        return chunk;
+    const head = chunk.slice(0, nl);
+    const tail = chunk
+        .slice(nl)
+        .replace(/([\r\n][ \t]*)::/g, '$1: :')
+        .replace(/##\[/g, '## [');
+    return head + tail;
+}
+/** Run `fn` with stdout writes passed through `neutralizeWorkflowCommands`. */
+async function withGuardedStdout(fn, stream = process.stdout) {
+    const original = stream.write;
+    const guarded = function (chunk, ...args) {
+        const next = typeof chunk === 'string' ? neutralizeWorkflowCommands(chunk) : chunk;
+        return original.call(stream, next, ...args);
+    };
+    stream.write = guarded;
+    try {
+        return await fn();
+    }
+    finally {
+        stream.write = original;
+    }
+}
+
+/**
  * Retry cache restores and saves that GitHub throttles with HTTP 429.
  *
  * `@actions/cache` swallows the 429: it logs a warning and reports a miss
@@ -142137,11 +142170,18 @@ function maySaveTaskCache(eventName, saveOnPullRequest) {
  * Why the task cache directory can't go through `@actions/cache`, or undefined
  * when it can. The cache library joins paths with newlines and expands each as
  * a glob pattern, so a directory name holding a line break or a glob character
- * would save other paths. Spaces are fine.
+ * would save other paths. The library also trims each pattern, and on Linux
+ * and macOS reads a backslash as an escape. Spaces inside a name are fine.
  */
-function unsafeTaskCacheDirReason(dir) {
+function unsafeTaskCacheDirReason(dir, platform = process.platform) {
     if (/[\r\n]/.test(dir))
         return 'its path contains a line break';
+    if (dir !== dir.trim()) {
+        return 'its path starts or ends with whitespace, which the cache library trims';
+    }
+    if (platform !== 'win32' && dir.includes('\\')) {
+        return 'its path contains a backslash, which the cache library reads as an escape';
+    }
     // The cache library's glob matching has braces, extended patterns and
     // negation turned off, so only these are patterns in an absolute path.
     const glob = /[*?[\]]/.exec(dir);
@@ -142167,15 +142207,37 @@ function directoriesNest(a, b, platform = process.platform) {
     return inside(x, y) || inside(y, x);
 }
 /**
+ * The path with links resolved: the real path of `p` when it exists, else the
+ * real path of its deepest existing ancestor with the missing parts appended.
+ * `realpath` throws when a path does not exist.
+ */
+function resolveExisting(p, platform = process.platform, realpath = fs.realpathSync) {
+    const pp = platform === 'win32' ? path$2.win32 : path$2.posix;
+    const rest = [];
+    let cur = pp.resolve(p);
+    for (;;) {
+        try {
+            return pp.join(realpath(cur), ...rest.reverse());
+        }
+        catch {
+            const parent = pp.dirname(cur);
+            if (parent === cur)
+                return pp.resolve(p);
+            rest.push(pp.basename(cur));
+            cur = parent;
+        }
+    }
+}
+/**
  * Why the task cache must be skipped, or undefined when it may be used. A
  * directory inside the mise data directory is already saved by the main cache
  * under a key that ignores `cache_tasks_key`.
  */
-function taskCacheSkipReason(dir, miseDataDir, platform = process.platform) {
-    const unsafe = unsafeTaskCacheDirReason(dir);
+function taskCacheSkipReason(dir, miseDataDir, platform = process.platform, realpath = fs.realpathSync) {
+    const unsafe = unsafeTaskCacheDirReason(dir, platform);
     if (unsafe)
         return unsafe;
-    if (directoriesNest(dir, miseDataDir, platform)) {
+    if (directoriesNest(resolveExisting(dir, platform, realpath), resolveExisting(miseDataDir, platform, realpath), platform)) {
         return `the task cache directory ${dir} and the mise data directory ${miseDataDir} overlap, so the main cache already holds it`;
     }
     return undefined;
@@ -142622,7 +142684,7 @@ async function restoreMiseCache() {
     const primaryKey = await processCacheKeyTemplate(cacheKeyTemplate);
     saveState('PRIMARY_KEY', primaryKey);
     saveState('MISE_DIR', cachePath);
-    const cacheKey = await retryCache('restore', () => restoreCache([cachePath], primaryKey));
+    const cacheKey = await retryCache('restore', () => withGuardedStdout(() => restoreCache([cachePath], primaryKey)));
     setOutput('cache-hit', Boolean(cacheKey));
     if (!cacheKey) {
         info(`mise cache not found for ${primaryKey}`);
@@ -142926,7 +142988,7 @@ function readRecordedMiseVersion(versionFile) {
 }
 async function restoreMiseBinCache(key, paths) {
     try {
-        if (await retryCache('restore', () => restoreCache(paths, key))) {
+        if (await retryCache('restore', () => withGuardedStdout(() => restoreCache(paths, key)))) {
             info(`mise binary restored from key: ${key}`);
         }
     }
@@ -143604,7 +143666,7 @@ async function restoreTaskCache() {
         const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1', crypto$1.randomBytes(4).toString('hex'));
         saveState('TASK_CACHE_DIR', dir);
         saveState('TASK_CACHE_KEY', saveKey);
-        const restored = await retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys));
+        const restored = await retryCache('restore', () => withGuardedStdout(() => restoreCache([dir], saveKey, restoreKeys)));
         info(restored
             ? `mise task cache restored from key: ${JSON.stringify(restored)}`
             : `mise task cache not found for ${restoreKeys[0]}`);
