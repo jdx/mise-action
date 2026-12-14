@@ -12,7 +12,15 @@ const BASE_DELAY_MS = 2000
 const MAX_DELAY_MS = 30_000
 
 /** A failure that another attempt cannot fix. */
-export class NonRetryableError extends Error {}
+export class NonRetryableError extends Error {
+  /** HTTP status of the failed download, when it had one. */
+  status?: number
+}
+
+/** Whether `err` is a download that failed with HTTP 404. */
+export function isNotFoundError(err: unknown): boolean {
+  return err instanceof NonRetryableError && err.status === 404
+}
 
 /**
  * Whether another attempt could succeed. `undefined` means no HTTP response; a
@@ -152,7 +160,7 @@ export function downloadError(failure: DownloadFailure): Error {
   const msg = `Could not download ${describeUrl(failure.url)} (${where})${detail}`
   return isRetryableStatus(failure.status) && !failure.localError
     ? new Error(msg)
-    : new NonRetryableError(msg)
+    : Object.assign(new NonRetryableError(msg), { status: failure.status })
 }
 
 /** Why a response was refused although the tool may have finished. */
