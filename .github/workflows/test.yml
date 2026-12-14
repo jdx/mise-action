@@ -227,14 +227,35 @@ jobs:
           cutoff=$(date -u -d '24 hours ago' +%s)
           gh api "repos/jdx/mise/releases/tags/v$version" | jq -e --argjson cutoff "$cutoff" \
             '.draft == false and .prerelease == false and (.published_at | fromdateiso8601) <= $cutoff'
-      - name: Install an age-filtered 2024 mise release
+      - name: Install an age-filtered older mise release
         uses: $/
+        with:
+          cache: false
+          env: false
+          install: false
+          minimum_release_age: 2026-01-15
+          mise_dir: ${{ runner.temp }}/mise-age-older
+      - name: Check the age-filtered older release
+        shell: bash
+        run: |
+          version=$("$RUNNER_TEMP/mise-age-older/bin/mise" version --json | jq -r '.version | split(" ")[0]')
+          test "$version" = 2026.1.2
+      - name: Reject a release older than the action installs without a pin
+        id: age-below-floor
+        uses: $/
+        continue-on-error: true
         with:
           cache: false
           env: false
           install: false
           minimum_release_age: 2024-09-06
           mise_dir: ${{ runner.temp }}/mise-age-2024
+      - name: Check the release below the floor was rejected
+        if: steps.age-below-floor.outcome != 'failure'
+        run: exit 1
+      - name: Check nothing was installed for the rejected release
+        shell: bash
+        run: test ! -e "$RUNNER_TEMP/mise-age-2024/bin/mise"
       - name: Install the latest mise release
         uses: $/
         with:
