@@ -20,8 +20,25 @@ import {
   isNotFoundError,
   parseCurlTrailer,
   redirectedHost,
+  refusalError,
+  type Refusal,
   retryDownload
 } from './download-retry.js'
+import {
+  curlArgs,
+  type DownloadLimits,
+  type DownloadTool,
+  FILE_LIMITS,
+  leftHttps,
+  nativeToolNames,
+  pickNativeTool,
+  redirectLocations,
+  runDownloadTool,
+  TEXT_LIMITS,
+  wgetArgs,
+  wgetFlavor,
+  type WgetFlavor
+} from './download-tool.js'
 import {
   readCachedShasums,
   readRegularFile,
@@ -84,9 +101,10 @@ const MISE_MINISIGN_PUBLIC_KEY =
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const verifiedShasums = new Map<string, string>()
 
-type DownloadTool = 'curl' | 'wget'
 const shimRunState = createShimRunState()
-let cachedDownloadTool: DownloadTool | undefined
+let cachedDownloadTool:
+  | { tool: DownloadTool; command: string; wget?: WgetFlavor }
+  | undefined
 class MiseIntegrityMismatchError extends Error {}
 
 async function run(): Promise<void> {
@@ -995,16 +1013,51 @@ async function ensureWindowsMiseShim(
   }
 }
 
-async function getDownloadTool(): Promise<DownloadTool> {
+async function getDownloadTool(): Promise<
+  NonNullable<typeof cachedDownloadTool>
+> {
   if (cachedDownloadTool) return cachedDownloadTool
-  if (await io.which('curl')) {
-    cachedDownloadTool = 'curl'
-  } else if (await io.which('wget')) {
-    cachedDownloadTool = 'wget'
-  } else {
-    throw new Error('Neither curl nor wget is available to download mise')
+  // Run the tools by the full path of a native executable: spawning without
+  // a shell cannot start the .cmd or .bat wrappers Windows may find first.
+  const find = async (name: string): Promise<string | undefined> => {
+    for (const file of nativeToolNames(name, process.platform)) {
+      const found = pickNativeTool(await io.findInPath(file), process.platform)
+      if (found) return found
+    }
+    return undefined
   }
-  core.info(`Using ${cachedDownloadTool} to download mise`)
+  const curl = await find('curl')
+  const wget = curl ? undefined : await find('wget')
+  if (curl) {
+    cachedDownloadTool = { tool: 'curl', command: curl }
+  } else if (wget) {
+    // GNU and BusyBox wget take different options, and BusyBox rejects the
+    // ones it doesn't know, so ask which one this is.
+    const probe = await runDownloadTool(
+      wget,
+      ['--version'],
+      undefined,
+      TEXT_LIMITS
+    ).catch(() => undefined)
+    cachedDownloadTool = {
+      tool: 'wget',
+      command: wget,
+      wget: wgetFlavor(probe ? probe.stdout + probe.stderr : '')
+    }
+  } else {
+    const wrappers =
+      process.platform === 'win32'
+        ? (await io.findInPath('curl')).length +
+            (await io.findInPath('wget')).length >
+          0
+        : false
+    throw new Error(
+      wrappers
+        ? 'Neither curl nor wget is available as a native executable (only .cmd or .bat wrappers were found) to download mise'
+        : 'Neither curl nor wget is available to download mise'
+    )
+  }
+  core.info(`Using ${cachedDownloadTool.tool} to download mise`)
   return cachedDownloadTool
 }
 
@@ -1018,6 +1071,8 @@ interface DownloadResponse {
   tool: 'curl' | 'wget'
   /** The tool could not write the file (disk full, bad path): retrying won't help. */
   localError: boolean
+  /** The response broke a limit or left https; its file has been removed. */
+  refused?: Refusal
 }
 
 /**
@@ -1029,81 +1084,103 @@ interface DownloadResponse {
  */
 async function requestOnce(
   url: string,
+  limits: DownloadLimits,
   filePath?: string
 ): Promise<DownloadResponse> {
-  const tool = await getDownloadTool()
-  const opts = { silent: true, ignoreReturnCode: true }
-  if (tool === 'curl') {
-    // The body always goes to a file and `--write-out` carries no newline:
-    // MSYS curl.exe (Rtools, Git for Windows) splits a literal newline in the
-    // argument, which broke reading the status from a stdout that also held
-    // the body.
-    const tempDir = filePath
-      ? undefined
-      : await fs.promises.mkdtemp(
-          path.join(tempRoot(process.env, os.tmpdir()), 'mise-action-')
-        )
-    const outPath = filePath ?? path.join(tempDir as string, 'body')
-    try {
-      const rsp = await exec.getExecOutput(
-        'curl',
-        ['-sSL', '-w', CURL_WRITE_OUT, '--output', outPath, url],
-        opts
+  const { tool, command, wget } = await getDownloadTool()
+  // The body always goes to a file, where its size can be checked before it
+  // is read. For curl this also keeps stdout to the `--write-out` trailer,
+  // which carries no newline: MSYS curl.exe (Rtools, Git for Windows) splits
+  // a literal newline in the argument, which broke reading the status from a
+  // stdout that also held the body.
+  const tempDir = filePath
+    ? undefined
+    : await fs.promises.mkdtemp(
+        path.join(tempRoot(process.env, os.tmpdir()), 'mise-action-')
+      )
+  const outPath = filePath ?? path.join(tempDir as string, 'body')
+  // A failed transfer may leave no file; after a successful one a read error
+  // is real and must surface rather than look like an empty body. The runner
+  // has already checked the file against the size limit.
+  const readBody = async (exitCode: number, refused?: Refusal) =>
+    tempDir && exitCode === 0 && !refused
+      ? fs.promises.readFile(outPath, 'utf8')
+      : ''
+  try {
+    if (tool === 'curl') {
+      const rsp = await runDownloadTool(
+        command,
+        curlArgs(url, outPath, CURL_WRITE_OUT, limits),
+        outPath,
+        limits
       )
       const { status, effectiveUrl } = parseCurlTrailer(rsp.stdout)
+      // curl exit 63: larger than --max-filesize; exit 1 with a non-https
+      // URL: `--proto-redir` refused a redirect away from https.
+      const refused =
+        rsp.limit ??
+        (rsp.exitCode === 63
+          ? 'size'
+          : rsp.exitCode === 1 && effectiveUrl && leftHttps(effectiveUrl, [])
+            ? 'redirect'
+            : undefined)
       return {
         exitCode: rsp.exitCode,
         status,
         host: hostOf(effectiveUrl),
-        // A failed transfer may leave no file; after a successful one a read
-        // error is real and must surface rather than look like an empty body.
-        body:
-          tempDir && rsp.exitCode === 0
-            ? await fs.promises.readFile(outPath, 'utf8')
-            : '',
+        body: await readBody(rsp.exitCode, refused),
         tool,
         // curl exit 23: write error
-        localError: rsp.exitCode === 23
+        localError: rsp.exitCode === 23,
+        refused
       }
-    } finally {
-      if (tempDir) await io.rmRF(tempDir)
     }
-  }
-  const rsp = await exec.getExecOutput(
-    'wget',
-    ['-q', '--tries=1', '--server-response', '-O', filePath ?? '-', url],
-    opts
-  )
-  const statuses = [...rsp.stderr.matchAll(/HTTP\/\S+\s+(\d{3})/g)]
-  const last = statuses[statuses.length - 1]
-  // Each redirect prints a `Location:` header, possibly relative to the
-  // previous hop; following them all gives the host that answered last.
-  const locations = [...rsp.stderr.matchAll(/^\s*Location:\s*(\S+)/gim)].map(
-    m => m[1]
-  )
-  return {
-    exitCode: rsp.exitCode,
-    status: last ? Number(last[1]) : undefined,
-    host: redirectedHost(url, locations),
-    body: rsp.stdout,
-    tool,
-    // wget exit 3: file I/O error
-    localError: rsp.exitCode === 3
+    const rsp = await runDownloadTool(
+      command,
+      wgetArgs(url, outPath, wget ?? 'unknown'),
+      outPath,
+      limits
+    )
+    const statuses = [...rsp.stderr.matchAll(/HTTP\/\S+\s+(\d{3})/g)]
+    const last = statuses[statuses.length - 1]
+    // Each followed redirect prints a `Location:` header, possibly relative
+    // to the previous hop; following them all gives the host that answered last.
+    const locations = redirectLocations(rsp.stderr)
+    const refused =
+      rsp.limit ?? (leftHttps(url, locations) ? 'redirect' : undefined)
+    return {
+      exitCode: rsp.exitCode,
+      status: last ? Number(last[1]) : undefined,
+      host: redirectedHost(url, locations),
+      body: await readBody(rsp.exitCode, refused),
+      tool,
+      // wget exit 3: file I/O error
+      localError: rsp.exitCode === 3,
+      refused
+    }
+  } finally {
+    if (tempDir) await io.rmRF(tempDir)
   }
 }
 
 /**
  * Download `url` with retries (see download-retry.ts) and return the body, or
  * write it to `filePath` and return an empty string. With `notFoundOk`, an
- * HTTP 404 returns undefined instead of failing.
+ * HTTP 404 returns undefined instead of failing. Text bodies and files have
+ * separate size and time limits (see download-tool.ts).
  */
 async function download(
   url: string,
   opts: { filePath?: string; notFoundOk?: boolean } = {}
 ): Promise<string | undefined> {
+  const limits = opts.filePath ? FILE_LIMITS : TEXT_LIMITS
   return retryDownload(
     async () => {
-      const rsp = await requestOnce(url, opts.filePath)
+      const rsp = await requestOnce(url, limits, opts.filePath)
+      if (rsp.refused) {
+        if (opts.filePath) await io.rmRF(opts.filePath)
+        throw refusalError(url, rsp.refused, limits)
+      }
       if (opts.notFoundOk && rsp.status === 404) return undefined
       const ok =
         rsp.exitCode === 0 &&
