@@ -93954,17 +93954,24 @@ function configFileGlobs(cwd) {
  * starts with `::`, with newlines in its data escaped. So inside one string
  * chunk, a line after the first that starts with `::` can only come from text
  * we do not control, such as a cache key logged by `@actions/cache`.
+ *
+ * The runner also reads the older `##[command]` form, and finds that marker
+ * anywhere in a line. `@actions/core` never writes it, so it is broken up
+ * wherever it appears, the first line included.
  */
 function neutralizeWorkflowCommands(chunk) {
-    const nl = chunk.search(/[\r\n]/);
+    const text = chunk.replaceAll('##[', '## [');
+    const nl = text.search(/[\r\n]/);
     if (nl === -1)
-        return chunk;
-    const head = chunk.slice(0, nl);
-    const tail = chunk
-        .slice(nl)
-        .replace(/([\r\n][ \t]*)::/g, '$1: :')
-        .replace(/##\[/g, '## [');
-    return head + tail;
+        return text;
+    return (text.slice(0, nl) + text.slice(nl).replace(/([\r\n][ \t]*)::/g, '$1: :'));
+}
+/**
+ * A value from outside (a cache key the service returned) as one log line:
+ * JSON quoting escapes line breaks, and the `##[` marker is broken up.
+ */
+function quoteForLog(value) {
+    return JSON.stringify(value).replaceAll('##[', '## [');
 }
 /** Run `fn` with stdout writes passed through `neutralizeWorkflowCommands`. */
 async function withGuardedStdout(fn, stream = process.stdout) {
@@ -142690,7 +142697,7 @@ async function restoreMiseCache() {
         info(`mise cache not found for ${primaryKey}`);
     }
     else {
-        info(`mise cache restored from key: ${JSON.stringify(cacheKey)}`);
+        info(`mise cache restored from key: ${quoteForLog(cacheKey)}`);
     }
     return cacheKeyToSave(primaryKey, cacheKey);
 }
@@ -143668,7 +143675,7 @@ async function restoreTaskCache() {
         saveState('TASK_CACHE_KEY', saveKey);
         const restored = await retryCache('restore', () => withGuardedStdout(() => restoreCache([dir], saveKey, restoreKeys)));
         info(restored
-            ? `mise task cache restored from key: ${JSON.stringify(restored)}`
+            ? `mise task cache restored from key: ${quoteForLog(restored)}`
             : `mise task cache not found for ${restoreKeys[0]}`);
     });
 }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   neutralizeWorkflowCommands,
+  quoteForLog,
   withGuardedStdout
 } from '../src/stdout-guard.ts'
 
@@ -65,4 +66,18 @@ test('the wrapper restores write when fn throws', async () => {
     /boom/
   )
   assert.equal(stream.write, original)
+})
+
+test('##[ is rewritten on the first line too', () => {
+  assert.equal(
+    neutralizeWorkflowCommands('Cache hit for: k##[add-path]/x\n'),
+    'Cache hit for: k## [add-path]/x\n'
+  )
+  assert.equal(neutralizeWorkflowCommands('##[error]x'), '## [error]x')
+})
+
+test('quoteForLog keeps a key on one line with no command marker', () => {
+  assert.equal(quoteForLog('k\n::add-path::/x'), '"k\\n::add-path::/x"')
+  assert.equal(quoteForLog('k##[add-path]/x'), '"k## [add-path]/x"')
+  assert.equal(quoteForLog('mise-v1-linux'), '"mise-v1-linux"')
 })

@@ -11,7 +11,7 @@ import * as Handlebars from 'handlebars'
 import { cacheKeyToSave } from './cache-save.js'
 import { cachePeriod } from './cache-period.js'
 import { configFileGlobs, templateUsesFileHash } from './config-hash.js'
-import { withGuardedStdout } from './stdout-guard.js'
+import { quoteForLog, withGuardedStdout } from './stdout-guard.js'
 import { parseDuration, withThrottleRetry } from './cache-retry.js'
 import {
   CURL_WRITE_OUT,
@@ -509,7 +509,7 @@ async function restoreMiseCache(): Promise<string | undefined> {
   if (!cacheKey) {
     core.info(`mise cache not found for ${primaryKey}`)
   } else {
-    core.info(`mise cache restored from key: ${JSON.stringify(cacheKey)}`)
+    core.info(`mise cache restored from key: ${quoteForLog(cacheKey)}`)
   }
 
   return cacheKeyToSave(primaryKey, cacheKey)
@@ -1766,7 +1766,7 @@ async function restoreTaskCache(): Promise<void> {
     )
     core.info(
       restored
-        ? `mise task cache restored from key: ${JSON.stringify(restored)}`
+        ? `mise task cache restored from key: ${quoteForLog(restored)}`
         : `mise task cache not found for ${restoreKeys[0]}`
     )
   })
