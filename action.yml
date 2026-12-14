@@ -25,7 +25,9 @@ inputs:
       Accepts relative durations such as 24h, 7d, 6mo, or 1y, and absolute ISO dates or timestamps.
   sha256:
     required: false
-    description: The SHA256 checksum of the mise binary to verify the download.
+    description: |
+      The SHA256 checksum of the mise binary (the extracted mise executable, not the archive) to verify the download.
+      The binary is checked before it is installed. On Windows, mise-shim.exe is installed only when the release archive also verifies against the release's signed checksums; otherwise the action warns and mise uses file shims.
   mise_dir:
     required: false
     description: |
