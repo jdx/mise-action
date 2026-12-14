@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isOlderThan, parseMinVersion } from '../src/min-version.ts'
+import { cachedMiseUpdateReason, checkUnpinnedFloor, isOlderThan, parseMinVersion, UNPINNED_MISE_FLOOR } from '../src/min-version.ts'
 
 test('parses an empty input as unset', () => {
   assert.equal(parseMinVersion(''), '')
@@ -30,4 +30,28 @@ test('compares each part numerically', () => {
 test('treats an unparseable version as older', () => {
   assert.equal(isOlderThan('', '2026.12.0'), true)
   assert.equal(isOlderThan('garbage', '2026.12.0'), true)
+})
+
+test('the unpinned floor is the first mise with the global --locked flag', () => {
+  assert.equal(UNPINNED_MISE_FLOOR, '2025.11.11')
+})
+
+test('an unpinned release older than the floor fails', () => {
+  assert.throws(() => checkUnpinnedFloor('2024.1.0'), err => {
+    assert.match(err.message, /selected mise 2024\.1\.0, which is older than 2025\.11\.11/)
+    assert.match(err.message, /`version`/)
+    return true
+  })
+  assert.throws(() => checkUnpinnedFloor('2025.11.10'), /older than 2025\.11\.11/)
+  checkUnpinnedFloor('2025.11.11')
+  checkUnpinnedFloor('2026.12.5')
+})
+
+test('a cached mise is updated when below min_version or the unpinned floor', () => {
+  assert.equal(cachedMiseUpdateReason('2026.12.5', ''), undefined)
+  assert.equal(cachedMiseUpdateReason('2025.11.11', ''), undefined)
+  assert.match(cachedMiseUpdateReason('2025.8.16', ''), /older than 2025\.11\.11/)
+  assert.match(cachedMiseUpdateReason('2026.1.0', '2026.12.0'), /older than min_version 2026\.12\.0/)
+  assert.match(cachedMiseUpdateReason('2025.8.16', '2026.12.0'), /min_version/)
+  assert.equal(cachedMiseUpdateReason('2026.12.0', '2026.12.0'), undefined)
 })
