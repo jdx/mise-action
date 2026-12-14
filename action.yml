@@ -7,7 +7,7 @@ branding:
 inputs:
   version:
     required: false
-    description: The version of mise to use. If not specified, uses the newest release satisfying minimum_release_age.
+    description: The version of mise to use. If not specified, uses the newest release satisfying minimum_release_age, which must be 2025.11.11 or later.
   auto_update:
     required: false
     default: "false"

@@ -142116,6 +142116,36 @@ function parsePlugins(input) {
     return plugins;
 }
 
+const NUMBER = '(0|[1-9]\\d*)';
+const VERSION = `${NUMBER}\\.${NUMBER}\\.${NUMBER}`;
+const VERSION_PATTERN = new RegExp(`^${VERSION}$`);
+// Publication times are Unix seconds, ten digits from 2001 to 2286, so a row
+// cut off inside its timestamp is rejected rather than read as an old date.
+const ROW_PATTERN = new RegExp(`^v(${VERSION})\\t([1-9]\\d{9})$`);
+/**
+ * Parses a mise version taken from an unsigned index: exactly three decimal
+ * numbers without leading zeros, and nothing else. Returns the numeric parts,
+ * or undefined for anything else.
+ */
+function parseExactMiseVersion(version) {
+    const match = VERSION_PATTERN.exec(version);
+    if (!match)
+        return undefined;
+    const parts = match.slice(1).map(Number);
+    return parts.every(Number.isSafeInteger) ? parts : undefined;
+}
+/**
+ * Parses the body of mise.jdx.dev/VERSION. The body is not signed and goes
+ * into log lines, file names and URLs, so anything but a plain version fails
+ * without echoing it.
+ */
+function parseVersionFile(body) {
+    const version = body.trim().replace(/^v/, '');
+    if (!parseExactMiseVersion(version)) {
+        throw new Error('https://mise.jdx.dev/VERSION is not a mise version');
+    }
+    return version;
+}
 /** Select the highest eligible mise calendar version from the published index. */
 function selectMiseRelease(index, cutoff) {
     if (!Number.isFinite(cutoff.getTime())) {
@@ -142126,17 +142156,14 @@ function selectMiseRelease(index, cutoff) {
     for (const line of index.split(/\r?\n/)) {
         if (!line.trim())
             continue;
-        const match = /^v(\d+\.\d+\.\d+)\t(\d+)$/.exec(line);
+        const match = ROW_PATTERN.exec(line);
         if (!match)
             throw new Error('Invalid mise release index row');
         const version = match[1];
-        const key = version.split('.').map(Number);
-        const publishedAt = Number(match[2]);
-        if (!key.every(Number.isSafeInteger) ||
-            !Number.isSafeInteger(publishedAt) ||
-            !Number.isFinite(new Date(publishedAt * 1000).getTime())) {
+        const key = parseExactMiseVersion(version);
+        const publishedAt = Number(match[5]);
+        if (!key)
             throw new Error('Invalid mise release index row');
-        }
         if (publishedAt * 1000 > cutoff.getTime())
             continue;
         // This comparator is only for mise's numeric calendar versions, not tools.
@@ -142151,6 +142178,35 @@ function selectMiseRelease(index, cutoff) {
         }
     }
     return selected;
+}
+// The first mise release with minisign-signed SHASUMS256.txt.
+const MINISIGN_STARTED_AT = [2024, 12, 24];
+/**
+ * Whether `version` is a mise release from before signed checksums. The whole
+ * string must be a version; anything else is not exempt.
+ */
+function miseReleasePredatesMinisign(version) {
+    const parts = parseExactMiseVersion(version.replace(/^v/, ''));
+    if (!parts)
+        return false;
+    for (let i = 0; i < parts.length; i++) {
+        if (parts[i] !== MINISIGN_STARTED_AT[i]) {
+            return parts[i] < MINISIGN_STARTED_AT[i];
+        }
+    }
+    return false;
+}
+/**
+ * Whether mise `version` may be installed without signed checksums. Only a
+ * release the workflow pinned with the `version` input qualifies: an unpinned
+ * version comes from an unsigned index, which must not be able to turn the
+ * check off by naming an old release.
+ */
+function mayInstallWithoutSignedChecksums(version, pinnedVersion) {
+    const pinned = pinnedVersion.trim().replace(/^v/, '');
+    return (Boolean(pinned) &&
+        pinned === version.replace(/^v/, '') &&
+        miseReleasePredatesMinisign(pinned));
 }
 
 // Outputs that already mean something else, and so can't be a tool's name.
@@ -142330,14 +142386,115 @@ function isOlderThan(version, minVersion) {
     }
     return false;
 }
+/**
+ * The oldest mise the action installs or keeps when `version` is not set.
+ * The release index that picks an unpinned mise is not signed, so it could
+ * otherwise pick a genuine old release without `--locked` (added in
+ * 2025.11.11) or `env --redacted` (added in 2025.8.18). A pinned `version` is
+ * never held to it.
+ */
+const UNPINNED_MISE_FLOOR = '2025.11.11';
+/**
+ * Fails when the release selected for an unpinned run, after any raise to
+ * `min_version`, is older than {@link UNPINNED_MISE_FLOOR}.
+ */
+function checkUnpinnedFloor(selected) {
+    if (isOlderThan(selected, UNPINNED_MISE_FLOOR)) {
+        throw new Error(`The mise release index selected mise ${selected}, which is older than ${UNPINNED_MISE_FLOOR}, the oldest release this action installs when \`version\` is not set. Set \`version\` to pin the mise release to install, or raise \`min_version\`.`);
+    }
+}
+/**
+ * Why a cached mise recorded as `recorded` must be updated in a run that does
+ * not pin `version`, or undefined when it can be kept.
+ */
+function cachedMiseUpdateReason(recorded, minVersion) {
+    if (minVersion && isOlderThan(recorded, minVersion)) {
+        return `older than min_version ${minVersion}`;
+    }
+    if (isOlderThan(recorded, UNPINNED_MISE_FLOOR)) {
+        return `older than ${UNPINNED_MISE_FLOOR}, the oldest mise this action keeps when \`version\` is not set`;
+    }
+    return undefined;
+}
 
-// Default cache key template
-const DEFAULT_CACHE_KEY_TEMPLATE = '{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if mise_env}}-{{mise_env}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if bootstrap_hash}}-{{bootstrap_hash}}{{/if}}{{#if plugins_hash}}-{{plugins_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-{{#if file_hash}}{{file_hash}}{{else}}no-config{{/if}}';
 const ROOT_MISE_LOCK_FILE_PATTERNS = [/^\.?mise(?:\.[^.]+)?\.lock$/];
 const CONFIG_DIR_MISE_LOCK_FILE_PATTERNS = [/^mise(?:\.[^.]+)?\.lock$/];
 const CONFIG_MISE_LOCK_FILE_PATTERNS = [/^config(?:\.[^.]+)?\.lock$/];
+/** Whether `startDir` or a parent holds a mise lock file. */
+function hasMiseLockFile(startDir) {
+    let dir = path$2.resolve(startDir);
+    while (true) {
+        if (directoryHasMiseLockFile(dir))
+            return true;
+        const parent = path$2.dirname(dir);
+        if (parent === dir)
+            return false;
+        dir = parent;
+    }
+}
+function directoryHasMiseLockFile(dir) {
+    return (hasMatchingLockFile(dir, ROOT_MISE_LOCK_FILE_PATTERNS) ||
+        hasMatchingLockFile(path$2.join(dir, '.config'), CONFIG_DIR_MISE_LOCK_FILE_PATTERNS) ||
+        hasMatchingLockFile(path$2.join(dir, '.config', 'mise'), [
+            ...ROOT_MISE_LOCK_FILE_PATTERNS,
+            ...CONFIG_MISE_LOCK_FILE_PATTERNS
+        ]) ||
+        hasMatchingLockFile(path$2.join(dir, '.mise'), [
+            ...ROOT_MISE_LOCK_FILE_PATTERNS,
+            ...CONFIG_MISE_LOCK_FILE_PATTERNS
+        ]) ||
+        hasMatchingLockFile(path$2.join(dir, 'mise'), [
+            ...ROOT_MISE_LOCK_FILE_PATTERNS,
+            ...CONFIG_MISE_LOCK_FILE_PATTERNS
+        ]));
+}
+function hasMatchingLockFile(dir, patterns) {
+    try {
+        const stat = fs.statSync(dir, { throwIfNoEntry: false });
+        if (!stat?.isDirectory())
+            return false;
+        return fs
+            .readdirSync(dir, { withFileTypes: true })
+            .some(entry => patterns.some(pattern => pattern.test(entry.name)) &&
+            isRegularFile(dir, entry));
+    }
+    catch {
+        return false;
+    }
+}
+// mise reads a lock file through a symlink, so a link to a regular file counts.
+// A dangling link does not.
+function isRegularFile(dir, entry) {
+    if (entry.isFile())
+        return true;
+    if (!entry.isSymbolicLink())
+        return false;
+    try {
+        return (fs
+            .statSync(path$2.join(dir, entry.name), { throwIfNoEntry: false })
+            ?.isFile() ?? false);
+    }
+    catch {
+        // A link that loops or cannot be stat-ed is not a lock file; keep scanning.
+        return false;
+    }
+}
+/**
+ * Whether to install with `--locked`. A lock file the installed mise cannot
+ * enforce is reported rather than skipped silently.
+ */
+async function useLockedInstall(hasLockFile, miseSupportsLocked, warn) {
+    if (!hasLockFile)
+        return false;
+    if (await miseSupportsLocked())
+        return true;
+    warn('Found a mise lock file, but the installed mise has no `--locked` flag (added in mise 2025.11.11), so the lock file is not enforced. Set `version` to 2025.11.11 or later to enforce it.');
+    return false;
+}
+
+// Default cache key template
+const DEFAULT_CACHE_KEY_TEMPLATE = '{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if mise_env}}-{{mise_env}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if bootstrap_hash}}-{{bootstrap_hash}}{{/if}}{{#if plugins_hash}}-{{plugins_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-{{#if file_hash}}{{file_hash}}{{else}}no-config{{/if}}';
 const MISE_MINISIGN_PUBLIC_KEY = 'RWTC3g8W3z4RZK3V3qv7fa1QY4JEWyBtqIHW+85QlJpZc5yG+uNYNBSZ';
-const MISE_MINISIGN_STARTED_AT = { year: 2024, month: 12, patch: 24 };
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 const verifiedShasums = new Map();
 const shimRunState = createShimRunState();
@@ -142732,14 +142889,18 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
     }
     // The newest release allowed by `minimum_release_age`, raised to
     // `min_version` when that release is older. `min_version` wins over the age
-    // policy because it names a release the workflow knows it needs.
+    // policy because it names a release the workflow knows it needs. Only
+    // unpinned runs resolve a release, and the unsigned index that picks it must
+    // not be able to pick one older than the action supports.
     const resolveLatest = async () => {
-        const latest = cleanVersion(await latestMiseVersion(useMinimumReleaseAge ? minimumReleaseAge : undefined));
+        const latest = await latestMiseVersion(useMinimumReleaseAge ? minimumReleaseAge : undefined);
+        let selected = latest;
         if (minVersion && isOlderThan(latest, minVersion)) {
             info(`Using mise@${minVersion} because the selected mise@${latest} is older than min_version`);
-            return minVersion;
+            selected = minVersion;
         }
-        return latest;
+        checkUnpinnedFloor(selected);
+        return selected;
     };
     const versionFile = path$2.join(miseBinDir, 'mise-version');
     // Read before a binary-cache restore can overwrite the record.
@@ -142771,15 +142932,15 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
         resolvedVersion = await resolveLatest();
         await useBinCache(resolvedVersion);
     }
-    // A cached mise older than `min_version` is updated like `auto_update` does.
-    // Caches without a record are resolved below, which applies the minimum.
+    // A cached mise older than `min_version`, or than the oldest mise an
+    // unpinned run keeps, is updated like `auto_update` does. Caches without a
+    // record are resolved below, which applies both.
     const recordedBeforeMin = readRecordedMiseVersion(versionFile);
-    if (!resolvedVersion &&
-        minVersion &&
-        fs.existsSync(miseBinPath) &&
-        recordedBeforeMin &&
-        isOlderThan(recordedBeforeMin, minVersion)) {
-        info(`Cached mise@${recordedBeforeMin} is older than min_version ${minVersion}; updating`);
+    const updateReason = !resolvedVersion && fs.existsSync(miseBinPath) && recordedBeforeMin
+        ? cachedMiseUpdateReason(recordedBeforeMin, minVersion)
+        : undefined;
+    if (updateReason) {
+        info(`Cached mise@${recordedBeforeMin} is ${updateReason}; updating`);
         resolvedVersion = await resolveLatest();
         await useBinCache(resolvedVersion);
         // Without a binary cache hit the old binary is still in place. Remove it
@@ -142833,11 +142994,13 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
                     if (!isFileInUseError(rmErr))
                         throw rmErr;
                     const recorded = version ? '' : originalRecordedVersion;
-                    // A binary below min_version is not an acceptable fallback; fail
-                    // with the in-use error below instead.
-                    if (recorded &&
-                        recorded !== existingVersion &&
-                        !(minVersion && isOlderThan(recorded, minVersion))) {
+                    // A binary below min_version, or below the floor of an unpinned
+                    // run, is not an acceptable fallback; fail with the in-use error
+                    // below instead.
+                    const tooOld = recorded
+                        ? cachedMiseUpdateReason(recorded, minVersion)
+                        : undefined;
+                    if (recorded && recorded !== existingVersion && !tooOld) {
                         try {
                             await verifyExistingMiseAsset(miseBinPath, recorded, assetNameFor(recorded));
                             warning(`Could not update mise because ${miseBinPath} is in use (${errorMessage(rmErr)}); continuing with the verified existing mise@${recorded}`);
@@ -142852,11 +143015,14 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
                         }
                     }
                     if (!existingInUse) {
-                        // Pinning the installed version only helps when it meets min_version.
-                        const pinAdvice = minVersion && (!recorded || isOlderThan(recorded, minVersion))
+                        // Pinning the installed version only helps when it is acceptable.
+                        const pinAdvice = tooOld || (minVersion && !recorded)
                             ? ''
                             : ', or set `version` to the installed mise version';
-                        throw new Error(`Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}). Stop the process using it and rerun${pinAdvice}.`, { cause: rmErr });
+                        const tooOldNote = tooOld
+                            ? ` The existing mise@${recorded} is ${tooOld} and could not be replaced, so it is not used.`
+                            : '';
+                        throw new Error(`Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}).${tooOldNote} Stop the process using it and rerun${pinAdvice}.`, { cause: rmErr });
                     }
                 }
                 needsInstall = !existingInUse;
@@ -143279,6 +143445,7 @@ async function verifyDownloadedMiseAsset(filePath, version, assetName, ignoreSha
         return;
     }
     const shasums = await verifiedMiseShasums(version);
+    // Only a pinned release from before signed checksums gets here without them.
     if (!shasums) {
         return;
     }
@@ -143350,8 +143517,10 @@ async function verifiedMiseShasums(version) {
         return shasums;
     }
     catch (err) {
-        if (miseReleasePredatesMinisign(version)) {
-            warning(`Could not verify signed checksums for mise ${version}: ${errorMessage(err)}. Continuing because this pinned version predates mise minisign checksums.`);
+        // Only a release the workflow pinned may skip the check. An unpinned
+        // version comes from the unsigned release index.
+        if (mayInstallWithoutSignedChecksums(version, getInput('version'))) {
+            warning(`Could not verify signed checksums for mise ${version}: ${errorMessage(err)}. Continuing because the pinned version ${version} predates mise minisign checksums.`);
             return undefined;
         }
         throw err;
@@ -143400,20 +143569,6 @@ function verifyMinisign(data, minisig) {
     if (!crypto$1.verify(null, trustedCommentData, publicKey, trustedSignatureBytes)) {
         throw new Error('Invalid minisign trusted comment signature');
     }
-}
-function miseReleasePredatesMinisign(version) {
-    const match = cleanVersion(version).match(/^(\d{4})\.(\d{1,2})\.(\d{1,2})/);
-    if (!match) {
-        return false;
-    }
-    const [, year, month, patch] = match.map(Number);
-    if (year !== MISE_MINISIGN_STARTED_AT.year) {
-        return year < MISE_MINISIGN_STARTED_AT.year;
-    }
-    if (month !== MISE_MINISIGN_STARTED_AT.month) {
-        return month < MISE_MINISIGN_STARTED_AT.month;
-    }
-    return patch < MISE_MINISIGN_STARTED_AT.patch;
 }
 async function sha256File(filePath) {
     const hash = crypto$1.createHash('sha256');
@@ -143559,7 +143714,7 @@ function minimumReleaseAgeCutoff(value, now = new Date()) {
 }
 async function latestMiseVersion(minimumReleaseAge) {
     if (!minimumReleaseAge) {
-        return downloadText('https://mise.jdx.dev/VERSION');
+        return parseVersionFile(await downloadText('https://mise.jdx.dev/VERSION'));
     }
     const cutoff = minimumReleaseAgeCutoff(minimumReleaseAge);
     const index = await downloadText('https://mise.jdx.dev/releases.tsv');
@@ -143810,9 +143965,7 @@ function getCwd() {
 async function shouldUseLockedInstall() {
     if (getInput('tool_versions') || getInput('mise_toml'))
         return false;
-    if (!(await miseSupportsLockedInstall()))
-        return false;
-    return hasMiseLockFile(getCwd());
+    return useLockedInstall(hasMiseLockFile(getCwd()), miseSupportsLockedInstall, warning);
 }
 async function miseSupportsLockedInstall() {
     if (supportsLockedInstall !== undefined)
@@ -143825,46 +143978,6 @@ async function miseSupportsLockedInstall() {
     });
     supportsLockedInstall = /(^|\s)--locked(?:[\s,]|$)/m.test(`${stdout}\n${stderr}`);
     return supportsLockedInstall;
-}
-function hasMiseLockFile(startDir) {
-    let dir = path$2.resolve(startDir);
-    while (true) {
-        if (directoryHasMiseLockFile(dir))
-            return true;
-        const parent = path$2.dirname(dir);
-        if (parent === dir)
-            return false;
-        dir = parent;
-    }
-}
-function directoryHasMiseLockFile(dir) {
-    return (hasMatchingLockFile(dir, ROOT_MISE_LOCK_FILE_PATTERNS) ||
-        hasMatchingLockFile(path$2.join(dir, '.config'), CONFIG_DIR_MISE_LOCK_FILE_PATTERNS) ||
-        hasMatchingLockFile(path$2.join(dir, '.config', 'mise'), [
-            ...ROOT_MISE_LOCK_FILE_PATTERNS,
-            ...CONFIG_MISE_LOCK_FILE_PATTERNS
-        ]) ||
-        hasMatchingLockFile(path$2.join(dir, '.mise'), [
-            ...ROOT_MISE_LOCK_FILE_PATTERNS,
-            ...CONFIG_MISE_LOCK_FILE_PATTERNS
-        ]) ||
-        hasMatchingLockFile(path$2.join(dir, 'mise'), [
-            ...ROOT_MISE_LOCK_FILE_PATTERNS,
-            ...CONFIG_MISE_LOCK_FILE_PATTERNS
-        ]));
-}
-function hasMatchingLockFile(dir, patterns) {
-    try {
-        const stat = fs.statSync(dir, { throwIfNoEntry: false });
-        if (!stat?.isDirectory())
-            return false;
-        return fs
-            .readdirSync(dir, { withFileTypes: true })
-            .some(entry => entry.isFile() && patterns.some(pattern => pattern.test(entry.name)));
-    }
-    catch {
-        return false;
-    }
 }
 function miseDir() {
     const dir = getState('MISE_DIR');
