@@ -94331,6 +94331,37 @@ function leftHttps(url, locations) {
         return true;
     }
 }
+/**
+ * The `Location:` headers of the redirects wget followed, from its
+ * `--server-response` output. A `Location:` on any other response (a 200, say)
+ * is not followed and is ignored.
+ */
+function redirectLocations(serverResponse) {
+    const followed = new Set([301, 302, 303, 307, 308]);
+    const locations = [];
+    let following = false;
+    for (const line of serverResponse.split(/\r?\n/)) {
+        const status = /^\s*HTTP\/\S+\s+(\d{3})/.exec(line);
+        if (status) {
+            following = followed.has(Number(status[1]));
+            continue;
+        }
+        const location = /^\s*Location:\s*(\S+)/i.exec(line);
+        if (location && following)
+            locations.push(location[1]);
+    }
+    return locations;
+}
+/**
+ * The first candidate that `spawn` can start without a shell. On Windows that
+ * is a `.exe` or `.com` file: `.cmd`, `.bat` and `.ps1` wrappers need a shell,
+ * and running them through one reopens argument escaping.
+ */
+function pickNativeTool(candidates, platform) {
+    if (platform !== 'win32')
+        return candidates[0];
+    return candidates.find(c => /\.(exe|com)$/i.test(c));
+}
 async function statSize(p) {
     try {
         return (await fs$1.promises.stat(p)).size;
@@ -143114,10 +143145,11 @@ async function ensureWindowsMiseShim(miseBinPath, miseShimPath, version) {
 async function getDownloadTool() {
     if (cachedDownloadTool)
         return cachedDownloadTool;
-    // Run the tools by the full path `io.which` finds, which on Windows
-    // includes the extension that spawning without a shell needs.
-    const curl = await which('curl');
-    const wget = curl ? '' : await which('wget');
+    // Run the tools by the full path of a native executable: spawning without
+    // a shell cannot start the .cmd or .bat wrappers Windows may find first.
+    const find = async (name) => pickNativeTool(await findInPath(name), process.platform);
+    const curl = await find('curl');
+    const wget = curl ? undefined : await find('wget');
     if (curl) {
         cachedDownloadTool = { tool: 'curl', command: curl };
     }
@@ -143132,7 +143164,14 @@ async function getDownloadTool() {
         };
     }
     else {
-        throw new Error('Neither curl nor wget is available to download mise');
+        const wrappers = process.platform === 'win32'
+            ? (await findInPath('curl')).length +
+                (await findInPath('wget')).length >
+                0
+            : false;
+        throw new Error(wrappers
+            ? 'Neither curl nor wget is available as a native executable (only .cmd or .bat wrappers were found) to download mise'
+            : 'Neither curl nor wget is available to download mise');
     }
     info(`Using ${cachedDownloadTool.tool} to download mise`);
     return cachedDownloadTool;
@@ -143187,9 +143226,9 @@ async function requestOnce(url, limits, filePath) {
         const rsp = await runDownloadTool(command, wgetArgs(url, outPath, wget ?? 'unknown'), outPath, limits);
         const statuses = [...rsp.stderr.matchAll(/HTTP\/\S+\s+(\d{3})/g)];
         const last = statuses[statuses.length - 1];
-        // Each redirect prints a `Location:` header, possibly relative to the
-        // previous hop; following them all gives the host that answered last.
-        const locations = [...rsp.stderr.matchAll(/^\s*Location:\s*(\S+)/gim)].map(m => m[1]);
+        // Each followed redirect prints a `Location:` header, possibly relative
+        // to the previous hop; following them all gives the host that answered last.
+        const locations = redirectLocations(rsp.stderr);
         const refused = rsp.limit ?? (leftHttps(url, locations) ? 'redirect' : undefined);
         return {
             exitCode: rsp.exitCode,

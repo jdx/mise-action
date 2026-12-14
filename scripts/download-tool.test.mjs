@@ -8,6 +8,8 @@ import {
   curlArgs,
   FILE_LIMITS,
   leftHttps,
+  pickNativeTool,
+  redirectLocations,
   runDownloadTool,
   TEXT_LIMITS,
   wgetArgs,
@@ -213,4 +215,39 @@ test('a tool that cannot start is an error', async () => {
   await assert.rejects(
     runDownloadTool(path.join(os.tmpdir(), 'no-such-tool-xyz'), [], undefined, limits)
   )
+})
+
+test('on Windows only a native executable is picked, not a batch wrapper', () => {
+  const win = c => pickNativeTool(c, 'win32')
+  assert.equal(win(['C:\\b\\curl.cmd', 'C:\\s\\curl.exe']), 'C:\\s\\curl.exe')
+  assert.equal(win(['C:\\b\\wget.BAT', 'C:\\s\\WGET.EXE']), 'C:\\s\\WGET.EXE')
+  assert.equal(win(['C:\\b\\curl.ps1', 'C:\\s\\curl.com']), 'C:\\s\\curl.com')
+  assert.equal(win(['C:\\b\\curl.cmd', 'C:\\b\\curl.bat']), undefined)
+  assert.equal(win([]), undefined)
+})
+
+test('elsewhere the first candidate is picked', () => {
+  assert.equal(pickNativeTool(['/usr/bin/curl', '/bin/curl'], 'linux'), '/usr/bin/curl')
+  assert.equal(pickNativeTool([], 'darwin'), undefined)
+})
+
+test('only Location headers of followed redirects are collected', () => {
+  const ok200 = '  HTTP/1.1 200 OK\r\n  Location: http://evil/x\r\n'
+  assert.deepEqual(redirectLocations(ok200), [])
+  assert.equal(leftHttps('https://a/x', redirectLocations(ok200)), false)
+  const to302 = '  HTTP/1.1 302 Found\r\n  Location: http://evil/x\r\n'
+  assert.deepEqual(redirectLocations(to302), ['http://evil/x'])
+  assert.equal(leftHttps('https://a/x', redirectLocations(to302)), true)
+  const chain =
+    '  HTTP/1.1 302 Found\r\n  Location: https://b/y\r\n' +
+    '  HTTP/1.1 200 OK\r\n  Location: http://evil/x\r\n'
+  assert.deepEqual(redirectLocations(chain), ['https://b/y'])
+  assert.equal(leftHttps('https://a/x', redirectLocations(chain)), false)
+  for (const code of [301, 303, 307, 308]) {
+    assert.deepEqual(
+      redirectLocations(`HTTP/1.1 ${code} X\nLocation: /z\n`),
+      ['/z']
+    )
+  }
+  assert.deepEqual(redirectLocations('HTTP/1.1 304 Not Modified\nLocation: /z\n'), [])
 })

@@ -117,6 +117,40 @@ export function leftHttps(url: string, locations: string[]): boolean {
   }
 }
 
+/**
+ * The `Location:` headers of the redirects wget followed, from its
+ * `--server-response` output. A `Location:` on any other response (a 200, say)
+ * is not followed and is ignored.
+ */
+export function redirectLocations(serverResponse: string): string[] {
+  const followed = new Set([301, 302, 303, 307, 308])
+  const locations: string[] = []
+  let following = false
+  for (const line of serverResponse.split(/\r?\n/)) {
+    const status = /^\s*HTTP\/\S+\s+(\d{3})/.exec(line)
+    if (status) {
+      following = followed.has(Number(status[1]))
+      continue
+    }
+    const location = /^\s*Location:\s*(\S+)/i.exec(line)
+    if (location && following) locations.push(location[1])
+  }
+  return locations
+}
+
+/**
+ * The first candidate that `spawn` can start without a shell. On Windows that
+ * is a `.exe` or `.com` file: `.cmd`, `.bat` and `.ps1` wrappers need a shell,
+ * and running them through one reopens argument escaping.
+ */
+export function pickNativeTool(
+  candidates: string[],
+  platform: NodeJS.Platform
+): string | undefined {
+  if (platform !== 'win32') return candidates[0]
+  return candidates.find(c => /\.(exe|com)$/i.test(c))
+}
+
 export interface ToolRun {
   exitCode: number
   stdout: string

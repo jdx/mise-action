@@ -29,6 +29,8 @@ import {
   type DownloadTool,
   FILE_LIMITS,
   leftHttps,
+  pickNativeTool,
+  redirectLocations,
   runDownloadTool,
   TEXT_LIMITS,
   wgetArgs,
@@ -1010,10 +1012,12 @@ async function getDownloadTool(): Promise<
   NonNullable<typeof cachedDownloadTool>
 > {
   if (cachedDownloadTool) return cachedDownloadTool
-  // Run the tools by the full path `io.which` finds, which on Windows
-  // includes the extension that spawning without a shell needs.
-  const curl = await io.which('curl')
-  const wget = curl ? '' : await io.which('wget')
+  // Run the tools by the full path of a native executable: spawning without
+  // a shell cannot start the .cmd or .bat wrappers Windows may find first.
+  const find = async (name: string): Promise<string | undefined> =>
+    pickNativeTool(await io.findInPath(name), process.platform)
+  const curl = await find('curl')
+  const wget = curl ? undefined : await find('wget')
   if (curl) {
     cachedDownloadTool = { tool: 'curl', command: curl }
   } else if (wget) {
@@ -1031,7 +1035,17 @@ async function getDownloadTool(): Promise<
       wget: wgetFlavor(probe ? probe.stdout + probe.stderr : '')
     }
   } else {
-    throw new Error('Neither curl nor wget is available to download mise')
+    const wrappers =
+      process.platform === 'win32'
+        ? (await io.findInPath('curl')).length +
+            (await io.findInPath('wget')).length >
+          0
+        : false
+    throw new Error(
+      wrappers
+        ? 'Neither curl nor wget is available as a native executable (only .cmd or .bat wrappers were found) to download mise'
+        : 'Neither curl nor wget is available to download mise'
+    )
   }
   core.info(`Using ${cachedDownloadTool.tool} to download mise`)
   return cachedDownloadTool
@@ -1119,11 +1133,9 @@ async function requestOnce(
     )
     const statuses = [...rsp.stderr.matchAll(/HTTP\/\S+\s+(\d{3})/g)]
     const last = statuses[statuses.length - 1]
-    // Each redirect prints a `Location:` header, possibly relative to the
-    // previous hop; following them all gives the host that answered last.
-    const locations = [...rsp.stderr.matchAll(/^\s*Location:\s*(\S+)/gim)].map(
-      m => m[1]
-    )
+    // Each followed redirect prints a `Location:` header, possibly relative
+    // to the previous hop; following them all gives the host that answered last.
+    const locations = redirectLocations(rsp.stderr)
     const refused =
       rsp.limit ?? (leftHttps(url, locations) ? 'redirect' : undefined)
     return {
