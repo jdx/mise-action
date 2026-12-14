@@ -31,25 +31,32 @@ import * as packslip from 'packslip'
 import { verifyAgainstPackslip } from './packslip.js'
 import { moveFile, tempRoot } from './file-move.js'
 import { parsePlugins } from './plugins.js'
-import { selectMiseRelease } from './release-index.js'
+import {
+  mayInstallWithoutSignedChecksums,
+  miseReleasePredatesMinisign,
+  parseVersionFile,
+  selectMiseRelease
+} from './release-index.js'
 import { toolVersionOutputs } from './tool-versions.js'
 import { buildInstallCommand } from './install-args.js'
 import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
 import { misePathDirs } from './mise-path.js'
 import { maySaveTaskCache, taskCacheDir, taskCacheKeys } from './task-cache.js'
 import { workspaceDataDir } from './data-dir.js'
-import { isOlderThan, parseMinVersion } from './min-version.js'
+import {
+  cachedMiseUpdateReason,
+  checkUnpinnedFloor,
+  isOlderThan,
+  parseMinVersion
+} from './min-version.js'
+import { hasMiseLockFile, useLockedInstall } from './lock-file.js'
 
 // Default cache key template
 const DEFAULT_CACHE_KEY_TEMPLATE =
   '{{cache_key_prefix}}-{{platform}}{{#if version}}-{{version}}{{/if}}{{#if mise_env}}-{{mise_env}}{{/if}}{{#if install_args_hash}}-{{install_args_hash}}{{/if}}{{#if bootstrap_hash}}-{{bootstrap_hash}}{{/if}}{{#if plugins_hash}}-{{plugins_hash}}{{/if}}{{#if cache_period}}-p{{cache_period}}{{/if}}-{{#if file_hash}}{{file_hash}}{{else}}no-config{{/if}}'
 
-const ROOT_MISE_LOCK_FILE_PATTERNS = [/^\.?mise(?:\.[^.]+)?\.lock$/]
-const CONFIG_DIR_MISE_LOCK_FILE_PATTERNS = [/^mise(?:\.[^.]+)?\.lock$/]
-const CONFIG_MISE_LOCK_FILE_PATTERNS = [/^config(?:\.[^.]+)?\.lock$/]
 const MISE_MINISIGN_PUBLIC_KEY =
   'RWTC3g8W3z4RZK3V3qv7fa1QY4JEWyBtqIHW+85QlJpZc5yG+uNYNBSZ'
-const MISE_MINISIGN_STARTED_AT = { year: 2024, month: 12, patch: 24 }
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const verifiedShasums = new Map<string, string>()
 
@@ -539,20 +546,22 @@ async function setupMise(
   }
   // The newest release allowed by `minimum_release_age`, raised to
   // `min_version` when that release is older. `min_version` wins over the age
-  // policy because it names a release the workflow knows it needs.
+  // policy because it names a release the workflow knows it needs. Only
+  // unpinned runs resolve a release, and the unsigned index that picks it must
+  // not be able to pick one older than the action supports.
   const resolveLatest = async (): Promise<string> => {
-    const latest = cleanVersion(
-      await latestMiseVersion(
-        useMinimumReleaseAge ? minimumReleaseAge : undefined
-      )
+    const latest = await latestMiseVersion(
+      useMinimumReleaseAge ? minimumReleaseAge : undefined
     )
+    let selected = latest
     if (minVersion && isOlderThan(latest, minVersion)) {
       core.info(
         `Using mise@${minVersion} because the selected mise@${latest} is older than min_version`
       )
-      return minVersion
+      selected = minVersion
     }
-    return latest
+    checkUnpinnedFloor(selected)
+    return selected
   }
   const versionFile = path.join(miseBinDir, 'mise-version')
   // Read before a binary-cache restore can overwrite the record.
@@ -584,19 +593,16 @@ async function setupMise(
     resolvedVersion = await resolveLatest()
     await useBinCache(resolvedVersion)
   }
-  // A cached mise older than `min_version` is updated like `auto_update` does.
-  // Caches without a record are resolved below, which applies the minimum.
+  // A cached mise older than `min_version`, or than the oldest mise an
+  // unpinned run keeps, is updated like `auto_update` does. Caches without a
+  // record are resolved below, which applies both.
   const recordedBeforeMin = readRecordedMiseVersion(versionFile)
-  if (
-    !resolvedVersion &&
-    minVersion &&
-    fs.existsSync(miseBinPath) &&
-    recordedBeforeMin &&
-    isOlderThan(recordedBeforeMin, minVersion)
-  ) {
-    core.info(
-      `Cached mise@${recordedBeforeMin} is older than min_version ${minVersion}; updating`
-    )
+  const updateReason =
+    !resolvedVersion && fs.existsSync(miseBinPath) && recordedBeforeMin
+      ? cachedMiseUpdateReason(recordedBeforeMin, minVersion)
+      : undefined
+  if (updateReason) {
+    core.info(`Cached mise@${recordedBeforeMin} is ${updateReason}; updating`)
     resolvedVersion = await resolveLatest()
     await useBinCache(resolvedVersion)
     // Without a binary cache hit the old binary is still in place. Remove it
@@ -1196,6 +1202,7 @@ async function verifyDownloadedMiseAsset(
   }
 
   const shasums = await verifiedMiseShasums(version)
+  // Only a pinned release from before signed checksums gets here without them.
   if (!shasums) {
     return
   }
@@ -1293,9 +1300,11 @@ async function verifiedMiseShasums(
     verifiedShasums.set(version, shasums)
     return shasums
   } catch (err) {
-    if (miseReleasePredatesMinisign(version)) {
+    // Only a release the workflow pinned may skip the check. An unpinned
+    // version comes from the unsigned release index.
+    if (mayInstallWithoutSignedChecksums(version, core.getInput('version'))) {
       core.warning(
-        `Could not verify signed checksums for mise ${version}: ${errorMessage(err)}. Continuing because this pinned version predates mise minisign checksums.`
+        `Could not verify signed checksums for mise ${version}: ${errorMessage(err)}. Continuing because the pinned version ${version} predates mise minisign checksums.`
       )
       return undefined
     }
@@ -1354,21 +1363,6 @@ function verifyMinisign(data: string, minisig: string): void {
   ) {
     throw new Error('Invalid minisign trusted comment signature')
   }
-}
-
-function miseReleasePredatesMinisign(version: string): boolean {
-  const match = cleanVersion(version).match(/^(\d{4})\.(\d{1,2})\.(\d{1,2})/)
-  if (!match) {
-    return false
-  }
-  const [, year, month, patch] = match.map(Number)
-  if (year !== MISE_MINISIGN_STARTED_AT.year) {
-    return year < MISE_MINISIGN_STARTED_AT.year
-  }
-  if (month !== MISE_MINISIGN_STARTED_AT.month) {
-    return month < MISE_MINISIGN_STARTED_AT.month
-  }
-  return patch < MISE_MINISIGN_STARTED_AT.patch
 }
 
 async function sha256File(filePath: string): Promise<string> {
@@ -1515,7 +1509,7 @@ function minimumReleaseAgeCutoff(value: string, now = new Date()): Date {
 
 async function latestMiseVersion(minimumReleaseAge?: string): Promise<string> {
   if (!minimumReleaseAge) {
-    return downloadText('https://mise.jdx.dev/VERSION')
+    return parseVersionFile(await downloadText('https://mise.jdx.dev/VERSION'))
   }
 
   const cutoff = minimumReleaseAgeCutoff(minimumReleaseAge)
@@ -1822,8 +1816,11 @@ function getCwd(): string {
 
 async function shouldUseLockedInstall(): Promise<boolean> {
   if (core.getInput('tool_versions') || core.getInput('mise_toml')) return false
-  if (!(await miseSupportsLockedInstall())) return false
-  return hasMiseLockFile(getCwd())
+  return useLockedInstall(
+    hasMiseLockFile(getCwd()),
+    miseSupportsLockedInstall,
+    core.warning
+  )
 }
 
 async function miseSupportsLockedInstall(): Promise<boolean> {
@@ -1844,56 +1841,6 @@ async function miseSupportsLockedInstall(): Promise<boolean> {
     `${stdout}\n${stderr}`
   )
   return supportsLockedInstall
-}
-
-function hasMiseLockFile(startDir: string): boolean {
-  let dir = path.resolve(startDir)
-
-  while (true) {
-    if (directoryHasMiseLockFile(dir)) return true
-
-    const parent = path.dirname(dir)
-    if (parent === dir) return false
-    dir = parent
-  }
-}
-
-function directoryHasMiseLockFile(dir: string): boolean {
-  return (
-    hasMatchingLockFile(dir, ROOT_MISE_LOCK_FILE_PATTERNS) ||
-    hasMatchingLockFile(
-      path.join(dir, '.config'),
-      CONFIG_DIR_MISE_LOCK_FILE_PATTERNS
-    ) ||
-    hasMatchingLockFile(path.join(dir, '.config', 'mise'), [
-      ...ROOT_MISE_LOCK_FILE_PATTERNS,
-      ...CONFIG_MISE_LOCK_FILE_PATTERNS
-    ]) ||
-    hasMatchingLockFile(path.join(dir, '.mise'), [
-      ...ROOT_MISE_LOCK_FILE_PATTERNS,
-      ...CONFIG_MISE_LOCK_FILE_PATTERNS
-    ]) ||
-    hasMatchingLockFile(path.join(dir, 'mise'), [
-      ...ROOT_MISE_LOCK_FILE_PATTERNS,
-      ...CONFIG_MISE_LOCK_FILE_PATTERNS
-    ])
-  )
-}
-
-function hasMatchingLockFile(dir: string, patterns: RegExp[]): boolean {
-  try {
-    const stat = fs.statSync(dir, { throwIfNoEntry: false })
-    if (!stat?.isDirectory()) return false
-
-    return fs
-      .readdirSync(dir, { withFileTypes: true })
-      .some(
-        entry =>
-          entry.isFile() && patterns.some(pattern => pattern.test(entry.name))
-      )
-  } catch {
-    return false
-  }
 }
 
 function miseDir(): string {
