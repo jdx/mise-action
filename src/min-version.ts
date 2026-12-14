@@ -37,3 +37,41 @@ export function isOlderThan(version: string, minVersion: string): boolean {
   }
   return false
 }
+
+/**
+ * The oldest mise the action installs or keeps when `version` is not set.
+ * The release index that picks an unpinned mise is not signed, so it could
+ * otherwise pick a genuine old release without `--locked` (added in
+ * 2025.11.11) or `env --redacted` (added in 2025.8.18). A pinned `version` is
+ * never held to it.
+ */
+export const UNPINNED_MISE_FLOOR = '2025.11.11'
+
+/**
+ * Fails when the release selected for an unpinned run, after any raise to
+ * `min_version`, is older than {@link UNPINNED_MISE_FLOOR}.
+ */
+export function checkUnpinnedFloor(selected: string): void {
+  if (isOlderThan(selected, UNPINNED_MISE_FLOOR)) {
+    throw new Error(
+      `The mise release index selected mise ${selected}, which is older than ${UNPINNED_MISE_FLOOR}, the oldest release this action installs when \`version\` is not set. Set \`version\` to pin the mise release to install, or raise \`min_version\`.`
+    )
+  }
+}
+
+/**
+ * Why a cached mise recorded as `recorded` must be updated in a run that does
+ * not pin `version`, or undefined when it can be kept.
+ */
+export function cachedMiseUpdateReason(
+  recorded: string,
+  minVersion: string
+): string | undefined {
+  if (minVersion && isOlderThan(recorded, minVersion)) {
+    return `older than min_version ${minVersion}`
+  }
+  if (isOlderThan(recorded, UNPINNED_MISE_FLOOR)) {
+    return `older than ${UNPINNED_MISE_FLOOR}, the oldest mise this action keeps when \`version\` is not set`
+  }
+  return undefined
+}
