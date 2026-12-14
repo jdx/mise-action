@@ -44,9 +44,17 @@ installed tools and shims. A separate version-keyed cache holds only the binary 
 
 In scope, the mise binary. A restored binary is never executed before it is checked against `sha256` or
 the minisign-signed `SHASUMS256.txt` for its version, and a mismatch removes it and reinstalls (#637,
-#641/#642). Saved checksums are re-verified against the minisign signature on every read, so a tampered
-pair is ignored (#708). Every mise call runs that verified binary by absolute path, and the bin directory
-comes ahead of the restored shims on PATH (#753). Report any way for cache contents to get the action to
+#641/#642). Saved checksums are re-verified against the minisign signature on every read and must list the
+version they are read for, so a tampered pair is ignored (#708). Every mise call runs that verified binary
+by absolute path, and the bin directory comes ahead of the restored shims and of the tool directories mise
+exports on PATH (#753). Before reading or writing `bin/`, the action requires `bin` to be a real directory
+and the names it manages there (`mise`/`mise.exe`, `mise-shim.exe`, `mise-version`, the saved checksums) to
+be regular files within a size limit, removing anything else (`src/restored-bin.ts`); it writes those names
+by renaming a new file over them, never through what is there. A restore that makes the mise data directory
+a link is undone. The programs the action and `@actions/cache` start by name are looked up on a PATH without
+the mise data directory, and with `cache_tasks` the binary is re-hashed after the task cache restore. Not
+covered: `@actions/cache` extracts with `tar -P`, so an archive can write anywhere the runner user can, and
+once cache-provided code runs (a restored plugin or tool), nothing protects the binary from it. Report any way for cache contents to get the action to
 run an unverified `mise`, to skip or weaken those checks (for example through the version record, a
 pre-minisign or pre-packslip version, or the CDN fallback), or to make a cache written in one GitHub
 cache scope restore in a job that GitHub would not otherwise let read it (for example through cache key
