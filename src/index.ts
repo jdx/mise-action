@@ -1199,7 +1199,8 @@ async function verifyDownloadedMiseAsset(
       assetName,
       fetchPackslipBundle,
       packslip,
-      tufCacheDirIn(tempRoot(process.env, os.tmpdir()))
+      tufCacheDirIn(tempRoot(process.env, os.tmpdir())),
+      core.warning
     )
   ) {
     core.info(`Verified ${assetName} against the signed packslip`)
@@ -1787,6 +1788,13 @@ async function saveTaskCache(): Promise<void> {
   }
   if (!fs.existsSync(dir)) {
     core.info(`No mise task cache to save at ${dir}`)
+    return
+  }
+  // Checked again: a link on the way to the directory may have been pointed
+  // into the mise data directory since the restore.
+  const skip = taskCacheSkipReason(dir, miseDir())
+  if (skip) {
+    core.warning(`Not saving the mise task cache: ${skip}`)
     return
   }
   await core.group('Saving mise task cache', async () => {

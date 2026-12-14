@@ -111,6 +111,33 @@ test('the TUF cache directory is removed when verification fails', async () => {
   assert.equal(tuf.dirs.size, 0)
 })
 
+test('a TUF cache directory that cannot be removed is reported and changes nothing else', async () => {
+  const stuck = () => {
+    const tuf = fakeTufDir()
+    tuf.remove = async () => {
+      throw new Error('EACCES: permission denied')
+    }
+    return tuf
+  }
+  const warnings = []
+  assert.equal(
+    await verifyAgainstPackslip(good, version, asset, bundle, fakeVerifier(), stuck(), w => warnings.push(w)),
+    true
+  )
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /Could not remove the temporary TUF cache at .*: EACCES/)
+
+  const v = fakeVerifier()
+  v.verifyRelease = async () => {
+    throw new Error('signature invalid')
+  }
+  await assert.rejects(
+    verifyAgainstPackslip(good, version, asset, bundle, v, stuck(), w => warnings.push(w)),
+    /signature invalid/
+  )
+  assert.equal(warnings.length, 2)
+})
+
 test('the real TUF cache directory is new, empty and removable', async () => {
   const fs = await import('node:fs')
   const os = await import('node:os')

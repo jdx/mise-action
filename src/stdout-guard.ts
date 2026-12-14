@@ -1,3 +1,15 @@
+import { Buffer } from 'buffer'
+
+/**
+ * What the runner skips before it looks for `::` at the start of a line: it
+ * trims with .NET's `TrimStart`, which also drops vertical tab, form feed, the
+ * separators U+001C to U+001F, U+0085, the no-break space and the other
+ * Unicode spaces.
+ */
+const LEADING = '[\\s\\u0085\\u001c-\\u001f]*'
+const AFTER_BREAK = new RegExp(`([\\r\\n]${LEADING})::`, 'g')
+const AT_LINE_START = new RegExp(`(^|[\\r\\n])(${LEADING})::`, 'g')
+
 /**
  * `@actions/core` writes each workflow command as a write of its own that
  * starts with `::`, with newlines in its data escaped. So inside one string
@@ -12,9 +24,17 @@ export function neutralizeWorkflowCommands(chunk: string): string {
   const text = chunk.replaceAll('##[', '## [')
   const nl = text.search(/[\r\n]/)
   if (nl === -1) return text
-  return (
-    text.slice(0, nl) + text.slice(nl).replace(/([\r\n][ \t]*)::/g, '$1: :')
-  )
+  return text.slice(0, nl) + text.slice(nl).replace(AFTER_BREAK, '$1: :')
+}
+
+/**
+ * Whole lines of a child process's output. None of it is ours, so a command
+ * at the start of any line is broken up, the first line included. With debug
+ * logging on, `@actions/cache` has tar list the archive, and an entry can be
+ * named `::error::...`.
+ */
+export function neutralizeChildOutput(lines: string): string {
+  return lines.replaceAll('##[', '## [').replace(AT_LINE_START, '$1$2: :')
 }
 
 /**
@@ -27,29 +47,70 @@ export function quoteForLog(value: string): string {
 
 type Write = typeof process.stdout.write
 
-/** Run `fn` with stdout writes passed through `neutralizeWorkflowCommands`. */
+/** A partial line of child output is written out once it grows past this. */
+const MAX_HELD_BYTES = 64 * 1024
+
+/**
+ * Run `fn` with stdout writes guarded. A string is one write from
+ * `@actions/core` or `@actions/exec` and goes through
+ * `neutralizeWorkflowCommands`. Bytes are a child process's output, which
+ * `@actions/exec` copies as it arrives: they are held until a line is
+ * complete, so a marker split across two reads is still seen whole, and go
+ * through `neutralizeChildOutput`.
+ */
 export async function withGuardedStdout<T>(
   fn: () => Promise<T>,
   stream: { write: Write } = process.stdout
 ): Promise<T> {
   const original = stream.write
+  const write = (...args: unknown[]): boolean =>
+    (original as (...a: unknown[]) => boolean).call(stream, ...args)
+  let held: Buffer[] = []
+  let heldBytes = 0
+  const flush = (): void => {
+    if (heldBytes === 0) return
+    const text = Buffer.concat(held).toString('utf8')
+    held = []
+    heldBytes = 0
+    write(neutralizeChildOutput(text))
+  }
   const guarded = function (
     this: unknown,
     chunk: unknown,
     ...args: unknown[]
   ): boolean {
-    const next =
-      typeof chunk === 'string' ? neutralizeWorkflowCommands(chunk) : chunk
-    return (original as (...a: unknown[]) => boolean).call(
-      stream,
-      next,
-      ...args
-    )
+    if (typeof chunk === 'string') {
+      flush()
+      return write(neutralizeWorkflowCommands(chunk), ...args)
+    }
+    if (!(chunk instanceof Uint8Array)) return write(chunk, ...args)
+    const bytes = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+    const done = args.find(a => typeof a === 'function') as
+      | (() => void)
+      | undefined
+    // Copied, since the caller may reuse the chunk before it is written.
+    held.push(Buffer.from(bytes))
+    heldBytes += bytes.length
+    const end = bytes.lastIndexOf(0x0a)
+    if (end === -1 && heldBytes <= MAX_HELD_BYTES) {
+      if (done) queueMicrotask(done)
+      return true
+    }
+    const all = Buffer.concat(held)
+    // Everything up to the last line break; with none, the line is too long
+    // to keep holding and goes out as it is.
+    const cut = end === -1 ? all.length : all.length - (bytes.length - end - 1)
+    const rest = all.subarray(cut)
+    held = rest.length > 0 ? [rest] : []
+    heldBytes = rest.length
+    const text = neutralizeChildOutput(all.subarray(0, cut).toString('utf8'))
+    return done ? write(text, done) : write(text)
   }
   stream.write = guarded as Write
   try {
     return await fn()
   } finally {
+    flush()
     stream.write = original
   }
 }

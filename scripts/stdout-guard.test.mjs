@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  neutralizeChildOutput,
   neutralizeWorkflowCommands,
   quoteForLog,
   withGuardedStdout
@@ -34,7 +35,7 @@ test('a single-line command chunk is left alone', () => {
   assert.equal(neutralizeWorkflowCommands('a ::b\n'), 'a ::b\n')
 })
 
-test('the wrapper guards strings, passes buffers, keeps arguments and result', async () => {
+test('the wrapper guards strings and bytes, keeps arguments and result', async () => {
   const calls = []
   const stream = {
     write(...args) {
@@ -43,17 +44,89 @@ test('the wrapper guards strings, passes buffers, keeps arguments and result', a
     }
   }
   const original = stream.write
-  const buf = Buffer.from('a\n::x::\n')
   const cb = () => {}
   const result = await withGuardedStdout(async () => {
     assert.equal(stream.write('k\n::add-path::/x\n', 'utf8', cb), true)
-    stream.write(buf)
+    assert.equal(stream.write(Buffer.from('a\n::x::\n'), cb), true)
     return 7
   }, stream)
   assert.equal(result, 7)
   assert.deepEqual(calls[0], ['k\n: :add-path::/x\n', 'utf8', cb])
-  assert.equal(calls[1][0], buf)
+  assert.deepEqual(calls[1], ['a\n: :x::\n', cb])
   assert.equal(stream.write, original)
+})
+
+const written = async fn => {
+  const out = []
+  const stream = {
+    write(chunk, ...args) {
+      out.push(chunk)
+      const done = args.find(a => typeof a === 'function')
+      if (done) done()
+      return true
+    }
+  }
+  await withGuardedStdout(async () => fn(stream), stream)
+  return out
+}
+
+test('a command at the start of any line of child output is broken', () => {
+  assert.equal(neutralizeChildOutput('::error::x\n'), ': :error::x\n')
+  assert.equal(neutralizeChildOutput('a\n \t::warning::x\n'), 'a\n \t: :warning::x\n')
+  assert.equal(neutralizeChildOutput('x ##[error]y\n'), 'x ## [error]y\n')
+  assert.equal(neutralizeChildOutput('a::b\n'), 'a::b\n')
+})
+
+test('whitespace the runner trims does not hide a command', () => {
+  for (const ws of ['\u000b', '\u000c', '\u00a0', '\u0085', '\u001c', '\u2003', '\u3000', ' \u00a0\t']) {
+    assert.equal(
+      neutralizeWorkflowCommands(`k\n${ws}::error::x`),
+      `k\n${ws}: :error::x`,
+      JSON.stringify(ws)
+    )
+    assert.equal(neutralizeChildOutput(`${ws}::error::x`), `${ws}: :error::x`, JSON.stringify(ws))
+  }
+})
+
+test('a marker split across two reads of child output is still broken', async () => {
+  const out = await written(async s => {
+    s.write(Buffer.from('entry\n#'))
+    s.write(Buffer.from('#[error]split\n:'))
+    s.write(Buffer.from(':warning::split\n'))
+  })
+  assert.equal(out.join(''), 'entry\n## [error]split\n: :warning::split\n')
+})
+
+test('held child output is written before the next string and when the call ends', async () => {
+  let called = 0
+  const out = await written(async s => {
+    assert.equal(s.write(Buffer.from('::error::no newline'), () => called++), true)
+    await Promise.resolve()
+    assert.equal(called, 1)
+    s.write('::debug::ours\n')
+    s.write(Buffer.from('tail ##[x]'))
+  })
+  assert.deepEqual(out, [': :error::no newline', '::debug::ours\n', 'tail ## [x]'])
+})
+
+test('a multi-byte character split across reads is put back together', async () => {
+  const bytes = Buffer.from('caf\u00e9\n')
+  const out = await written(async s => {
+    s.write(bytes.subarray(0, 4))
+    s.write(bytes.subarray(4))
+  })
+  assert.equal(out.join(''), 'caf\u00e9\n')
+})
+
+test('a very long line of child output is not held forever', async () => {
+  const out = []
+  const stream = { write: chunk => (out.push(chunk), true) }
+  await withGuardedStdout(async () => {
+    stream.write(Buffer.alloc(70 * 1024, 0x61))
+    // Written already, before the call ends.
+    assert.equal(out.length, 1)
+  }, stream)
+  assert.equal(out.join('').length, 70 * 1024)
 })
 
 test('the wrapper restores write when fn throws', async () => {

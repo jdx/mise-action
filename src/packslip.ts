@@ -84,7 +84,8 @@ export async function verifyAgainstPackslip(
   assetName: string,
   fetchBundle: (url: string) => Promise<string | undefined>,
   verifier: PackslipVerifier,
-  tufCacheDir: TufCacheDir
+  tufCacheDir: TufCacheDir,
+  warn: (message: string) => void = () => {}
 ): Promise<boolean> {
   const bundle = await fetchBundle(packslipUrl(version))
   if (bundle === undefined) {
@@ -109,7 +110,14 @@ export async function verifyAgainstPackslip(
       sigstore: { tufCachePath }
     })
   } finally {
-    await tufCacheDir.remove(tufCachePath).catch(() => undefined)
+    // A failed removal is reported and nothing more: it must not replace the
+    // verification's own result or error.
+    await tufCacheDir.remove(tufCachePath).catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err)
+      warn(
+        `Could not remove the temporary TUF cache at ${tufCachePath}: ${message}`
+      )
+    })
   }
   await verifier.verifyFileDigest(
     filePath,

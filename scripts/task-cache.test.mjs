@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import test from 'node:test'
 import {
   directoriesNest,
+  resolveExisting,
   maySaveTaskCache,
   taskCacheSkipReason,
   unsafeTaskCacheDirReason,
@@ -126,4 +127,50 @@ test('links are resolved before the overlap check', () => {
   // Unrelated directories, one behind a link.
   assert.equal(taskCacheSkipReason(path.join(root, 'olink', 'tasks'), data, 'linux'), undefined)
   assert.equal(taskCacheSkipReason(path.join(root, 'nope', 'tasks'), data, 'linux'), undefined)
+})
+
+test('a link whose target does not exist yet is followed', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-')))
+  try {
+    const data = path.join(root, 'data', 'mise')
+    fs.mkdirSync(data, { recursive: true })
+    fs.mkdirSync(path.join(root, 'cache'))
+    // An absolute and a relative link into the data directory, target missing.
+    fs.symlinkSync(path.join(data, 'tasks'), path.join(root, 'cache', 'link'))
+    fs.symlinkSync('../data/mise/later', path.join(root, 'cache', 'rel'))
+    assert.equal(resolveExisting(path.join(root, 'cache', 'link'), 'linux'), path.join(data, 'tasks'))
+    assert.match(taskCacheSkipReason(path.join(root, 'cache', 'link'), data, 'linux'), /overlap/)
+    assert.match(taskCacheSkipReason(path.join(root, 'cache', 'rel', 'x'), data, 'linux'), /overlap/)
+    // A dangling link to somewhere else, and a missing directory, stay usable.
+    fs.symlinkSync(path.join(root, 'elsewhere', 'tasks'), path.join(root, 'cache', 'away'))
+    assert.equal(taskCacheSkipReason(path.join(root, 'cache', 'away'), data, 'linux'), undefined)
+    assert.equal(taskCacheSkipReason(path.join(root, 'cache', 'none'), data, 'linux'), undefined)
+    // Links that point at each other end instead of looping.
+    fs.symlinkSync(path.join(root, 'cache', 'b'), path.join(root, 'cache', 'a'))
+    fs.symlinkSync(path.join(root, 'cache', 'a'), path.join(root, 'cache', 'b'))
+    assert.equal(taskCacheSkipReason(path.join(root, 'cache', 'a'), data, 'linux'), undefined)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('the stored spelling decides overlap on a volume that ignores case', () => {
+  // What the native real path returns there: the name as the volume stores it.
+  const stored = p => {
+    if (/^\/root\/mise(\/|$)/i.test(p) && !/tasks/.test(p)) return '/root/mise'
+    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+  }
+  assert.match(
+    taskCacheSkipReason('/root/MISE/tasks', '/root/mise', 'darwin', stored, () => undefined),
+    /overlap/
+  )
+  // A volume that keeps case apart reports two directories, so no overlap.
+  const exact = p => {
+    if (p === '/root/mise' || p === '/root/MISE') return p
+    throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' })
+  }
+  assert.equal(
+    taskCacheSkipReason('/root/MISE/tasks', '/root/mise', 'linux', exact, () => undefined),
+    undefined
+  )
 })

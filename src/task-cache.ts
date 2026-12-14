@@ -98,14 +98,40 @@ export function directoriesNest(
 }
 
 /**
+ * The real path of `p`, with the spelling the file system stores. The native
+ * call is the one that returns the stored case on a volume that ignores case
+ * (the default on macOS and Windows), so `MISE/tasks` and `mise` compare as
+ * the same directory there and as different ones on a volume that does not.
+ */
+export function nativeRealpath(p: string): string {
+  return fs.realpathSync.native(p)
+}
+
+/** The target of the link at `p`, or undefined when `p` is not a link. */
+export function linkTarget(p: string): string | undefined {
+  try {
+    return fs.readlinkSync(p)
+  } catch {
+    return undefined
+  }
+}
+
+/** How many links with a missing target are followed before giving up. */
+const MAX_DANGLING_LINKS = 40
+
+/**
  * The path with links resolved: the real path of `p` when it exists, else the
  * real path of its deepest existing ancestor with the missing parts appended.
- * `realpath` throws when a path does not exist.
+ * `realpath` throws when a path does not exist. A link whose target does not
+ * exist yet is followed by hand, since that target is where the directory
+ * will be created.
  */
 export function resolveExisting(
   p: string,
   platform: NodeJS.Platform = process.platform,
-  realpath: (p: string) => string = fs.realpathSync
+  realpath: (p: string) => string = nativeRealpath,
+  readlink: (p: string) => string | undefined = linkTarget,
+  followed = 0
 ): string {
   const pp = platform === 'win32' ? path.win32 : path.posix
   const rest: string[] = []
@@ -116,6 +142,26 @@ export function resolveExisting(
     } catch {
       const parent = pp.dirname(cur)
       if (parent === cur) return pp.resolve(p)
+      const target = followed < MAX_DANGLING_LINKS ? readlink(cur) : undefined
+      if (target !== undefined) {
+        const from = resolveExisting(
+          parent,
+          platform,
+          realpath,
+          readlink,
+          followed + 1
+        )
+        return pp.join(
+          resolveExisting(
+            pp.resolve(from, target),
+            platform,
+            realpath,
+            readlink,
+            followed + 1
+          ),
+          ...rest.reverse()
+        )
+      }
       rest.push(pp.basename(cur))
       cur = parent
     }
@@ -131,14 +177,15 @@ export function taskCacheSkipReason(
   dir: string,
   miseDataDir: string,
   platform: NodeJS.Platform = process.platform,
-  realpath: (p: string) => string = fs.realpathSync
+  realpath: (p: string) => string = nativeRealpath,
+  readlink: (p: string) => string | undefined = linkTarget
 ): string | undefined {
   const unsafe = unsafeTaskCacheDirReason(dir, platform)
   if (unsafe) return unsafe
   if (
     directoriesNest(
-      resolveExisting(dir, platform, realpath),
-      resolveExisting(miseDataDir, platform, realpath),
+      resolveExisting(dir, platform, realpath, readlink),
+      resolveExisting(miseDataDir, platform, realpath, readlink),
       platform
     )
   ) {
