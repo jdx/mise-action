@@ -116,8 +116,29 @@ export function linkTarget(p: string): string | undefined {
   }
 }
 
-/** How many links with a missing target are followed before giving up. */
+/**
+ * How many links with a missing target one resolution may follow in all. The
+ * count is shared by every step of the resolution, so a link that leads back
+ * to itself (`a -> a/../a`) uses it up and the resolution ends.
+ */
 const MAX_DANGLING_LINKS = 40
+
+/** What is left of the links one resolution may follow. */
+export interface LinkBudget {
+  left: number
+}
+
+/** Thrown when resolving a path would follow more links than allowed. */
+export class TooManyLinksError extends Error {}
+
+function spendLink(budget: LinkBudget, at: string): void {
+  if (budget.left <= 0) {
+    throw new TooManyLinksError(
+      `resolving it follows more than ${MAX_DANGLING_LINKS} links (at ${at})`
+    )
+  }
+  budget.left--
+}
 
 /**
  * The path with links resolved: the real path of `p` when it exists, else the
@@ -131,7 +152,7 @@ export function resolveExisting(
   platform: NodeJS.Platform = process.platform,
   realpath: (p: string) => string = nativeRealpath,
   readlink: (p: string) => string | undefined = linkTarget,
-  followed = 0
+  budget: LinkBudget = { left: MAX_DANGLING_LINKS }
 ): string {
   const pp = platform === 'win32' ? path.win32 : path.posix
   const rest: string[] = []
@@ -142,24 +163,18 @@ export function resolveExisting(
     } catch {
       const parent = pp.dirname(cur)
       if (parent === cur) return pp.resolve(p)
-      const target = followed < MAX_DANGLING_LINKS ? readlink(cur) : undefined
+      const target = readlink(cur)
       if (target !== undefined) {
+        spendLink(budget, cur)
         const from = resolveExisting(
           parent,
           platform,
           realpath,
           readlink,
-          followed + 1
+          budget
         )
         return pp.join(
-          followTarget(
-            from,
-            target,
-            platform,
-            realpath,
-            readlink,
-            followed + 1
-          ),
+          followTarget(from, target, platform, realpath, readlink, budget),
           ...rest.reverse()
         )
       }
@@ -183,7 +198,7 @@ export function followTarget(
   platform: NodeJS.Platform,
   realpath: (p: string) => string,
   readlink: (p: string) => string | undefined,
-  followed: number
+  budget: LinkBudget
 ): string {
   const pp = platform === 'win32' ? path.win32 : path.posix
   const root = pp.parse(target).root
@@ -206,9 +221,10 @@ export function followTarget(
     } catch {
       // Missing, or a link whose target is missing.
     }
-    const link = followed < MAX_DANGLING_LINKS ? readlink(next) : undefined
+    const link = readlink(next)
     if (link === undefined) return pp.resolve(next, ...parts.slice(i + 1))
-    cur = followTarget(cur, link, platform, realpath, readlink, followed + 1)
+    spendLink(budget, next)
+    cur = followTarget(cur, link, platform, realpath, readlink, budget)
   }
   return cur
 }
@@ -227,13 +243,20 @@ export function taskCacheSkipReason(
 ): string | undefined {
   const unsafe = unsafeTaskCacheDirReason(dir, platform)
   if (unsafe) return unsafe
-  if (
-    directoriesNest(
+  let resolved: [string, string]
+  try {
+    resolved = [
       resolveExisting(dir, platform, realpath, readlink),
-      resolveExisting(miseDataDir, platform, realpath, readlink),
-      platform
-    )
-  ) {
+      resolveExisting(miseDataDir, platform, realpath, readlink)
+    ]
+  } catch (err) {
+    // Where the directory really is cannot be told, so it may overlap.
+    if (err instanceof TooManyLinksError) {
+      return `the task cache directory ${dir} cannot be resolved: ${err.message}`
+    }
+    throw err
+  }
+  if (directoriesNest(resolved[0], resolved[1], platform)) {
     return `the task cache directory ${dir} and the mise data directory ${miseDataDir} overlap, so the main cache already holds it`
   }
   return undefined

@@ -145,10 +145,14 @@ test('a link whose target does not exist yet is followed', () => {
     fs.symlinkSync(path.join(root, 'elsewhere', 'tasks'), path.join(root, 'cache', 'away'))
     assert.equal(taskCacheSkipReason(path.join(root, 'cache', 'away'), data, 'linux'), undefined)
     assert.equal(taskCacheSkipReason(path.join(root, 'cache', 'none'), data, 'linux'), undefined)
-    // Links that point at each other end instead of looping.
+    // Links that point at each other end, and the cache is skipped since where
+    // the directory is cannot be told.
     fs.symlinkSync(path.join(root, 'cache', 'b'), path.join(root, 'cache', 'a'))
     fs.symlinkSync(path.join(root, 'cache', 'a'), path.join(root, 'cache', 'b'))
-    assert.equal(taskCacheSkipReason(path.join(root, 'cache', 'a'), data, 'linux'), undefined)
+    assert.match(
+      taskCacheSkipReason(path.join(root, 'cache', 'a'), data, 'linux'),
+      /cannot be resolved: resolving it follows more than 40 links/
+    )
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -194,6 +198,39 @@ test('a link target is followed part by part, links before ..', () => {
     fs.mkdirSync(path.join(data, 'real'))
     fs.symlinkSync('../data/mise/real/../tasks', path.join(root, 'cache', 'in'))
     assert.match(taskCacheSkipReason(path.join(root, 'cache', 'in'), data, 'linux'), /overlap/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a link that leads back through itself ends quickly', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-')))
+  try {
+    const data = path.join(root, 'data', 'mise')
+    fs.mkdirSync(data, { recursive: true })
+    // Each \`a\` in the target expands \`a\` again; with a limit per level
+    // instead of one in all, the work doubled at every level.
+    fs.symlinkSync('a/../a/../a', path.join(root, 'a'))
+    let reads = 0
+    const readlink = p => {
+      reads++
+      try {
+        return fs.readlinkSync(p)
+      } catch {
+        return undefined
+      }
+    }
+    assert.match(
+      taskCacheSkipReason(
+        path.join(root, 'a', 'tasks'),
+        data,
+        'linux',
+        p => fs.realpathSync.native(p),
+        readlink
+      ),
+      /cannot be resolved/
+    )
+    assert.ok(reads <= 200, `read ${reads} links`)
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

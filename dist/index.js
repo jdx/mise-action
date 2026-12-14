@@ -142329,8 +142329,21 @@ function linkTarget(p) {
         return undefined;
     }
 }
-/** How many links with a missing target are followed before giving up. */
+/**
+ * How many links with a missing target one resolution may follow in all. The
+ * count is shared by every step of the resolution, so a link that leads back
+ * to itself (`a -> a/../a`) uses it up and the resolution ends.
+ */
 const MAX_DANGLING_LINKS = 40;
+/** Thrown when resolving a path would follow more links than allowed. */
+class TooManyLinksError extends Error {
+}
+function spendLink(budget, at) {
+    if (budget.left <= 0) {
+        throw new TooManyLinksError(`resolving it follows more than ${MAX_DANGLING_LINKS} links (at ${at})`);
+    }
+    budget.left--;
+}
 /**
  * The path with links resolved: the real path of `p` when it exists, else the
  * real path of its deepest existing ancestor with the missing parts appended.
@@ -142338,7 +142351,7 @@ const MAX_DANGLING_LINKS = 40;
  * exist yet is followed by hand, since that target is where the directory
  * will be created.
  */
-function resolveExisting(p, platform = process.platform, realpath = nativeRealpath, readlink = linkTarget, followed = 0) {
+function resolveExisting(p, platform = process.platform, realpath = nativeRealpath, readlink = linkTarget, budget = { left: MAX_DANGLING_LINKS }) {
     const pp = platform === 'win32' ? path$2.win32 : path$2.posix;
     const rest = [];
     let cur = pp.resolve(p);
@@ -142350,10 +142363,11 @@ function resolveExisting(p, platform = process.platform, realpath = nativeRealpa
             const parent = pp.dirname(cur);
             if (parent === cur)
                 return pp.resolve(p);
-            const target = followed < MAX_DANGLING_LINKS ? readlink(cur) : undefined;
+            const target = readlink(cur);
             if (target !== undefined) {
-                const from = resolveExisting(parent, platform, realpath, readlink, followed + 1);
-                return pp.join(followTarget(from, target, platform, realpath, readlink, followed + 1), ...rest.reverse());
+                spendLink(budget, cur);
+                const from = resolveExisting(parent, platform, realpath, readlink, budget);
+                return pp.join(followTarget(from, target, platform, realpath, readlink, budget), ...rest.reverse());
             }
             rest.push(pp.basename(cur));
             cur = parent;
@@ -142368,7 +142382,7 @@ function resolveExisting(p, platform = process.platform, realpath = nativeRealpa
  * not exist and is not a link, the rest is where the directory would be
  * created and is joined as written.
  */
-function followTarget(from, target, platform, realpath, readlink, followed) {
+function followTarget(from, target, platform, realpath, readlink, budget) {
     const pp = platform === 'win32' ? path$2.win32 : path$2.posix;
     const root = pp.parse(target).root;
     // A backslash separates only on Windows; elsewhere it is part of a name.
@@ -142392,10 +142406,11 @@ function followTarget(from, target, platform, realpath, readlink, followed) {
         catch {
             // Missing, or a link whose target is missing.
         }
-        const link = followed < MAX_DANGLING_LINKS ? readlink(next) : undefined;
+        const link = readlink(next);
         if (link === undefined)
             return pp.resolve(next, ...parts.slice(i + 1));
-        cur = followTarget(cur, link, platform, realpath, readlink, followed + 1);
+        spendLink(budget, next);
+        cur = followTarget(cur, link, platform, realpath, readlink, budget);
     }
     return cur;
 }
@@ -142408,7 +142423,21 @@ function taskCacheSkipReason(dir, miseDataDir, platform = process.platform, real
     const unsafe = unsafeTaskCacheDirReason(dir, platform);
     if (unsafe)
         return unsafe;
-    if (directoriesNest(resolveExisting(dir, platform, realpath, readlink), resolveExisting(miseDataDir, platform, realpath, readlink), platform)) {
+    let resolved;
+    try {
+        resolved = [
+            resolveExisting(dir, platform, realpath, readlink),
+            resolveExisting(miseDataDir, platform, realpath, readlink)
+        ];
+    }
+    catch (err) {
+        // Where the directory really is cannot be told, so it may overlap.
+        if (err instanceof TooManyLinksError) {
+            return `the task cache directory ${dir} cannot be resolved: ${err.message}`;
+        }
+        throw err;
+    }
+    if (directoriesNest(resolved[0], resolved[1], platform)) {
         return `the task cache directory ${dir} and the mise data directory ${miseDataDir} overlap, so the main cache already holds it`;
     }
     return undefined;
