@@ -17,7 +17,7 @@ export function tempRoot(
 
 interface MoveOps {
   mv: (src: string, dest: string) => Promise<void>
-  copyFile: (src: string, dest: string) => Promise<void>
+  copyFile: (src: string, dest: string, mode: number) => Promise<void>
   unlink: (path: string) => Promise<void>
 }
 
@@ -35,7 +35,16 @@ export async function moveFile(
     await ops.mv(src, dest)
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err
-    await ops.copyFile(src, dest)
+    // A copy onto an existing link would write through it, so remove whatever
+    // is at `dest` and copy only to a new file.
+    try {
+      await ops.unlink(dest)
+    } catch (unlinkErr) {
+      if ((unlinkErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw unlinkErr
+      }
+    }
+    await ops.copyFile(src, dest, fs.constants.COPYFILE_EXCL)
     await ops.unlink(src)
   }
 }

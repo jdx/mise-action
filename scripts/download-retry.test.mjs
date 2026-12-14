@@ -9,6 +9,7 @@ import {
   exitReason,
   failedStatus,
   isRetryableStatus,
+  isNotFoundError,
   NonRetryableError,
   CURL_WRITE_OUT,
   parseCurlTrailer,
@@ -205,4 +206,13 @@ test('parseCurlTrailer reads the status and url without a newline', () => {
     status: undefined,
     effectiveUrl: ''
   })
+})
+
+test('a 404 is told apart from other failed downloads', () => {
+  const url = 'https://github.com/jdx/mise/releases/download/v9999.1.1/SHASUMS256.txt'
+  assert.equal(isNotFoundError(downloadError({ url, status: 404 })), true)
+  assert.equal(isNotFoundError(downloadError({ url, status: 403 })), false)
+  assert.equal(isNotFoundError(downloadError({ url, status: 503 })), false)
+  assert.equal(isNotFoundError(downloadError({ url })), false)
+  assert.equal(isNotFoundError(new Error('HTTP 404')), false)
 })
