@@ -54,6 +54,7 @@ import https$1 from 'node:https';
 import require$$0$e from 'tty';
 import * as fs$1 from 'node:fs';
 import fs__default, { createReadStream } from 'node:fs';
+import require$$1$7, { spawn } from 'node:child_process';
 import * as path$3 from 'node:path';
 import path__default from 'node:path';
 import require$$1$6 from 'http2';
@@ -64,7 +65,6 @@ import require$$0__default$3 from 'dns';
 import require$$0$h from 'fs/promises';
 import require$$8$2 from 'node:fs/promises';
 import require$$3$1 from 'timers/promises';
-import require$$1$7 from 'node:child_process';
 
 // We use any as a valid input type
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -94252,6 +94252,7 @@ function describeUrl(url) {
     }
 }
 const CURL_EXIT_REASONS = {
+    1: 'unsupported protocol',
     5: 'could not resolve proxy',
     6: 'could not resolve host',
     7: 'could not connect',
@@ -94264,6 +94265,7 @@ const CURL_EXIT_REASONS = {
     55: 'send failed',
     56: 'receive failed',
     60: 'TLS certificate not trusted',
+    63: 'larger than the size limit',
     92: 'HTTP/2 stream error'
 };
 const WGET_EXIT_REASONS = {
@@ -94332,6 +94334,24 @@ function downloadError(failure) {
         ? new Error(msg)
         : Object.assign(new NonRetryableError(msg), { status: failure.status });
 }
+function describeSize(bytes) {
+    const mib = bytes / (1024 * 1024);
+    return mib >= 1024 ? `${mib / 1024} GiB` : `${mib} MiB`;
+}
+/**
+ * The error for a download stopped by a limit. Running out of time is
+ * retried like any timeout; a body over the size limit or a redirect away
+ * from https will be the same on the next attempt.
+ */
+function refusalError(url, refusal, limits) {
+    const what = `Could not download ${describeUrl(url)}`;
+    if (refusal === 'time') {
+        return new Error(`${what}: it did not finish within ${limits.timeoutMs / 1000} seconds`);
+    }
+    return new NonRetryableError(refusal === 'size'
+        ? `${what}: the response is larger than the ${describeSize(limits.maxBytes)} limit`
+        : `${what}: a redirect left https`);
+}
 /** Run `attempt` until it succeeds, throws a `NonRetryableError`, or the retries are spent. */
 async function retryDownload(attempt, opts = {}) {
     const retries = opts.retries ?? DOWNLOAD_RETRIES;
@@ -94360,6 +94380,216 @@ const CURL_WRITE_OUT = '%{http_code} %{url_effective}';
 function parseCurlTrailer(stdout) {
     const [code, effectiveUrl = ''] = stdout.trim().split(' ');
     return { status: Number(code) || undefined, effectiveUrl };
+}
+
+/**
+ * Runs curl or wget for one download with limits enforced in node as well as
+ * by the tool: a wall-clock deadline and a cap on the size of the body, so a
+ * stalled or endless response can neither hang the job nor fill the disk.
+ */
+const MiB = 1024 * 1024;
+/** VERSION, releases.tsv, checksums, signatures and the packslip bundle (all under 50 KiB today). */
+const TEXT_LIMITS = {
+    maxBytes: 8 * MiB,
+    timeoutMs: 2 * 60_000
+};
+/** Release archives and the CDN binary (the Windows binary is about 290 MB today). */
+const FILE_LIMITS = {
+    maxBytes: 3 * 1024 * MiB,
+    timeoutMs: 20 * 60_000
+};
+/** stdout and stderr carry only curl's status line or wget's response headers. */
+const OUTPUT_CAP = MiB;
+/**
+ * curl arguments for one attempt. Only https is allowed, also after a
+ * redirect; a transfer that stays below 1 KiB/s for a minute counts as
+ * stalled. `-q` is not passed, so a runner's ~/.curlrc proxy or CA settings
+ * still apply.
+ */
+function curlArgs(url, outPath, writeOut, limits) {
+    return [
+        '-sSL',
+        '--proto',
+        '=https',
+        '--proto-redir',
+        '=https',
+        '--connect-timeout',
+        '30',
+        '--speed-limit',
+        '1024',
+        '--speed-time',
+        '60',
+        '--max-time',
+        String(Math.ceil(limits.timeoutMs / 1000)),
+        '--max-filesize',
+        String(limits.maxBytes),
+        '-w',
+        writeOut,
+        '--output',
+        outPath,
+        url
+    ];
+}
+/**
+ * wget arguments for one attempt. GNU wget reads ~/.netrc and would send its
+ * logins to whatever host a redirect names, so it gets `--no-netrc`; BusyBox
+ * wget has no netrc support and rejects unknown long options, so it only gets
+ * its read timeout.
+ */
+function wgetArgs(url, outPath, flavor) {
+    const extra = flavor === 'gnu'
+        ? ['--no-netrc', '--timeout=60', '--max-redirect=10']
+        : flavor === 'busybox'
+            ? ['-T', '60']
+            : [];
+    return ['-q', '--tries=1', '--server-response', ...extra, '-O', outPath, url];
+}
+/** The installed wget, from the output of `wget --version`. */
+function wgetFlavor(versionOutput) {
+    if (/BusyBox/.test(versionOutput))
+        return 'busybox';
+    if (/GNU Wget/i.test(versionOutput))
+        return 'gnu';
+    return 'unknown';
+}
+/**
+ * Whether following `locations` (the `Location:` headers of a redirect chain,
+ * possibly relative) from `url` reached anything but https. wget follows such
+ * a redirect, so the response is rejected afterwards.
+ */
+function leftHttps(url, locations) {
+    try {
+        let current = new URL(url);
+        if (current.protocol !== 'https:')
+            return true;
+        for (const location of locations) {
+            current = new URL(location, current);
+            if (current.protocol !== 'https:')
+                return true;
+        }
+        return false;
+    }
+    catch {
+        return true;
+    }
+}
+/**
+ * The `Location:` headers of the redirects wget followed, from its
+ * `--server-response` output. Every 3xx but 304 counts: GNU wget also follows
+ * a 300 that names a `Location:`, and counting a status wget does not follow
+ * can only refuse a download, never accept one. A `Location:` on any other
+ * response (a 200, say) is not followed and is ignored.
+ */
+function redirectLocations(serverResponse) {
+    const followed = (code) => code >= 300 && code < 400 && code !== 304;
+    const locations = [];
+    let following = false;
+    for (const line of serverResponse.split(/\r?\n/)) {
+        const status = /^\s*HTTP\/\S+\s+(\d{3})/.exec(line);
+        if (status) {
+            following = followed(Number(status[1]));
+            continue;
+        }
+        const location = /^\s*Location:\s*(\S+)/i.exec(line);
+        if (location && following)
+            locations.push(location[1]);
+    }
+    return locations;
+}
+/**
+ * The file names to look up for a downloader. On Windows the lookup names the
+ * native executable outright: a PATH search for the bare name returns one
+ * match per directory in PATHEXT order, so a `curl.cmd` beside `curl.exe`
+ * could hide the executable when PATHEXT lists `.CMD` first.
+ */
+function nativeToolNames(name, platform) {
+    return platform === 'win32' ? [`${name}.exe`, `${name}.com`] : [name];
+}
+/**
+ * The first candidate that `spawn` can start without a shell. On Windows that
+ * is a `.exe` or `.com` file: `.cmd`, `.bat` and `.ps1` wrappers need a shell,
+ * and running them through one reopens argument escaping.
+ */
+function pickNativeTool(candidates, platform) {
+    if (platform !== 'win32')
+        return candidates[0];
+    return candidates.find(c => /\.(exe|com)$/i.test(c));
+}
+async function statSize(p) {
+    try {
+        return (await fs__default.promises.stat(p)).size;
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * Run `command` with `args`, which write the body to `outPath`, and stop it
+ * when it exceeds `limits`. On a limit the partial file is removed. The tools'
+ * own limits do most of the work; these catch what they can't, such as wget
+ * receiving a slow trickle or curl not knowing the size in advance.
+ */
+async function runDownloadTool(command, args, outPath, limits, deps = {}) {
+    const spawn$1 = deps.spawn ?? spawn;
+    const fileSize = deps.fileSize ?? statSize;
+    const removeFile = deps.removeFile ?? ((p) => fs__default.promises.rm(p, { force: true }));
+    const pollMs = deps.pollMs ?? 100;
+    const child = spawn$1(command, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true
+    });
+    let limit;
+    const stop = (why) => {
+        if (limit)
+            return;
+        limit = why;
+        child.kill('SIGKILL');
+    };
+    const collect = (stream) => {
+        const chunks = [];
+        let size = 0;
+        stream?.on('data', (chunk) => {
+            size += chunk.length;
+            if (size > OUTPUT_CAP)
+                return stop('size');
+            chunks.push(chunk);
+        });
+        return () => Buffer.concat(chunks).toString('utf8');
+    };
+    const stdout = collect(child.stdout);
+    const stderr = collect(child.stderr);
+    const timer = setTimeout(() => stop('time'), limits.timeoutMs);
+    let polling = false;
+    const poll = setInterval(() => {
+        if (!outPath || polling || limit)
+            return;
+        polling = true;
+        void fileSize(outPath).then(size => {
+            polling = false;
+            if (size !== undefined && size > limits.maxBytes)
+                stop('size');
+        });
+    }, pollMs);
+    let exitCode;
+    try {
+        exitCode = await new Promise((resolve, reject) => {
+            child.once('error', reject);
+            child.once('close', code => resolve(code ?? -1));
+        });
+    }
+    finally {
+        clearTimeout(timer);
+        clearInterval(poll);
+    }
+    // The tool may have written the last chunk between two polls.
+    if (!limit && outPath) {
+        const size = await fileSize(outPath);
+        if (size !== undefined && size > limits.maxBytes)
+            limit = 'size';
+    }
+    if (limit && outPath)
+        await removeFile(outPath);
+    return { exitCode, stdout: stdout(), stderr: stderr(), limit };
 }
 
 const MAX_SHASUMS_BYTES$1 = 1024 * 1024;
@@ -144035,16 +144265,42 @@ async function ensureWindowsMiseShim(miseBinPath, miseShimPath, version) {
 async function getDownloadTool() {
     if (cachedDownloadTool)
         return cachedDownloadTool;
-    if (await which('curl')) {
-        cachedDownloadTool = 'curl';
+    // Run the tools by the full path of a native executable: spawning without
+    // a shell cannot start the .cmd or .bat wrappers Windows may find first.
+    const find = async (name) => {
+        for (const file of nativeToolNames(name, process.platform)) {
+            const found = pickNativeTool(await findInPath(file), process.platform);
+            if (found)
+                return found;
+        }
+        return undefined;
+    };
+    const curl = await find('curl');
+    const wget = curl ? undefined : await find('wget');
+    if (curl) {
+        cachedDownloadTool = { tool: 'curl', command: curl };
     }
-    else if (await which('wget')) {
-        cachedDownloadTool = 'wget';
+    else if (wget) {
+        // GNU and BusyBox wget take different options, and BusyBox rejects the
+        // ones it doesn't know, so ask which one this is.
+        const probe = await runDownloadTool(wget, ['--version'], undefined, TEXT_LIMITS).catch(() => undefined);
+        cachedDownloadTool = {
+            tool: 'wget',
+            command: wget,
+            wget: wgetFlavor(probe ? probe.stdout + probe.stderr : '')
+        };
     }
     else {
-        throw new Error('Neither curl nor wget is available to download mise');
+        const wrappers = process.platform === 'win32'
+            ? (await findInPath('curl')).length +
+                (await findInPath('wget')).length >
+                0
+            : false;
+        throw new Error(wrappers
+            ? 'Neither curl nor wget is available as a native executable (only .cmd or .bat wrappers were found) to download mise'
+            : 'Neither curl nor wget is available to download mise');
     }
-    info(`Using ${cachedDownloadTool} to download mise`);
+    info(`Using ${cachedDownloadTool.tool} to download mise`);
     return cachedDownloadTool;
 }
 /**
@@ -144054,64 +144310,84 @@ async function getDownloadTool() {
  * owns the policy. With `filePath` the body goes to that file (replacing any
  * partial one), otherwise it is returned.
  */
-async function requestOnce(url, filePath) {
-    const tool = await getDownloadTool();
-    const opts = { silent: true, ignoreReturnCode: true };
-    if (tool === 'curl') {
-        // The body always goes to a file and `--write-out` carries no newline:
-        // MSYS curl.exe (Rtools, Git for Windows) splits a literal newline in the
-        // argument, which broke reading the status from a stdout that also held
-        // the body.
-        const tempDir = filePath
-            ? undefined
-            : await fs.promises.mkdtemp(path$2.join(tempRoot(process.env, os.tmpdir()), 'mise-action-'));
-        const outPath = filePath ?? path$2.join(tempDir, 'body');
-        try {
-            const rsp = await getExecOutput('curl', ['-sSL', '-w', CURL_WRITE_OUT, '--output', outPath, url], opts);
+async function requestOnce(url, limits, filePath) {
+    const { tool, command, wget } = await getDownloadTool();
+    // The body always goes to a file, where its size can be checked before it
+    // is read. For curl this also keeps stdout to the `--write-out` trailer,
+    // which carries no newline: MSYS curl.exe (Rtools, Git for Windows) splits
+    // a literal newline in the argument, which broke reading the status from a
+    // stdout that also held the body.
+    const tempDir = filePath
+        ? undefined
+        : await fs.promises.mkdtemp(path$2.join(tempRoot(process.env, os.tmpdir()), 'mise-action-'));
+    const outPath = filePath ?? path$2.join(tempDir, 'body');
+    // A failed transfer may leave no file; after a successful one a read error
+    // is real and must surface rather than look like an empty body. The runner
+    // has already checked the file against the size limit.
+    const readBody = async (exitCode, refused) => tempDir && exitCode === 0 && !refused
+        ? fs.promises.readFile(outPath, 'utf8')
+        : '';
+    try {
+        if (tool === 'curl') {
+            const rsp = await runDownloadTool(command, curlArgs(url, outPath, CURL_WRITE_OUT, limits), outPath, limits);
             const { status, effectiveUrl } = parseCurlTrailer(rsp.stdout);
+            // curl exit 63: larger than --max-filesize; exit 1 with a non-https
+            // URL: `--proto-redir` refused a redirect away from https.
+            const refused = rsp.limit ??
+                (rsp.exitCode === 63
+                    ? 'size'
+                    : rsp.exitCode === 1 && effectiveUrl && leftHttps(effectiveUrl, [])
+                        ? 'redirect'
+                        : undefined);
             return {
                 exitCode: rsp.exitCode,
                 status,
                 host: hostOf(effectiveUrl),
-                // A failed transfer may leave no file; after a successful one a read
-                // error is real and must surface rather than look like an empty body.
-                body: tempDir && rsp.exitCode === 0
-                    ? await fs.promises.readFile(outPath, 'utf8')
-                    : '',
+                body: await readBody(rsp.exitCode, refused),
                 tool,
                 // curl exit 23: write error
-                localError: rsp.exitCode === 23
+                localError: rsp.exitCode === 23,
+                refused
             };
         }
-        finally {
-            if (tempDir)
-                await rmRF(tempDir);
-        }
+        const rsp = await runDownloadTool(command, wgetArgs(url, outPath, wget ?? 'unknown'), outPath, limits);
+        const statuses = [...rsp.stderr.matchAll(/HTTP\/\S+\s+(\d{3})/g)];
+        const last = statuses[statuses.length - 1];
+        // Each followed redirect prints a `Location:` header, possibly relative
+        // to the previous hop; following them all gives the host that answered last.
+        const locations = redirectLocations(rsp.stderr);
+        const refused = rsp.limit ?? (leftHttps(url, locations) ? 'redirect' : undefined);
+        return {
+            exitCode: rsp.exitCode,
+            status: last ? Number(last[1]) : undefined,
+            host: redirectedHost(url, locations),
+            body: await readBody(rsp.exitCode, refused),
+            tool,
+            // wget exit 3: file I/O error
+            localError: rsp.exitCode === 3,
+            refused
+        };
     }
-    const rsp = await getExecOutput('wget', ['-q', '--tries=1', '--server-response', '-O', filePath ?? '-', url], opts);
-    const statuses = [...rsp.stderr.matchAll(/HTTP\/\S+\s+(\d{3})/g)];
-    const last = statuses[statuses.length - 1];
-    // Each redirect prints a `Location:` header, possibly relative to the
-    // previous hop; following them all gives the host that answered last.
-    const locations = [...rsp.stderr.matchAll(/^\s*Location:\s*(\S+)/gim)].map(m => m[1]);
-    return {
-        exitCode: rsp.exitCode,
-        status: last ? Number(last[1]) : undefined,
-        host: redirectedHost(url, locations),
-        body: rsp.stdout,
-        tool,
-        // wget exit 3: file I/O error
-        localError: rsp.exitCode === 3
-    };
+    finally {
+        if (tempDir)
+            await rmRF(tempDir);
+    }
 }
 /**
  * Download `url` with retries (see download-retry.ts) and return the body, or
  * write it to `filePath` and return an empty string. With `notFoundOk`, an
- * HTTP 404 returns undefined instead of failing.
+ * HTTP 404 returns undefined instead of failing. Text bodies and files have
+ * separate size and time limits (see download-tool.ts).
  */
 async function download(url, opts = {}) {
+    const limits = opts.filePath ? FILE_LIMITS : TEXT_LIMITS;
     return retryDownload(async () => {
-        const rsp = await requestOnce(url, opts.filePath);
+        const rsp = await requestOnce(url, limits, opts.filePath);
+        if (rsp.refused) {
+            if (opts.filePath)
+                await rmRF(opts.filePath);
+            throw refusalError(url, rsp.refused, limits);
+        }
         if (opts.notFoundOk && rsp.status === 404)
             return undefined;
         const ok = rsp.exitCode === 0 &&
