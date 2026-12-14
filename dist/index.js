@@ -142129,6 +142129,14 @@ function selectPathAdditions(managedPaths, derive) {
     return managedPaths ?? derive();
 }
 
+function realPathOrUndefined(p) {
+    try {
+        return fs.realpathSync(p);
+    }
+    catch {
+        return undefined;
+    }
+}
 /**
  * The directories to add to PATH, in the order to add them. Each addition is
  * prepended, so the last one wins: the verified mise binary's directory goes
@@ -142141,29 +142149,38 @@ function misePathDirs(binDir, shimsDir, addShims) {
 /**
  * `pathValue` without the entries inside any of `dirs`. The mise data
  * directory may come from the cache, so programs the action starts by name
- * (tar, zstd, curl, ldd, ...) must not be looked up there.
+ * (tar, zstd, curl, ldd, ...) must not be looked up there. An entry is also
+ * left out when `realpath` places it inside one of `dirs`, so a PATH entry
+ * that reaches the directory through a link does not stay searchable. An entry
+ * whose real path cannot be read is judged by its spelling alone.
  */
-function pathOutside(pathValue, dirs, platform = process.platform) {
+function pathOutside(pathValue, dirs, platform = process.platform, realpath = () => undefined) {
     const p = platform === 'win32' ? path$2.win32 : path$2.posix;
     const fold = (s) => platform === 'win32' ? s.toLowerCase() : s;
-    const inside = (entry) => dirs.some(dir => {
+    const real = (s) => {
+        const r = realpath(s);
+        return r === undefined ? [] : [r];
+    };
+    const excluded = dirs.flatMap(dir => [dir, ...real(dir)]);
+    const inside = (entry) => excluded.some(dir => {
         const rel = p.relative(fold(p.resolve(dir)), fold(p.resolve(entry)));
         return (rel === '' ||
             (rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel)));
     });
     return pathValue
         .split(p.delimiter)
-        .filter(entry => !entry || !inside(entry))
+        .filter(entry => !entry || !(inside(entry) || real(entry).some(inside)))
         .join(p.delimiter);
 }
 /**
  * Run `fn` with `env.PATH` set to `pathOutside(env.PATH, dirs)`, and put it
  * back afterwards.
  */
-async function withPathOutside(dirs, fn, env = process.env) {
+async function withPathOutside(dirs, fn, env = process.env, realpath = realPathOrUndefined) {
     const saved = env.PATH;
-    if (saved !== undefined)
-        env.PATH = pathOutside(saved, dirs);
+    if (saved !== undefined) {
+        env.PATH = pathOutside(saved, dirs, process.platform, realpath);
+    }
     try {
         return await fn();
     }
@@ -142581,7 +142598,7 @@ async function run() {
         await miseInstallPlugins();
         // Before install, since bootstrap can run tasks that read the cache.
         if (getBooleanInput('cache') && getBooleanInput('cache_tasks')) {
-            await withActionPath(() => restoreTaskCache());
+            await restoreTaskCache();
             await checkMiseUnchangedBy('the task cache restore');
         }
         if (getBooleanInput('install')) {
@@ -142890,15 +142907,7 @@ function addMiseToPath() {
  * itself still gets the full PATH when the action runs it.
  */
 function withActionPath(fn) {
-    const dir = miseDir();
-    const dirs = [dir];
-    try {
-        dirs.push(fs.realpathSync(dir));
-    }
-    catch {
-        // Not there yet.
-    }
-    return withPathOutside(dirs, fn);
+    return withPathOutside([miseDir()], fn);
 }
 /**
  * Fail when something restored after `setupMise` verified mise replaced or
@@ -142906,6 +142915,9 @@ function withActionPath(fn) {
  * archive can write over `bin/mise`.
  */
 async function checkMiseUnchangedBy(what) {
+    // The same archive can add a launcher beside the binary without touching
+    // it: on Windows a bare `mise` would run `bin/mise.com` before `mise.exe`.
+    checkRestoredBin(path$2.dirname(miseBin()), process.platform, warning);
     if (!verifiedMise)
         return;
     if (await fileUnchanged(miseBin(), verifiedMise))
@@ -143935,7 +143947,9 @@ async function restoreTaskCache() {
         const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1', crypto$1.randomBytes(4).toString('hex'));
         saveState('TASK_CACHE_DIR', dir);
         saveState('TASK_CACHE_KEY', saveKey);
-        const restored = await restoreChecked(dir, () => retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys)), warning);
+        // Only the restore runs without the mise directory on PATH: mise itself,
+        // run above to find the directory, keeps the full PATH.
+        const restored = await withActionPath(() => restoreChecked(dir, () => retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys)), warning));
         info(restored
             ? `mise task cache restored from key: ${restored}`
             : `mise task cache not found for ${restoreKeys[0]}`);

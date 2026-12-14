@@ -131,7 +131,7 @@ async function run(): Promise<void> {
     await miseInstallPlugins()
     // Before install, since bootstrap can run tasks that read the cache.
     if (core.getBooleanInput('cache') && core.getBooleanInput('cache_tasks')) {
-      await withActionPath(() => restoreTaskCache())
+      await restoreTaskCache()
       await checkMiseUnchangedBy('the task cache restore')
     }
     if (core.getBooleanInput('install')) {
@@ -497,14 +497,7 @@ function addMiseToPath(): void {
  * itself still gets the full PATH when the action runs it.
  */
 function withActionPath<T>(fn: () => Promise<T>): Promise<T> {
-  const dir = miseDir()
-  const dirs = [dir]
-  try {
-    dirs.push(fs.realpathSync(dir))
-  } catch {
-    // Not there yet.
-  }
-  return withPathOutside(dirs, fn)
+  return withPathOutside([miseDir()], fn)
 }
 
 /**
@@ -513,6 +506,9 @@ function withActionPath<T>(fn: () => Promise<T>): Promise<T> {
  * archive can write over `bin/mise`.
  */
 async function checkMiseUnchangedBy(what: string): Promise<void> {
+  // The same archive can add a launcher beside the binary without touching
+  // it: on Windows a bare `mise` would run `bin/mise.com` before `mise.exe`.
+  checkRestoredBin(path.dirname(miseBin()), process.platform, core.warning)
   if (!verifiedMise) return
   if (await fileUnchanged(miseBin(), verifiedMise)) return
   throw new Error(
@@ -1838,13 +1834,17 @@ async function restoreTaskCache(): Promise<void> {
     )
     core.saveState('TASK_CACHE_DIR', dir)
     core.saveState('TASK_CACHE_KEY', saveKey)
-    const restored = await restoreChecked(
-      dir,
-      () =>
-        retryCache('restore', () =>
-          cache.restoreCache([dir], saveKey, restoreKeys)
-        ),
-      core.warning
+    // Only the restore runs without the mise directory on PATH: mise itself,
+    // run above to find the directory, keeps the full PATH.
+    const restored = await withActionPath(() =>
+      restoreChecked(
+        dir,
+        () =>
+          retryCache('restore', () =>
+            cache.restoreCache([dir], saveKey, restoreKeys)
+          ),
+        core.warning
+      )
     )
     core.info(
       restored

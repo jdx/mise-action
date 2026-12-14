@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import process from 'node:process'
 import test from 'node:test'
 import {
   misePathDirs,
@@ -62,7 +65,9 @@ test('compares Windows PATH entries case-insensitively', () => {
 })
 
 test('restores PATH after the call, even when it throws', async () => {
-  const env = { PATH: '/mise/bin:/usr/bin' }
+  // Joined with this platform's separator, which is what the call splits on.
+  const original = ['/mise/bin', '/usr/bin'].join(path.delimiter)
+  const env = { PATH: original }
   let seen
   await withPathOutside(
     ['/mise'],
@@ -72,7 +77,7 @@ test('restores PATH after the call, even when it throws', async () => {
     env
   )
   assert.equal(seen, '/usr/bin')
-  assert.equal(env.PATH, '/mise/bin:/usr/bin')
+  assert.equal(env.PATH, original)
   await assert.rejects(
     withPathOutside(
       ['/mise'],
@@ -82,7 +87,7 @@ test('restores PATH after the call, even when it throws', async () => {
       env
     )
   )
-  assert.equal(env.PATH, '/mise/bin:/usr/bin')
+  assert.equal(env.PATH, original)
 })
 
 const source = fs.readFileSync(new URL('../src/index.ts', import.meta.url), 'utf8')
@@ -97,11 +102,18 @@ test('the action looks up tools outside the mise directory', () => {
   for (const call of [
     'restoreMiseCache()',
     'setupMise(',
-    'restoreTaskCache()',
     'saveCache(cacheKey)'
   ]) {
     assert.match(run, new RegExp(`withActionPath\\(\\(\\) =>\\s*${call.replace(/[()]/g, '\\$&')}`), call)
   }
+  // The task cache restore narrows PATH for the extraction only: mise is run
+  // first, with the full PATH, to find the directory.
+  const restoreTasks = body('restoreTaskCache')
+  const lookup = restoreTasks.indexOf('resolveTaskCacheDir()')
+  const narrowed = restoreTasks.indexOf('withActionPath(() =>')
+  assert.ok(lookup !== -1 && narrowed > lookup)
+  assert.match(restoreTasks, /withActionPath\(\(\) =>\s*restoreChecked\(/)
+  assert.doesNotMatch(run, /withActionPath\(\(\) => restoreTaskCache\(\)\)/)
   const post = body('post')
   assert.match(post, /withActionPath\(\(\) => saveCache\(cacheKey\)\)/)
   assert.match(post, /withActionPath\(\(\) => saveTaskCache\(\)\)/)
@@ -122,4 +134,43 @@ test('the binary is checked again after the task cache restore', () => {
   const check = run.indexOf('checkMiseUnchangedBy(')
   assert.ok(restore !== -1 && check > restore)
   assert.ok(run.indexOf('miseInstall()') > check)
+  // A launcher the archive adds beside the binary is removed first.
+  const unchanged = body('checkMiseUnchangedBy')
+  const bin = unchanged.indexOf('checkRestoredBin(')
+  assert.ok(bin !== -1 && bin < unchanged.indexOf('fileUnchanged('))
+  assert.ok(bin < unchanged.indexOf('if (!verifiedMise) return'))
 })
+
+test('leaves out a PATH entry that reaches the directory through a link', () => {
+  const real = p => ({ '/opt/alias/bin': '/data/mise/bin', '/mise': '/data/mise' })[p]
+  assert.equal(
+    pathOutside('/opt/alias/bin:/usr/bin:/opt/gone/bin:/mise/shims', ['/mise'], 'linux', real),
+    '/usr/bin:/opt/gone/bin'
+  )
+  // A real path somewhere else keeps the entry.
+  assert.equal(
+    pathOutside('/opt/tools', ['/mise'], 'linux', p => (p === '/opt/tools' ? '/srv/tools' : undefined)),
+    '/opt/tools'
+  )
+  // Without real paths only the spelling counts.
+  assert.equal(pathOutside('/opt/alias/bin', ['/mise'], 'linux'), '/opt/alias/bin')
+})
+
+test(
+  'a linked PATH entry is left out while the call runs',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mise-path-'))
+    try {
+      const data = path.join(tmp, 'data')
+      fs.mkdirSync(path.join(data, 'bin'), { recursive: true })
+      fs.symlinkSync(data, path.join(tmp, 'alias'))
+      const env = { PATH: [path.join(tmp, 'alias', 'bin'), '/usr/bin'].join(path.delimiter) }
+      let seen
+      await withPathOutside([data], async () => void (seen = env.PATH), env)
+      assert.equal(seen, '/usr/bin')
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+)
