@@ -114,6 +114,12 @@ test('the action looks up tools outside the mise directory', () => {
   assert.ok(lookup !== -1 && narrowed > lookup)
   assert.match(restoreTasks, /withActionPath\(\(\) =>\s*restoreChecked\(/)
   assert.doesNotMatch(run, /withActionPath\(\(\) => restoreTaskCache\(\)\)/)
+  // `ldd` is looked up for the cache key, which the task cache restore works
+  // out with the full PATH, so the lookup narrows PATH itself.
+  assert.match(
+    body('isMusl'),
+    /withActionPath\(\(\) =>\s*exec\.getExecOutput\('ldd'/
+  )
   const post = body('post')
   assert.match(post, /withActionPath\(\(\) => saveCache\(cacheKey\)\)/)
   assert.match(post, /withActionPath\(\(\) => saveTaskCache\(\)\)/)

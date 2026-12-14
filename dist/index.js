@@ -144174,10 +144174,12 @@ async function processCacheKeyTemplate(template) {
 }
 async function isMusl() {
     // `ldd --version` always returns 1 and print to stderr
-    const { stderr } = await getExecOutput('ldd', ['--version'], {
+    // Narrowed here as well as around the callers: the cache key is also worked
+    // out after the mise directory is on PATH, and a cache can hold a `bin/ldd`.
+    const { stderr } = await withActionPath(() => getExecOutput('ldd', ['--version'], {
         failOnStdErr: false,
         ignoreReturnCode: true
-    });
+    }));
     return stderr.indexOf('musl') > -1;
 }
 
