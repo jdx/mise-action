@@ -33,6 +33,7 @@ import { moveFile, tempRoot } from './file-move.js'
 import {
   runQuiet,
   createShimRunState,
+  removeRefusedShim,
   settleShimDecision,
   shimInstallDecision,
   verifyExtractedBinary,
@@ -1000,6 +1001,9 @@ async function installWindowsMiseShim(
   await moveIntoPlace(extractedMiseShimPath, miseShimPath)
 }
 
+const removeShimFile = (file: string): Promise<void> =>
+  fs.promises.rm(file, { force: true })
+
 /**
  * Installs `mise-shim.exe` from a zip only when the zip is known to be a
  * release asset. With `sha256` set the zip was not checked when it was
@@ -1024,11 +1028,9 @@ async function installShimFromZip(
       await verifyDownloadedMiseAsset(zipPath, version, assetName, true)
     }
   })
-  const action = settleShimDecision(shimRunState, decision)
-  if (action === 'remove') {
-    // A shim restored from the cache was not verified in this run.
-    await fs.promises.rm(miseShimPath, { force: true })
-  }
+  settleShimDecision(shimRunState, decision)
+  // A shim restored from the cache was not verified in this run.
+  await removeRefusedShim(shimRunState, miseShimPath, removeShimFile)
   if (!decision.install) {
     if (decision.reason) {
       core.warning(
@@ -1046,6 +1048,9 @@ async function ensureWindowsMiseShim(
   version?: string
 ): Promise<void> {
   if (process.platform !== 'win32') return
+  // The download may have recovered from a failed removal by installing from
+  // another source. Setup does not finish while the refused shim is there.
+  await removeRefusedShim(shimRunState, miseShimPath, removeShimFile)
   // The install step already refused the shim; downloading the same zip again
   // would repeat the same failing check.
   if (shimRunState.skipped) return

@@ -6,6 +6,7 @@ import * as path from 'node:path'
 import {
   runQuiet,
   createShimRunState,
+  removeRefusedShim,
   sanitizeToolOutput,
   settleShimDecision,
   shimInstallDecision,
@@ -229,4 +230,41 @@ test('a decision that is not a denial leaves the shim alone', () => {
   const state = createShimRunState()
   assert.equal(settleShimDecision(state, { install: false }), 'leave')
   assert.equal(state.skipped, false)
+})
+
+test('a refused shim that cannot be removed fails again after a recovery', async () => {
+  const state = createShimRunState()
+  assert.equal(settleShimDecision(state, denied), 'remove')
+  assert.equal(state.removePending, true)
+  const locked = async () => {
+    throw new Error('EBUSY: resource busy or locked')
+  }
+  await assert.rejects(
+    removeRefusedShim(state, 'C:\\mise\\bin\\mise-shim.exe', locked),
+    /Could not remove the unverified .*mise-shim\.exe: EBUSY/
+  )
+  // The caller fell back to another download; the next call must fail too.
+  assert.equal(state.removePending, true)
+  await assert.rejects(removeRefusedShim(state, 'shim', locked), /Could not remove/)
+
+  const removed = []
+  await removeRefusedShim(state, 'shim', async f => void removed.push(f))
+  assert.deepEqual(removed, ['shim'])
+  assert.equal(state.removePending, false)
+  // Once removed there is nothing left to do, and the refusal still stands.
+  await removeRefusedShim(state, 'shim', locked)
+  assert.equal(state.skipped, true)
+})
+
+test('nothing is removed when no shim was refused or it was verified in this run', async () => {
+  const never = async () => {
+    throw new Error('must not be called')
+  }
+  await removeRefusedShim(createShimRunState(), 'shim', never)
+
+  const verified = createShimRunState()
+  settleShimDecision(verified, { install: true })
+  settleShimDecision(verified, denied)
+  assert.equal(verified.removePending, false)
+  await removeRefusedShim(verified, 'shim', never)
 })

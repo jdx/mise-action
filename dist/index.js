@@ -142044,7 +142044,7 @@ async function shimInstallDecision(opts) {
     }
 }
 function createShimRunState() {
-    return { installed: false, skipped: false };
+    return { installed: false, skipped: false, removePending: false };
 }
 /**
  * Records a decision and says what to do with the shim file. A refusal removes
@@ -142059,7 +142059,28 @@ function settleShimDecision(state, decision) {
     if (!decision.removeExisting)
         return 'leave';
     state.skipped = true;
-    return state.installed ? 'leave' : 'remove';
+    if (state.installed)
+        return 'leave';
+    state.removePending = true;
+    return 'remove';
+}
+/**
+ * Removes a shim that `settleShimDecision` refused. The removal stays pending
+ * until it succeeds, so a caller that recovers from the failure (the download
+ * falls back to another source) reaches it again and fails there instead of
+ * finishing with the unverified shim in place.
+ */
+async function removeRefusedShim(state, shimPath, rm) {
+    if (!state.removePending)
+        return;
+    try {
+        await rm(shimPath);
+    }
+    catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        throw new Error(`Could not remove the unverified ${shimPath}: ${sanitizeToolOutput(message)}`, { cause: err });
+    }
+    state.removePending = false;
 }
 
 /**
@@ -143052,6 +143073,7 @@ async function installWindowsMiseShim(extractedMiseBinDir, miseShimPath) {
     }
     await moveIntoPlace(extractedMiseShimPath, miseShimPath);
 }
+const removeShimFile = (file) => fs.promises.rm(file, { force: true });
 /**
  * Installs `mise-shim.exe` from a zip only when the zip is known to be a
  * release asset. With `sha256` set the zip was not checked when it was
@@ -143071,11 +143093,9 @@ async function installShimFromZip(extractedMiseBinDir, miseShimPath, zipPath, ve
             await verifyDownloadedMiseAsset(zipPath, version, assetName, true);
         }
     });
-    const action = settleShimDecision(shimRunState, decision);
-    if (action === 'remove') {
-        // A shim restored from the cache was not verified in this run.
-        await fs.promises.rm(miseShimPath, { force: true });
-    }
+    settleShimDecision(shimRunState, decision);
+    // A shim restored from the cache was not verified in this run.
+    await removeRefusedShim(shimRunState, miseShimPath, removeShimFile);
     if (!decision.install) {
         if (decision.reason) {
             warning(`Not installing mise-shim.exe because the mise archive could not be verified as a release asset (${decision.reason}). mise can fall back to file shim mode on Windows.`);
@@ -143087,6 +143107,9 @@ async function installShimFromZip(extractedMiseBinDir, miseShimPath, zipPath, ve
 async function ensureWindowsMiseShim(miseBinPath, miseShimPath, version) {
     if (process.platform !== 'win32')
         return;
+    // The download may have recovered from a failed removal by installing from
+    // another source. Setup does not finish while the refused shim is there.
+    await removeRefusedShim(shimRunState, miseShimPath, removeShimFile);
     // The install step already refused the shim; downloading the same zip again
     // would repeat the same failing check.
     if (shimRunState.skipped)

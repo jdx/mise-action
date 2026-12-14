@@ -173,10 +173,12 @@ export interface ShimRunState {
   installed: boolean
   /** The shim was refused in this run; do not try again. */
   skipped: boolean
+  /** A refused shim is still to be removed; setup must not finish with it. */
+  removePending: boolean
 }
 
 export function createShimRunState(): ShimRunState {
-  return { installed: false, skipped: false }
+  return { installed: false, skipped: false, removePending: false }
 }
 
 /**
@@ -194,5 +196,31 @@ export function settleShimDecision(
   }
   if (!decision.removeExisting) return 'leave'
   state.skipped = true
-  return state.installed ? 'leave' : 'remove'
+  if (state.installed) return 'leave'
+  state.removePending = true
+  return 'remove'
+}
+
+/**
+ * Removes a shim that `settleShimDecision` refused. The removal stays pending
+ * until it succeeds, so a caller that recovers from the failure (the download
+ * falls back to another source) reaches it again and fails there instead of
+ * finishing with the unverified shim in place.
+ */
+export async function removeRefusedShim(
+  state: ShimRunState,
+  shimPath: string,
+  rm: (file: string) => Promise<void>
+): Promise<void> {
+  if (!state.removePending) return
+  try {
+    await rm(shimPath)
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    throw new Error(
+      `Could not remove the unverified ${shimPath}: ${sanitizeToolOutput(message)}`,
+      { cause: err }
+    )
+  }
+  state.removePending = false
 }
