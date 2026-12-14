@@ -1,18 +1,33 @@
 import * as core from '@actions/core'
 
+/** The token inputs, read once before any child process starts. */
+export interface ActionTokens {
+  jobToken: string
+  githubToken: string
+  serverToken: string
+}
+
 /**
- * Read the job token and remove it from the environment, so that child
- * processes (plugins, hooks, tasks) never inherit it from this input.
+ * Read the token inputs and remove them from the environment, so that child
+ * processes (plugins, hooks, tasks, `mise env` templates) never inherit them
+ * from these inputs.
  */
-export function takeJobToken(): string {
-  const jobToken = core.getInput('github_job_token')
+export function takeActionTokens(): ActionTokens {
+  const tokens = {
+    jobToken: core.getInput('github_job_token'),
+    githubToken: core.getInput('github_token'),
+    serverToken: core.getInput('github_server_token')
+  }
   delete process.env.INPUT_GITHUB_JOB_TOKEN
-  return jobToken
+  delete process.env.INPUT_GITHUB_TOKEN
+  delete process.env.INPUT_GITHUB_SERVER_TOKEN
+  return tokens
 }
 
 /** Authenticate this action; persist a token only when explicitly requested. */
-export function setupGitHubToken(jobToken = takeJobToken()): void {
-  const githubToken = core.getInput('github_token')
+export function setupGitHubToken(
+  { jobToken, githubToken, serverToken: serverTokenInput } = takeActionTokens()
+): void {
   const actionToken = process.env.MISE_GITHUB_TOKEN || githubToken
   const persist = core.getInput('persist_github_token')
   const persistedToken = /^true$/i.test(persist)
@@ -37,7 +52,7 @@ export function setupGitHubToken(jobToken = takeJobToken()): void {
     const serverTokens = [
       // github_server_token may be overridden, so the job's token is separate.
       jobToken,
-      core.getInput('github_server_token'),
+      serverTokenInput,
       process.env.MISE_GITHUB_ENTERPRISE_TOKEN
     ].filter(Boolean)
     for (const name of ['GITHUB_API_TOKEN', 'GITHUB_TOKEN']) {
@@ -48,8 +63,7 @@ export function setupGitHubToken(jobToken = takeJobToken()): void {
   // Outside github.com the workflow token only works on its own server, so it
   // goes in the variable mise never sends to github.com.
   const serverToken =
-    process.env.MISE_GITHUB_ENTERPRISE_TOKEN ||
-    core.getInput('github_server_token')
+    process.env.MISE_GITHUB_ENTERPRISE_TOKEN || serverTokenInput
   if (serverToken) {
     core.setSecret(serverToken)
     process.env.MISE_GITHUB_ENTERPRISE_TOKEN = serverToken

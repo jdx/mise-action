@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import process from 'node:process'
 import test from 'node:test'
-import { setupGitHubToken } from '../src/github-token.ts'
+import { setupGitHubToken, takeActionTokens } from '../src/github-token.ts'
 
 const cases = [
   { name: 'default keeps the input token local', input: 'action-token' },
@@ -266,3 +266,55 @@ for (const entry of cases) {
     }
   })
 }
+
+test('the token inputs are read once and kept from child processes', t => {
+  const keys = [
+    'GITHUB_ENV',
+    'GITHUB_SERVER_URL',
+    'INPUT_GITHUB_TOKEN',
+    'INPUT_GITHUB_SERVER_TOKEN',
+    'INPUT_GITHUB_JOB_TOKEN',
+    'INPUT_PERSIST_GITHUB_TOKEN',
+    'MISE_GITHUB_TOKEN',
+    'MISE_GITHUB_ENTERPRISE_TOKEN'
+  ]
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]))
+  t.after(() => {
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key]
+      else process.env[key] = previous[key]
+    }
+  })
+
+  for (const key of keys) delete process.env[key]
+  process.env.GITHUB_SERVER_URL = 'https://ghes.example.com'
+  process.env.INPUT_GITHUB_TOKEN = 'action-token'
+  process.env.INPUT_GITHUB_SERVER_TOKEN = 'server-token'
+  process.env.INPUT_GITHUB_JOB_TOKEN = 'job-token'
+
+  const tokens = takeActionTokens()
+  assert.deepEqual(tokens, {
+    jobToken: 'job-token',
+    githubToken: 'action-token',
+    serverToken: 'server-token'
+  })
+  const childEnv = JSON.parse(
+    execFileSync(
+      process.execPath,
+      ['-e', 'process.stdout.write(JSON.stringify(process.env))'],
+      { encoding: 'utf8' }
+    )
+  )
+  for (const key of [
+    'INPUT_GITHUB_TOKEN',
+    'INPUT_GITHUB_SERVER_TOKEN',
+    'INPUT_GITHUB_JOB_TOKEN'
+  ]) {
+    assert.equal(childEnv[key], undefined, key)
+  }
+
+  // The values taken earlier still authenticate the action.
+  setupGitHubToken(tokens)
+  assert.equal(process.env.MISE_GITHUB_TOKEN, 'action-token')
+  assert.equal(process.env.MISE_GITHUB_ENTERPRISE_TOKEN, 'server-token')
+})
