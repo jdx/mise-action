@@ -93953,6 +93953,139 @@ function configFileGlobs(cwd) {
 }
 
 /**
+ * What the runner skips before it looks for `::` at the start of a line: it
+ * trims with .NET's `TrimStart`, which also drops vertical tab, form feed, the
+ * separators U+001C to U+001F, U+0085, the no-break space and the other
+ * Unicode spaces.
+ */
+const LEADING = '[\\s\\u0085\\u001c-\\u001f]*';
+const AFTER_BREAK = new RegExp(`([\\r\\n]${LEADING})::`, 'g');
+const AT_LINE_START = new RegExp(`(^|[\\r\\n])(${LEADING})::`, 'g');
+/**
+ * `@actions/core` writes each workflow command as a write of its own that
+ * starts with `::`, with newlines in its data escaped. So inside one string
+ * chunk, a line after the first that starts with `::` can only come from text
+ * we do not control, such as a cache key logged by `@actions/cache`.
+ *
+ * The runner also reads the older `##[command]` form, and finds that marker
+ * anywhere in a line. `@actions/core` never writes it, so it is broken up
+ * wherever it appears, the first line included.
+ */
+function neutralizeWorkflowCommands(chunk) {
+    const text = chunk.replaceAll('##[', '## [');
+    const nl = text.search(/[\r\n]/);
+    if (nl === -1)
+        return text;
+    return text.slice(0, nl) + text.slice(nl).replace(AFTER_BREAK, '$1: :');
+}
+/**
+ * Whole lines of a child process's output. None of it is ours, so a command
+ * at the start of any line is broken up, the first line included. With debug
+ * logging on, `@actions/cache` has tar list the archive, and an entry can be
+ * named `::error::...`.
+ */
+function neutralizeChildOutput(lines) {
+    return lines.replaceAll('##[', '## [').replace(AT_LINE_START, '$1$2: :');
+}
+/**
+ * A value from outside (a cache key the service returned) as one log line:
+ * JSON quoting escapes line breaks, and the `##[` marker is broken up.
+ */
+function quoteForLog(value) {
+    return JSON.stringify(value).replaceAll('##[', '## [');
+}
+/** A partial line of child output is written out once it grows past this. */
+const MAX_HELD_BYTES = 64 * 1024;
+/**
+ * How many bytes at the end of a forced flush to keep for the next read: up to
+ * two `#` or `:`, which `[` or `:` could turn into a marker, and an unfinished
+ * UTF-8 character, which would otherwise be written as a replacement
+ * character. The next read then starts with the whole of either.
+ */
+function heldTail(bytes) {
+    let n = 0;
+    while (n < 2 &&
+        n < bytes.length &&
+        (bytes[bytes.length - 1 - n] === 0x23 ||
+            bytes[bytes.length - 1 - n] === 0x3a)) {
+        n++;
+    }
+    if (n > 0)
+        return n;
+    // Back over continuation bytes to the lead byte of the last character.
+    let i = bytes.length - 1;
+    while (i >= 0 && bytes.length - i <= 4 && (bytes[i] & 0xc0) === 0x80)
+        i--;
+    if (i < 0)
+        return 0;
+    const lead = bytes[i];
+    const size = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+    const have = bytes.length - i;
+    return have < size ? have : 0;
+}
+/**
+ * Run `fn` with stdout writes guarded. A string is one write from
+ * `@actions/core` or `@actions/exec` and goes through
+ * `neutralizeWorkflowCommands`. Bytes are a child process's output, which
+ * `@actions/exec` copies as it arrives: they are held until a line is
+ * complete, so a marker split across two reads is still seen whole, and go
+ * through `neutralizeChildOutput`.
+ */
+async function withGuardedStdout(fn, stream = process.stdout) {
+    const original = stream.write;
+    const write = (...args) => original.call(stream, ...args);
+    let held = [];
+    let heldBytes = 0;
+    const flush = () => {
+        if (heldBytes === 0)
+            return;
+        const text = Buffer$1.concat(held).toString('utf8');
+        held = [];
+        heldBytes = 0;
+        write(neutralizeChildOutput(text));
+    };
+    const guarded = function (chunk, ...args) {
+        if (typeof chunk === 'string') {
+            flush();
+            return write(neutralizeWorkflowCommands(chunk), ...args);
+        }
+        if (!(chunk instanceof Uint8Array))
+            return write(chunk, ...args);
+        const bytes = Buffer$1.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        const done = args.find(a => typeof a === 'function');
+        // Copied, since the caller may reuse the chunk before it is written.
+        held.push(Buffer$1.from(bytes));
+        heldBytes += bytes.length;
+        const end = bytes.lastIndexOf(0x0a);
+        if (end === -1 && heldBytes <= MAX_HELD_BYTES) {
+            if (done)
+                queueMicrotask(done);
+            return true;
+        }
+        const all = Buffer$1.concat(held);
+        // Everything up to the last line break; with none, the line is too long
+        // to keep holding and goes out, less a tail that could start a marker the
+        // next read completes.
+        const cut = end === -1
+            ? all.length - heldTail(all)
+            : all.length - (bytes.length - end - 1);
+        const rest = all.subarray(cut);
+        held = rest.length > 0 ? [rest] : [];
+        heldBytes = rest.length;
+        const text = neutralizeChildOutput(all.subarray(0, cut).toString('utf8'));
+        return done ? write(text, done) : write(text);
+    };
+    stream.write = guarded;
+    try {
+        return await fn();
+    }
+    finally {
+        flush();
+        stream.write = original;
+    }
+}
+
+/**
  * Retry cache restores and saves that GitHub throttles with HTTP 429.
  *
  * `@actions/cache` swallows the 429: it logs a warning and reports a miss
@@ -142138,6 +142271,14 @@ var packslip = /*#__PURE__*/Object.freeze({
     verifyRelease: verifyRelease
 });
 
+/**
+ * Verify a downloaded mise release asset against the signed packslip that
+ * mise releases ship (`packslip.sigstore.json`) from 2026.9.3 on.
+ *
+ * The verifier, digest check and bundle download are injected so the policy
+ * (which identity and tag to require, when to fall back) is testable without
+ * the network or sigstore.
+ */
 const PACKSLIP_ISSUER = 'https://token.actions.githubusercontent.com';
 const PACKSLIP_PROJECT = 'github.com/jdx/mise';
 /** The first mise release that shipped `packslip.sigstore.json`. */
@@ -142165,6 +142306,13 @@ function packslipUrl(version) {
 function packslipIdentity(version) {
     return `https://github.com/jdx/mise/.github/workflows/release.yml@refs/tags/v${version}`;
 }
+/** A TUF cache directory made under `root`. */
+function tufCacheDirIn(root) {
+    return {
+        create: () => fs.promises.mkdtemp(path$2.join(root, 'mise-action-tuf-')),
+        remove: dir => fs.promises.rm(dir, { recursive: true, force: true })
+    };
+}
 /**
  * Returns true once `filePath` is verified against the release's packslip, and
  * false when an older release has no packslip (`fetchBundle` resolves
@@ -142173,7 +142321,7 @@ function packslipIdentity(version) {
  * downgrade to the weaker checksum check. Any failure throws; callers must not
  * fall back.
  */
-async function verifyAgainstPackslip(filePath, version, assetName, fetchBundle, verifier) {
+async function verifyAgainstPackslip(filePath, version, assetName, fetchBundle, verifier, tufCacheDir, warn = () => { }) {
     const bundle = await fetchBundle(packslipUrl(version));
     if (bundle === undefined) {
         if (packslipRequired(version)) {
@@ -142181,12 +142329,28 @@ async function verifyAgainstPackslip(filePath, version, assetName, fetchBundle, 
         }
         return false;
     }
-    const statement = await verifier.verifyRelease(bundle, {
-        identity: packslipIdentity(version),
-        issuer: PACKSLIP_ISSUER,
-        project: PACKSLIP_PROJECT,
-        tag: `v${version}`
-    });
+    // Sigstore trusts a `root.json` that already sits in its default TUF cache,
+    // so each verification starts from an empty cache of its own, which sigstore
+    // seeds with the root it ships.
+    const tufCachePath = await tufCacheDir.create();
+    let statement;
+    try {
+        statement = await verifier.verifyRelease(bundle, {
+            identity: packslipIdentity(version),
+            issuer: PACKSLIP_ISSUER,
+            project: PACKSLIP_PROJECT,
+            tag: `v${version}`,
+            sigstore: { tufCachePath }
+        });
+    }
+    finally {
+        // A failed removal is reported and nothing more: it must not replace the
+        // verification's own result or error.
+        await tufCacheDir.remove(tufCachePath).catch((err) => {
+            const message = err instanceof Error ? err.message : String(err);
+            warn(`Could not remove the temporary TUF cache at ${tufCachePath}: ${message}`);
+        });
+    }
     await verifier.verifyFileDigest(filePath, verifier.findArtifact(statement, assetName));
     return true;
 }
@@ -143105,6 +143269,177 @@ function maySaveTaskCache(eventName, saveOnPullRequest) {
         return true;
     return !(eventName ?? '').startsWith('pull_request');
 }
+/**
+ * Why the task cache directory can't go through `@actions/cache`, or undefined
+ * when it can. The cache library joins paths with newlines and expands each as
+ * a glob pattern, so a directory name holding a line break or a glob character
+ * would save other paths. The library also trims each pattern, and on Linux
+ * and macOS reads a backslash as an escape. Spaces inside a name are fine.
+ */
+function unsafeTaskCacheDirReason(dir, platform = process.platform) {
+    if (/[\r\n]/.test(dir))
+        return 'its path contains a line break';
+    if (dir !== dir.trim()) {
+        return 'its path starts or ends with whitespace, which the cache library trims';
+    }
+    if (platform !== 'win32' && dir.includes('\\')) {
+        return 'its path contains a backslash, which the cache library reads as an escape';
+    }
+    // The cache library's glob matching has braces, extended patterns and
+    // negation turned off, so only these are patterns in an absolute path.
+    const glob = /[*?[\]]/.exec(dir);
+    if (glob) {
+        return `its path contains the glob character ${JSON.stringify(glob[0])}`;
+    }
+    return undefined;
+}
+/**
+ * Whether one directory is the other or inside it. Windows paths compare
+ * without regard to case.
+ */
+function directoriesNest(a, b, platform = process.platform) {
+    const p = platform === 'win32' ? path$2.win32 : path$2.posix;
+    const fold = (s) => (platform === 'win32' ? s.toLowerCase() : s);
+    const x = fold(p.resolve(a));
+    const y = fold(p.resolve(b));
+    const inside = (parent, child) => {
+        const rel = p.relative(parent, child);
+        return (rel === '' ||
+            (rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel)));
+    };
+    return inside(x, y) || inside(y, x);
+}
+/**
+ * The real path of `p`, with the spelling the file system stores. The native
+ * call is the one that returns the stored case on a volume that ignores case
+ * (the default on macOS and Windows), so `MISE/tasks` and `mise` compare as
+ * the same directory there and as different ones on a volume that does not.
+ */
+function nativeRealpath(p) {
+    return fs.realpathSync.native(p);
+}
+/** The target of the link at `p`, or undefined when `p` is not a link. */
+function linkTarget(p) {
+    try {
+        return fs.readlinkSync(p);
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * How many links with a missing target one resolution may follow in all. The
+ * count is shared by every step of the resolution, so a link that leads back
+ * to itself (`a -> a/../a`) uses it up and the resolution ends.
+ */
+const MAX_DANGLING_LINKS = 40;
+/** Thrown when resolving a path would follow more links than allowed. */
+class TooManyLinksError extends Error {
+}
+function spendLink(budget, at) {
+    if (budget.left <= 0) {
+        throw new TooManyLinksError(`resolving it follows more than ${MAX_DANGLING_LINKS} links (at ${at})`);
+    }
+    budget.left--;
+}
+/**
+ * The path with links resolved: the real path of `p` when it exists, else the
+ * real path of its deepest existing ancestor with the missing parts appended.
+ * `realpath` throws when a path does not exist. A link whose target does not
+ * exist yet is followed by hand, since that target is where the directory
+ * will be created.
+ */
+function resolveExisting(p, platform = process.platform, realpath = nativeRealpath, readlink = linkTarget, budget = { left: MAX_DANGLING_LINKS }) {
+    const pp = platform === 'win32' ? path$2.win32 : path$2.posix;
+    const rest = [];
+    let cur = pp.resolve(p);
+    for (;;) {
+        try {
+            return pp.join(realpath(cur), ...rest.reverse());
+        }
+        catch {
+            const parent = pp.dirname(cur);
+            if (parent === cur)
+                return pp.resolve(p);
+            const target = readlink(cur);
+            if (target !== undefined) {
+                spendLink(budget, cur);
+                const from = resolveExisting(parent, platform, realpath, readlink, budget);
+                return pp.join(followTarget(from, target, platform, realpath, readlink, budget), ...rest.reverse());
+            }
+            rest.push(pp.basename(cur));
+            cur = parent;
+        }
+    }
+}
+/**
+ * Where the link target `target`, read from a link in the real directory
+ * `from`, leads. Its parts are taken in order, the way the file system does:
+ * a link is followed before a later `..` steps out of it, so `jump/../tasks`
+ * goes to the parent of wherever `jump` points. From the first part that does
+ * not exist and is not a link, the rest is where the directory would be
+ * created and is joined as written.
+ */
+function followTarget(from, target, platform, realpath, readlink, budget) {
+    const pp = platform === 'win32' ? path$2.win32 : path$2.posix;
+    const root = pp.parse(target).root;
+    // A backslash separates only on Windows; elsewhere it is part of a name.
+    const parts = target
+        .slice(root.length)
+        .split(platform === 'win32' ? /[\\/]/ : '/');
+    let cur = root ? pp.resolve(from, root) : from;
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (part === '' || part === '.')
+            continue;
+        if (part === '..') {
+            cur = pp.dirname(cur);
+            continue;
+        }
+        const next = pp.join(cur, part);
+        try {
+            cur = realpath(next);
+            continue;
+        }
+        catch {
+            // Missing, or a link whose target is missing.
+        }
+        const link = readlink(next);
+        if (link === undefined)
+            return pp.resolve(next, ...parts.slice(i + 1));
+        spendLink(budget, next);
+        cur = followTarget(cur, link, platform, realpath, readlink, budget);
+    }
+    return cur;
+}
+/**
+ * Why the task cache must be skipped, or undefined when it may be used. A
+ * directory inside the mise data directory is already saved by the main cache
+ * under a key that ignores `cache_tasks_key`.
+ */
+function taskCacheSkipReason(dir, miseDataDir, platform = process.platform, realpath = nativeRealpath, readlink = linkTarget) {
+    const unsafe = unsafeTaskCacheDirReason(dir, platform);
+    if (unsafe)
+        return unsafe;
+    let resolved;
+    try {
+        resolved = [
+            resolveExisting(dir, platform, realpath, readlink),
+            resolveExisting(miseDataDir, platform, realpath, readlink)
+        ];
+    }
+    catch (err) {
+        // Where the directory really is cannot be told, so it may overlap.
+        if (err instanceof TooManyLinksError) {
+            return `the task cache directory ${dir} cannot be resolved: ${err.message}`;
+        }
+        throw err;
+    }
+    if (directoriesNest(resolved[0], resolved[1], platform)) {
+        return `the task cache directory ${dir} and the mise data directory ${miseDataDir} overlap, so the main cache already holds it`;
+    }
+    return undefined;
+}
 
 /**
  * The data directory to use on a GitHub-hosted Windows runner whose workspace
@@ -143555,13 +143890,13 @@ async function restoreMiseCache() {
     const primaryKey = await processCacheKeyTemplate(cacheKeyTemplate);
     saveState('PRIMARY_KEY', primaryKey);
     saveState('MISE_DIR', cachePath);
-    const cacheKey = await restoreChecked(cachePath, () => retryCache('restore', () => restoreCache([cachePath], primaryKey)), warning);
+    const cacheKey = await restoreChecked(cachePath, () => retryCache('restore', () => withGuardedStdout(() => restoreCache([cachePath], primaryKey))), warning);
     setOutput('cache-hit', Boolean(cacheKey));
     if (!cacheKey) {
         info(`mise cache not found for ${primaryKey}`);
     }
     else {
-        info(`mise cache restored from key: ${cacheKey}`);
+        info(`mise cache restored from key: ${quoteForLog(cacheKey)}`);
     }
     return cacheKeyToSave(primaryKey, cacheKey);
 }
@@ -143887,7 +144222,7 @@ async function restoreMiseBinCache(key, paths) {
     const dir = miseDir();
     try {
         // The restored files are untrusted like the main cache's.
-        const restored = await restoreChecked(dir, () => retryCache('restore', () => restoreCache(paths, key)), warning);
+        const restored = await restoreChecked(dir, () => retryCache('restore', () => withGuardedStdout(() => restoreCache(paths, key))), warning);
         if (restored)
             info(`mise binary restored from key: ${key}`);
     }
@@ -144185,7 +144520,7 @@ async function verifyDownloadedMiseAsset(filePath, version, assetName, ignoreSha
     // The signed packslip is the primary assertion. Releases before 2026.9.3 fall
     // through to the minisign checksums; a packslip that fails verification
     // throws and never falls back to the weaker check.
-    if (await verifyAgainstPackslip(filePath, version, assetName, fetchPackslipBundle, packslip)) {
+    if (await verifyAgainstPackslip(filePath, version, assetName, fetchPackslipBundle, packslip, tufCacheDirIn(tempRoot(process.env, os.tmpdir())), warning)) {
         info(`Verified ${assetName} against the signed packslip`);
         return;
     }
@@ -144656,6 +144991,11 @@ async function resolveTaskCacheDir() {
 async function restoreTaskCache() {
     await group('Restoring mise task cache', async () => {
         const dir = await resolveTaskCacheDir();
+        const skip = taskCacheSkipReason(dir, miseDir());
+        if (skip) {
+            warning(`Skipping the mise task cache: ${skip}`);
+            return;
+        }
         // A fixed-length hash of the whole value (empty included), so one group's
         // restore prefix can't match another's keys.
         const group = crypto$1
@@ -144669,9 +145009,9 @@ async function restoreTaskCache() {
         saveState('TASK_CACHE_KEY', saveKey);
         // Only the restore runs without the mise directory on PATH: mise itself,
         // run above to find the directory, keeps the full PATH.
-        const restored = await withActionPath(() => restoreChecked(dir, () => retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys)), warning));
+        const restored = await withActionPath(() => restoreChecked(dir, () => retryCache('restore', () => withGuardedStdout(() => restoreCache([dir], saveKey, restoreKeys))), warning));
         info(restored
-            ? `mise task cache restored from key: ${restored}`
+            ? `mise task cache restored from key: ${quoteForLog(restored)}`
             : `mise task cache not found for ${restoreKeys[0]}`);
     });
 }
@@ -144686,6 +145026,13 @@ async function saveTaskCache() {
     }
     if (!fs.existsSync(dir)) {
         info(`No mise task cache to save at ${dir}`);
+        return;
+    }
+    // Checked again: a link on the way to the directory may have been pointed
+    // into the mise data directory since the restore.
+    const skip = taskCacheSkipReason(dir, miseDir());
+    if (skip) {
+        warning(`Not saving the mise task cache: ${skip}`);
         return;
     }
     await group('Saving mise task cache', async () => {
