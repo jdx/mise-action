@@ -81,6 +81,21 @@ This also lets one release through `minimum_release_age` early. If mise
 2026.12.0 shipped an hour ago, `min_version: 2026.12.0` installs it now, and
 releases after it still wait out the age as usual.
 
+### Oldest mise without a pinned `version`
+
+With `version` unset, the action never installs or keeps a mise older than
+2025.11.11, the first release with `--locked`. The release index that picks an
+unpinned mise is not signed, and an older mise would quietly turn off the
+locked install for a `mise.lock`. If the index selects an older release (after
+any raise to `min_version`), the step fails; set `version` to install that
+release on purpose. A cached mise older than 2025.11.11 is updated the same way
+as one older than `min_version`. A pinned `version` is not held to this.
+
+Releases from before 2024.12.24 have no signed checksums. The action installs
+one without them only when `version` pins that exact release, and warns. A
+release picked from the index always needs signed checksums or a signed
+packslip.
+
 ## Minimum Release Age
 
 By default, the action installs the newest stable mise release that is at least
@@ -99,7 +114,11 @@ takes precedence over `minimum_release_age` and can install a release immediatel
 Set `minimum_release_age: 0s` to select the latest stable release without a delay.
 Release selection reads the public CDN release index and does not consume GitHub
 API quota. If the index is unavailable
-or invalid, the action fails rather than bypassing the age policy.
+or invalid, the action fails rather than bypassing the age policy. The same
+applies to the `VERSION` file read when `minimum_release_age` is empty: it must
+hold exactly one mise version such as `2026.12.5`. Either way the selected
+release must be at least 2025.11.11 (see
+[Oldest mise without a pinned `version`](#oldest-mise-without-a-pinned-version)).
 This input controls the mise binary; it does not set the release-age policy for
 tools installed by mise.
 
@@ -472,6 +491,10 @@ will be added automatically unless you already included it yourself.
 This auto-detection is intended for repo-managed config files. If you provide
 `mise_toml` or `tool_versions` inputs, the action does not automatically force
 locked mode.
+
+A lock file can also be a symlink to a lock file elsewhere. `--locked` needs
+mise 2025.11.11 or later; if `version` pins an older mise, the action warns that
+the lock file is not enforced and runs a plain install.
 
 ## Monorepo installs
 
