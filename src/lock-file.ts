@@ -62,11 +62,16 @@ function hasMatchingLockFile(dir: string, patterns: RegExp[]): boolean {
 function isRegularFile(dir: string, entry: fs.Dirent): boolean {
   if (entry.isFile()) return true
   if (!entry.isSymbolicLink()) return false
-  return (
-    fs
-      .statSync(path.join(dir, entry.name), { throwIfNoEntry: false })
-      ?.isFile() ?? false
-  )
+  try {
+    return (
+      fs
+        .statSync(path.join(dir, entry.name), { throwIfNoEntry: false })
+        ?.isFile() ?? false
+    )
+  } catch {
+    // A link that loops or cannot be stat-ed is not a lock file; keep scanning.
+    return false
+  }
 }
 
 /**

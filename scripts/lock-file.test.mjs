@@ -61,3 +61,12 @@ test('without a lock file mise is not asked and nothing is reported', async () =
   assert.equal(asked, false)
   assert.deepEqual(warnings, [])
 })
+
+test('a looping or dangling link does not hide a regular lock file beside it', t => {
+  const root = tempDir(t)
+  fs.symlinkSync('.mise.lock', path.join(root, '.mise.lock'))
+  fs.symlinkSync('missing-target', path.join(root, '.mise.test.lock'))
+  assert.equal(hasMiseLockFile(root), false)
+  fs.writeFileSync(path.join(root, 'mise.lock'), '')
+  assert.equal(hasMiseLockFile(root), true)
+})

@@ -657,13 +657,13 @@ async function setupMise(
           // long-running process still uses the action-managed mise.
           if (!isFileInUseError(rmErr)) throw rmErr
           const recorded = version ? '' : originalRecordedVersion
-          // A binary below min_version is not an acceptable fallback; fail
-          // with the in-use error below instead.
-          if (
-            recorded &&
-            recorded !== existingVersion &&
-            !(minVersion && isOlderThan(recorded, minVersion))
-          ) {
+          // A binary below min_version, or below the floor of an unpinned
+          // run, is not an acceptable fallback; fail with the in-use error
+          // below instead.
+          const tooOld = recorded
+            ? cachedMiseUpdateReason(recorded, minVersion)
+            : undefined
+          if (recorded && recorded !== existingVersion && !tooOld) {
             try {
               await verifyExistingMiseAsset(
                 miseBinPath,
@@ -683,13 +683,16 @@ async function setupMise(
             }
           }
           if (!existingInUse) {
-            // Pinning the installed version only helps when it meets min_version.
+            // Pinning the installed version only helps when it is acceptable.
             const pinAdvice =
-              minVersion && (!recorded || isOlderThan(recorded, minVersion))
+              tooOld || (minVersion && !recorded)
                 ? ''
                 : ', or set `version` to the installed mise version'
+            const tooOldNote = tooOld
+              ? ` The existing mise@${recorded} is ${tooOld} and could not be replaced, so it is not used.`
+              : ''
             throw new Error(
-              `Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}). Stop the process using it and rerun${pinAdvice}.`,
+              `Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}).${tooOldNote} Stop the process using it and rerun${pinAdvice}.`,
               { cause: rmErr }
             )
           }

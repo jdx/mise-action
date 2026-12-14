@@ -142314,9 +142314,15 @@ function isRegularFile(dir, entry) {
         return true;
     if (!entry.isSymbolicLink())
         return false;
-    return (fs
-        .statSync(path$2.join(dir, entry.name), { throwIfNoEntry: false })
-        ?.isFile() ?? false);
+    try {
+        return (fs
+            .statSync(path$2.join(dir, entry.name), { throwIfNoEntry: false })
+            ?.isFile() ?? false);
+    }
+    catch {
+        // A link that loops or cannot be stat-ed is not a lock file; keep scanning.
+        return false;
+    }
 }
 /**
  * Whether to install with `--locked`. A lock file the installed mise cannot
@@ -142832,11 +142838,13 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
                     if (!isFileInUseError(rmErr))
                         throw rmErr;
                     const recorded = version ? '' : originalRecordedVersion;
-                    // A binary below min_version is not an acceptable fallback; fail
-                    // with the in-use error below instead.
-                    if (recorded &&
-                        recorded !== existingVersion &&
-                        !(minVersion && isOlderThan(recorded, minVersion))) {
+                    // A binary below min_version, or below the floor of an unpinned
+                    // run, is not an acceptable fallback; fail with the in-use error
+                    // below instead.
+                    const tooOld = recorded
+                        ? cachedMiseUpdateReason(recorded, minVersion)
+                        : undefined;
+                    if (recorded && recorded !== existingVersion && !tooOld) {
                         try {
                             await verifyExistingMiseAsset(miseBinPath, recorded, assetNameFor(recorded));
                             warning(`Could not update mise because ${miseBinPath} is in use (${errorMessage(rmErr)}); continuing with the verified existing mise@${recorded}`);
@@ -142851,11 +142859,14 @@ async function setupMise(version, fetchFromGitHub = false, minimumReleaseAge = '
                         }
                     }
                     if (!existingInUse) {
-                        // Pinning the installed version only helps when it meets min_version.
-                        const pinAdvice = minVersion && (!recorded || isOlderThan(recorded, minVersion))
+                        // Pinning the installed version only helps when it is acceptable.
+                        const pinAdvice = tooOld || (minVersion && !recorded)
                             ? ''
                             : ', or set `version` to the installed mise version';
-                        throw new Error(`Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}). Stop the process using it and rerun${pinAdvice}.`, { cause: rmErr });
+                        const tooOldNote = tooOld
+                            ? ` The existing mise@${recorded} is ${tooOld} and could not be replaced, so it is not used.`
+                            : '';
+                        throw new Error(`Could not replace ${miseBinPath} because it is in use (${errorMessage(rmErr)}).${tooOldNote} Stop the process using it and rerun${pinAdvice}.`, { cause: rmErr });
                     }
                 }
                 needsInstall = !existingInUse;
