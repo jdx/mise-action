@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import * as path from 'node:path'
 import test from 'node:test'
 import {
+  directoriesNest,
   maySaveTaskCache,
+  taskCacheSkipReason,
+  unsafeTaskCacheDirReason,
   taskCacheDir,
   taskCacheKeys
 } from '../src/task-cache.ts'
@@ -39,4 +42,53 @@ test('pull requests do not save unless asked', () => {
   assert.equal(maySaveTaskCache('pull_request', true), true)
   assert.equal(maySaveTaskCache('push', false), true)
   assert.equal(maySaveTaskCache(undefined, false), true)
+})
+
+test('a task cache directory with a line break or glob character is unsafe', () => {
+  for (const dir of [
+    '/c/a\nb',
+    '/c/a\rb',
+    '/c/a*',
+    '/c/a?',
+    '/c/[x]',
+    '/c/a\n/etc'
+  ]) {
+    assert.ok(unsafeTaskCacheDirReason(dir), JSON.stringify(dir))
+  }
+})
+
+test('spaces and ordinary characters are safe', () => {
+  assert.equal(unsafeTaskCacheDirReason('/c/my cache/task-artifacts'), undefined)
+  assert.equal(unsafeTaskCacheDirReason('/c/a.b_c-d~e@f'), undefined)
+  // Not patterns to the cache library, and common in Windows paths.
+  assert.equal(
+    unsafeTaskCacheDirReason('C:\\Program Files (x86)\\{a}!b'),
+    undefined
+  )
+})
+
+test('directories nest when equal or inside one another', () => {
+  assert.equal(directoriesNest('/d/mise', '/d/mise', 'linux'), true)
+  assert.equal(directoriesNest('/d/mise/task', '/d/mise', 'linux'), true)
+  assert.equal(directoriesNest('/d/mise', '/d/mise/task', 'linux'), true)
+  assert.equal(directoriesNest('/d/mise2', '/d/mise', 'linux'), false)
+  assert.equal(directoriesNest('/d/other', '/d/mise', 'linux'), false)
+  assert.equal(directoriesNest('/d/Mise', '/d/mise/x', 'linux'), false)
+  assert.equal(directoriesNest('/d/mise/..cache', '/d/mise', 'linux'), true)
+  assert.equal(directoriesNest('/d/..mise', '/d/mise', 'linux'), false)
+})
+
+test('Windows paths nest without regard to case', () => {
+  assert.equal(directoriesNest('C:\\Mise\\Tasks', 'c:\\mise', 'win32'), true)
+  assert.equal(directoriesNest('C:\\mise2', 'C:\\mise', 'win32'), false)
+  assert.equal(directoriesNest('D:\\mise', 'C:\\mise', 'win32'), false)
+})
+
+test('the task cache is skipped when unsafe or overlapping the data directory', () => {
+  assert.equal(taskCacheSkipReason('/c/mise/task-artifacts', '/d/mise', 'linux'), undefined)
+  assert.match(taskCacheSkipReason('/c/a\nb', '/d/mise', 'linux'), /line break/)
+  const nested = taskCacheSkipReason('/d/mise/cache/task-artifacts', '/d/mise', 'linux')
+  assert.match(nested, /\/d\/mise\/cache\/task-artifacts/)
+  assert.match(nested, /\/d\/mise\b/)
+  assert.ok(taskCacheSkipReason('/d', '/d/mise', 'linux'))
 })

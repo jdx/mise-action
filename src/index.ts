@@ -28,7 +28,7 @@ import {
 } from './shasums-cache.js'
 import { setupGitHubToken, takeJobToken } from './github-token.js'
 import * as packslip from 'packslip'
-import { verifyAgainstPackslip } from './packslip.js'
+import { tufCacheDirIn, verifyAgainstPackslip } from './packslip.js'
 import { moveFile, tempRoot } from './file-move.js'
 import { parsePlugins } from './plugins.js'
 import { selectMiseRelease } from './release-index.js'
@@ -36,7 +36,12 @@ import { toolVersionOutputs } from './tool-versions.js'
 import { buildInstallCommand } from './install-args.js'
 import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
 import { misePathDirs } from './mise-path.js'
-import { maySaveTaskCache, taskCacheDir, taskCacheKeys } from './task-cache.js'
+import {
+  maySaveTaskCache,
+  taskCacheDir,
+  taskCacheKeys,
+  taskCacheSkipReason
+} from './task-cache.js'
 import { workspaceDataDir } from './data-dir.js'
 import { isOlderThan, parseMinVersion } from './min-version.js'
 
@@ -503,7 +508,7 @@ async function restoreMiseCache(): Promise<string | undefined> {
   if (!cacheKey) {
     core.info(`mise cache not found for ${primaryKey}`)
   } else {
-    core.info(`mise cache restored from key: ${cacheKey}`)
+    core.info(`mise cache restored from key: ${JSON.stringify(cacheKey)}`)
   }
 
   return cacheKeyToSave(primaryKey, cacheKey)
@@ -1188,7 +1193,8 @@ async function verifyDownloadedMiseAsset(
       version,
       assetName,
       fetchPackslipBundle,
-      packslip
+      packslip,
+      tufCacheDirIn(tempRoot(process.env, os.tmpdir()))
     )
   ) {
     core.info(`Verified ${assetName} against the signed packslip`)
@@ -1727,6 +1733,11 @@ async function resolveTaskCacheDir(): Promise<string> {
 async function restoreTaskCache(): Promise<void> {
   await core.group('Restoring mise task cache', async () => {
     const dir = await resolveTaskCacheDir()
+    const skip = taskCacheSkipReason(dir, miseDir())
+    if (skip) {
+      core.warning(`Skipping the mise task cache: ${skip}`)
+      return
+    }
     // A fixed-length hash of the whole value (empty included), so one group's
     // restore prefix can't match another's keys.
     const group = crypto
@@ -1750,7 +1761,7 @@ async function restoreTaskCache(): Promise<void> {
     )
     core.info(
       restored
-        ? `mise task cache restored from key: ${restored}`
+        ? `mise task cache restored from key: ${JSON.stringify(restored)}`
         : `mise task cache not found for ${restoreKeys[0]}`
     )
   })

@@ -89,7 +89,7 @@ inputs:
   cache_tasks:
     required: false
     default: "false"
-    description: "[experimental] Also restore and save mise's task artifact cache (MISE_TASK_CACHE_DIR, else the task-artifacts directory under mise's cache directory) when `cache` is true. It is restored after mise is installed and saved in the post step, after your tasks have run. mise still decides whether a cached entry applies. Task outputs and logs are stored, so don't enable it for tasks that write secrets."
+    description: "[experimental] Also restore and save mise's task artifact cache (MISE_TASK_CACHE_DIR, else the task-artifacts directory under mise's cache directory) when `cache` is true. It is restored after mise is installed and saved in the post step, after your tasks have run. mise still decides whether a cached entry applies. Task outputs and logs are stored, so don't enable it for tasks that write secrets. The task cache is skipped, with a warning, when its directory is inside the mise data directory (or contains it) or its path contains a line break or one of `* ? [ ]`."
   cache_tasks_key:
     required: false
     default: ""

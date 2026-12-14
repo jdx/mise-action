@@ -141848,6 +141848,14 @@ var packslip = /*#__PURE__*/Object.freeze({
     verifyRelease: verifyRelease
 });
 
+/**
+ * Verify a downloaded mise release asset against the signed packslip that
+ * mise releases ship (`packslip.sigstore.json`) from 2026.9.3 on.
+ *
+ * The verifier, digest check and bundle download are injected so the policy
+ * (which identity and tag to require, when to fall back) is testable without
+ * the network or sigstore.
+ */
 const PACKSLIP_ISSUER = 'https://token.actions.githubusercontent.com';
 const PACKSLIP_PROJECT = 'github.com/jdx/mise';
 /** The first mise release that shipped `packslip.sigstore.json`. */
@@ -141875,6 +141883,13 @@ function packslipUrl(version) {
 function packslipIdentity(version) {
     return `https://github.com/jdx/mise/.github/workflows/release.yml@refs/tags/v${version}`;
 }
+/** A TUF cache directory made under `root`. */
+function tufCacheDirIn(root) {
+    return {
+        create: () => fs.promises.mkdtemp(path$2.join(root, 'mise-action-tuf-')),
+        remove: dir => fs.promises.rm(dir, { recursive: true, force: true })
+    };
+}
 /**
  * Returns true once `filePath` is verified against the release's packslip, and
  * false when an older release has no packslip (`fetchBundle` resolves
@@ -141883,7 +141898,7 @@ function packslipIdentity(version) {
  * downgrade to the weaker checksum check. Any failure throws; callers must not
  * fall back.
  */
-async function verifyAgainstPackslip(filePath, version, assetName, fetchBundle, verifier) {
+async function verifyAgainstPackslip(filePath, version, assetName, fetchBundle, verifier, tufCacheDir) {
     const bundle = await fetchBundle(packslipUrl(version));
     if (bundle === undefined) {
         if (packslipRequired(version)) {
@@ -141891,12 +141906,23 @@ async function verifyAgainstPackslip(filePath, version, assetName, fetchBundle, 
         }
         return false;
     }
-    const statement = await verifier.verifyRelease(bundle, {
-        identity: packslipIdentity(version),
-        issuer: PACKSLIP_ISSUER,
-        project: PACKSLIP_PROJECT,
-        tag: `v${version}`
-    });
+    // Sigstore trusts a `root.json` that already sits in its default TUF cache,
+    // so each verification starts from an empty cache of its own, which sigstore
+    // seeds with the root it ships.
+    const tufCachePath = await tufCacheDir.create();
+    let statement;
+    try {
+        statement = await verifier.verifyRelease(bundle, {
+            identity: packslipIdentity(version),
+            issuer: PACKSLIP_ISSUER,
+            project: PACKSLIP_PROJECT,
+            tag: `v${version}`,
+            sigstore: { tufCachePath }
+        });
+    }
+    finally {
+        await tufCacheDir.remove(tufCachePath).catch(() => undefined);
+    }
     await verifier.verifyFileDigest(filePath, verifier.findArtifact(statement, assetName));
     return true;
 }
@@ -142106,6 +142132,53 @@ function maySaveTaskCache(eventName, saveOnPullRequest) {
     if (saveOnPullRequest)
         return true;
     return !(eventName ?? '').startsWith('pull_request');
+}
+/**
+ * Why the task cache directory can't go through `@actions/cache`, or undefined
+ * when it can. The cache library joins paths with newlines and expands each as
+ * a glob pattern, so a directory name holding a line break or a glob character
+ * would save other paths. Spaces are fine.
+ */
+function unsafeTaskCacheDirReason(dir) {
+    if (/[\r\n]/.test(dir))
+        return 'its path contains a line break';
+    // The cache library's glob matching has braces, extended patterns and
+    // negation turned off, so only these are patterns in an absolute path.
+    const glob = /[*?[\]]/.exec(dir);
+    if (glob) {
+        return `its path contains the glob character ${JSON.stringify(glob[0])}`;
+    }
+    return undefined;
+}
+/**
+ * Whether one directory is the other or inside it. Windows paths compare
+ * without regard to case.
+ */
+function directoriesNest(a, b, platform = process.platform) {
+    const p = platform === 'win32' ? path$2.win32 : path$2.posix;
+    const fold = (s) => (platform === 'win32' ? s.toLowerCase() : s);
+    const x = fold(p.resolve(a));
+    const y = fold(p.resolve(b));
+    const inside = (parent, child) => {
+        const rel = p.relative(parent, child);
+        return (rel === '' ||
+            (rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel)));
+    };
+    return inside(x, y) || inside(y, x);
+}
+/**
+ * Why the task cache must be skipped, or undefined when it may be used. A
+ * directory inside the mise data directory is already saved by the main cache
+ * under a key that ignores `cache_tasks_key`.
+ */
+function taskCacheSkipReason(dir, miseDataDir, platform = process.platform) {
+    const unsafe = unsafeTaskCacheDirReason(dir);
+    if (unsafe)
+        return unsafe;
+    if (directoriesNest(dir, miseDataDir, platform)) {
+        return `the task cache directory ${dir} and the mise data directory ${miseDataDir} overlap, so the main cache already holds it`;
+    }
+    return undefined;
 }
 
 /**
@@ -142555,7 +142628,7 @@ async function restoreMiseCache() {
         info(`mise cache not found for ${primaryKey}`);
     }
     else {
-        info(`mise cache restored from key: ${cacheKey}`);
+        info(`mise cache restored from key: ${JSON.stringify(cacheKey)}`);
     }
     return cacheKeyToSave(primaryKey, cacheKey);
 }
@@ -143066,7 +143139,7 @@ async function verifyDownloadedMiseAsset(filePath, version, assetName) {
     // The signed packslip is the primary assertion. Releases before 2026.9.3 fall
     // through to the minisign checksums; a packslip that fails verification
     // throws and never falls back to the weaker check.
-    if (await verifyAgainstPackslip(filePath, version, assetName, fetchPackslipBundle, packslip)) {
+    if (await verifyAgainstPackslip(filePath, version, assetName, fetchPackslipBundle, packslip, tufCacheDirIn(tempRoot(process.env, os.tmpdir())))) {
         info(`Verified ${assetName} against the signed packslip`);
         return;
     }
@@ -143515,6 +143588,11 @@ async function resolveTaskCacheDir() {
 async function restoreTaskCache() {
     await group('Restoring mise task cache', async () => {
         const dir = await resolveTaskCacheDir();
+        const skip = taskCacheSkipReason(dir, miseDir());
+        if (skip) {
+            warning(`Skipping the mise task cache: ${skip}`);
+            return;
+        }
         // A fixed-length hash of the whole value (empty included), so one group's
         // restore prefix can't match another's keys.
         const group = crypto$1
@@ -143528,7 +143606,7 @@ async function restoreTaskCache() {
         saveState('TASK_CACHE_KEY', saveKey);
         const restored = await retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys));
         info(restored
-            ? `mise task cache restored from key: ${restored}`
+            ? `mise task cache restored from key: ${JSON.stringify(restored)}`
             : `mise task cache not found for ${restoreKeys[0]}`);
     });
 }

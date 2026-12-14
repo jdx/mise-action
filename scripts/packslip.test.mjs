@@ -4,6 +4,7 @@ import {
   packslipIdentity,
   packslipRequired,
   packslipUrl,
+  tufCacheDirIn,
   verifyAgainstPackslip
 } from '../src/packslip.ts'
 
@@ -37,6 +38,22 @@ function fakeVerifier({
 }
 const bundle = async () => '{}'
 
+// A fake TUF cache directory that records what was created and removed.
+function fakeTufDir() {
+  const dirs = new Set()
+  return {
+    dirs,
+    async create() {
+      const dir = `/tmp/tuf-${dirs.size}`
+      dirs.add(dir)
+      return dir
+    },
+    async remove(dir) {
+      dirs.delete(dir)
+    }
+  }
+}
+
 test('urls and identity', () => {
   assert.equal(
     packslipUrl(version),
@@ -52,7 +69,7 @@ test('valid packslip verifies and pins identity, issuer, project and tag', async
   const v = fakeVerifier()
   // the fake treats the file path as its digest
   assert.equal(
-    await verifyAgainstPackslip(good, version, asset, bundle, v),
+    await verifyAgainstPackslip(good, version, asset, bundle, v, fakeTufDir()),
     true
   )
   assert.deepEqual(v.calls, [
@@ -60,9 +77,48 @@ test('valid packslip verifies and pins identity, issuer, project and tag', async
       identity: packslipIdentity(version),
       issuer: 'https://token.actions.githubusercontent.com',
       project: 'github.com/jdx/mise',
-      tag: `v${version}`
+      tag: `v${version}`,
+      sigstore: { tufCachePath: '/tmp/tuf-0' }
     }
   ])
+})
+
+test('every verification gets a fresh TUF cache directory and removes it', async () => {
+  const tuf = fakeTufDir()
+  const v = fakeVerifier()
+  let during
+  const verifyRelease = v.verifyRelease
+  v.verifyRelease = async (b, o) => {
+    during = [...tuf.dirs]
+    assert.deepEqual(during, [o.sigstore.tufCachePath])
+    return verifyRelease(b, o)
+  }
+  await verifyAgainstPackslip(good, version, asset, bundle, v, tuf)
+  assert.equal(during.length, 1)
+  assert.equal(tuf.dirs.size, 0)
+})
+
+test('the TUF cache directory is removed when verification fails', async () => {
+  const tuf = fakeTufDir()
+  const v = fakeVerifier()
+  v.verifyRelease = async () => {
+    throw new Error('signature invalid')
+  }
+  await assert.rejects(
+    verifyAgainstPackslip(good, version, asset, bundle, v, tuf),
+    /signature invalid/
+  )
+  assert.equal(tuf.dirs.size, 0)
+})
+
+test('the real TUF cache directory is new, empty and removable', async () => {
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const tuf = tufCacheDirIn(os.tmpdir())
+  const dir = await tuf.create()
+  assert.deepEqual(fs.readdirSync(dir), [])
+  await tuf.remove(dir)
+  assert.equal(fs.existsSync(dir), false)
 })
 
 test('tampered digest throws', async () => {
@@ -72,7 +128,8 @@ test('tampered digest throws', async () => {
       version,
       asset,
       bundle,
-      fakeVerifier()
+      fakeVerifier(),
+      fakeTufDir()
     ),
     /digest mismatch/
   )
@@ -85,7 +142,8 @@ test('wrong identity or tag throws', async () => {
       version,
       asset,
       bundle,
-      fakeVerifier({ identity: 'https://evil/x@refs/tags/v1' })
+      fakeVerifier({ identity: 'https://evil/x@refs/tags/v1' }),
+      fakeTufDir()
     ),
     /identity mismatch/
   )
@@ -95,7 +153,8 @@ test('wrong identity or tag throws', async () => {
       version,
       asset,
       bundle,
-      fakeVerifier({ tag: 'v1.0.0' })
+      fakeVerifier({ tag: 'v1.0.0' }),
+      fakeTufDir()
     ),
     /tag mismatch/
   )
@@ -108,7 +167,8 @@ test('asset missing from the packslip throws', async () => {
       version,
       asset,
       bundle,
-      fakeVerifier({ digests: {} })
+      fakeVerifier({ digests: {} }),
+      fakeTufDir()
     ),
     /no artifact/
   )
@@ -132,7 +192,7 @@ test('a release before the first packslip reports false so callers can fall back
 test('a missing packslip on a release that must have one throws', async () => {
   const v = fakeVerifier()
   await assert.rejects(
-    verifyAgainstPackslip(good, version, asset, async () => undefined, v),
+    verifyAgainstPackslip(good, version, asset, async () => undefined, v, fakeTufDir()),
     /must ship a signed packslip/
   )
   assert.deepEqual(v.calls, [])
@@ -161,7 +221,7 @@ test('a failed verification throws instead of falling back', async () => {
     throw new Error('signature invalid')
   }
   await assert.rejects(
-    verifyAgainstPackslip(good, version, asset, bundle, v),
+    verifyAgainstPackslip(good, version, asset, bundle, v, fakeTufDir()),
     /signature invalid/
   )
   // a fetch error other than "not found" also propagates
@@ -173,7 +233,8 @@ test('a failed verification throws instead of falling back', async () => {
       async () => {
         throw new Error('HTTP 500')
       },
-      fakeVerifier()
+      fakeVerifier(),
+      fakeTufDir()
     ),
     /HTTP 500/
   )

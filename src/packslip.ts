@@ -6,6 +6,8 @@
  * (which identity and tag to require, when to fall back) is testable without
  * the network or sigstore.
  */
+import * as fs from 'fs'
+import * as path from 'path'
 import type { ArtifactDigest, VerifiedStatement } from 'packslip'
 
 export const PACKSLIP_ISSUER = 'https://token.actions.githubusercontent.com'
@@ -34,7 +36,13 @@ export function packslipRequired(version: string): boolean {
 export interface PackslipVerifier {
   verifyRelease(
     bundle: string,
-    options: { identity: string; issuer: string; project: string; tag: string }
+    options: {
+      identity: string
+      issuer: string
+      project: string
+      tag: string
+      sigstore: { tufCachePath: string }
+    }
   ): Promise<VerifiedStatement>
   findArtifact(statement: VerifiedStatement, assetName: string): ArtifactDigest
   verifyFileDigest(path: string, artifact: ArtifactDigest): Promise<void>
@@ -46,6 +54,20 @@ export function packslipUrl(version: string): string {
 
 export function packslipIdentity(version: string): string {
   return `https://github.com/jdx/mise/.github/workflows/release.yml@refs/tags/v${version}`
+}
+
+/** Creates and removes the empty directory a verification keeps its TUF cache in. */
+export interface TufCacheDir {
+  create(): Promise<string>
+  remove(dir: string): Promise<void>
+}
+
+/** A TUF cache directory made under `root`. */
+export function tufCacheDirIn(root: string): TufCacheDir {
+  return {
+    create: () => fs.promises.mkdtemp(path.join(root, 'mise-action-tuf-')),
+    remove: dir => fs.promises.rm(dir, { recursive: true, force: true })
+  }
 }
 
 /**
@@ -61,7 +83,8 @@ export async function verifyAgainstPackslip(
   version: string,
   assetName: string,
   fetchBundle: (url: string) => Promise<string | undefined>,
-  verifier: PackslipVerifier
+  verifier: PackslipVerifier,
+  tufCacheDir: TufCacheDir
 ): Promise<boolean> {
   const bundle = await fetchBundle(packslipUrl(version))
   if (bundle === undefined) {
@@ -72,12 +95,22 @@ export async function verifyAgainstPackslip(
     }
     return false
   }
-  const statement = await verifier.verifyRelease(bundle, {
-    identity: packslipIdentity(version),
-    issuer: PACKSLIP_ISSUER,
-    project: PACKSLIP_PROJECT,
-    tag: `v${version}`
-  })
+  // Sigstore trusts a `root.json` that already sits in its default TUF cache,
+  // so each verification starts from an empty cache of its own, which sigstore
+  // seeds with the root it ships.
+  const tufCachePath = await tufCacheDir.create()
+  let statement: VerifiedStatement
+  try {
+    statement = await verifier.verifyRelease(bundle, {
+      identity: packslipIdentity(version),
+      issuer: PACKSLIP_ISSUER,
+      project: PACKSLIP_PROJECT,
+      tag: `v${version}`,
+      sigstore: { tufCachePath }
+    })
+  } finally {
+    await tufCacheDir.remove(tufCachePath).catch(() => undefined)
+  }
   await verifier.verifyFileDigest(
     filePath,
     verifier.findArtifact(statement, assetName)

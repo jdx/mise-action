@@ -45,3 +45,61 @@ export function maySaveTaskCache(
   if (saveOnPullRequest) return true
   return !(eventName ?? '').startsWith('pull_request')
 }
+
+/**
+ * Why the task cache directory can't go through `@actions/cache`, or undefined
+ * when it can. The cache library joins paths with newlines and expands each as
+ * a glob pattern, so a directory name holding a line break or a glob character
+ * would save other paths. Spaces are fine.
+ */
+export function unsafeTaskCacheDirReason(dir: string): string | undefined {
+  if (/[\r\n]/.test(dir)) return 'its path contains a line break'
+  // The cache library's glob matching has braces, extended patterns and
+  // negation turned off, so only these are patterns in an absolute path.
+  const glob = /[*?[\]]/.exec(dir)
+  if (glob) {
+    return `its path contains the glob character ${JSON.stringify(glob[0])}`
+  }
+  return undefined
+}
+
+/**
+ * Whether one directory is the other or inside it. Windows paths compare
+ * without regard to case.
+ */
+export function directoriesNest(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const fold = (s: string) => (platform === 'win32' ? s.toLowerCase() : s)
+  const x = fold(p.resolve(a))
+  const y = fold(p.resolve(b))
+  const inside = (parent: string, child: string) => {
+    const rel = p.relative(parent, child)
+    return (
+      rel === '' ||
+      (rel !== '..' && !rel.startsWith(`..${p.sep}`) && !p.isAbsolute(rel))
+    )
+  }
+  return inside(x, y) || inside(y, x)
+}
+
+/**
+ * Why the task cache must be skipped, or undefined when it may be used. A
+ * directory inside the mise data directory is already saved by the main cache
+ * under a key that ignores `cache_tasks_key`.
+ */
+export function taskCacheSkipReason(
+  dir: string,
+  miseDataDir: string,
+  platform: NodeJS.Platform = process.platform
+): string | undefined {
+  const unsafe = unsafeTaskCacheDirReason(dir)
+  if (unsafe) return unsafe
+  if (directoriesNest(dir, miseDataDir, platform)) {
+    return `the task cache directory ${dir} and the mise data directory ${miseDataDir} overlap, so the main cache already holds it`
+  }
+  return undefined
+}
