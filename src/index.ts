@@ -29,6 +29,7 @@ import {
   type DownloadTool,
   FILE_LIMITS,
   leftHttps,
+  nativeToolNames,
   pickNativeTool,
   redirectLocations,
   runDownloadTool,
@@ -1014,8 +1015,13 @@ async function getDownloadTool(): Promise<
   if (cachedDownloadTool) return cachedDownloadTool
   // Run the tools by the full path of a native executable: spawning without
   // a shell cannot start the .cmd or .bat wrappers Windows may find first.
-  const find = async (name: string): Promise<string | undefined> =>
-    pickNativeTool(await io.findInPath(name), process.platform)
+  const find = async (name: string): Promise<string | undefined> => {
+    for (const file of nativeToolNames(name, process.platform)) {
+      const found = pickNativeTool(await io.findInPath(file), process.platform)
+      if (found) return found
+    }
+    return undefined
+  }
   const curl = await find('curl')
   const wget = curl ? undefined : await find('wget')
   if (curl) {

@@ -94353,6 +94353,15 @@ function redirectLocations(serverResponse) {
     return locations;
 }
 /**
+ * The file names to look up for a downloader. On Windows the lookup names the
+ * native executable outright: a PATH search for the bare name returns one
+ * match per directory in PATHEXT order, so a `curl.cmd` beside `curl.exe`
+ * could hide the executable when PATHEXT lists `.CMD` first.
+ */
+function nativeToolNames(name, platform) {
+    return platform === 'win32' ? [`${name}.exe`, `${name}.com`] : [name];
+}
+/**
  * The first candidate that `spawn` can start without a shell. On Windows that
  * is a `.exe` or `.com` file: `.cmd`, `.bat` and `.ps1` wrappers need a shell,
  * and running them through one reopens argument escaping.
@@ -143147,7 +143156,14 @@ async function getDownloadTool() {
         return cachedDownloadTool;
     // Run the tools by the full path of a native executable: spawning without
     // a shell cannot start the .cmd or .bat wrappers Windows may find first.
-    const find = async (name) => pickNativeTool(await findInPath(name), process.platform);
+    const find = async (name) => {
+        for (const file of nativeToolNames(name, process.platform)) {
+            const found = pickNativeTool(await findInPath(file), process.platform);
+            if (found)
+                return found;
+        }
+        return undefined;
+    };
     const curl = await find('curl');
     const wget = curl ? undefined : await find('wget');
     if (curl) {

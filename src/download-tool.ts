@@ -139,6 +139,19 @@ export function redirectLocations(serverResponse: string): string[] {
 }
 
 /**
+ * The file names to look up for a downloader. On Windows the lookup names the
+ * native executable outright: a PATH search for the bare name returns one
+ * match per directory in PATHEXT order, so a `curl.cmd` beside `curl.exe`
+ * could hide the executable when PATHEXT lists `.CMD` first.
+ */
+export function nativeToolNames(
+  name: string,
+  platform: NodeJS.Platform
+): string[] {
+  return platform === 'win32' ? [`${name}.exe`, `${name}.com`] : [name]
+}
+
+/**
  * The first candidate that `spawn` can start without a shell. On Windows that
  * is a `.exe` or `.com` file: `.cmd`, `.bat` and `.ps1` wrappers need a shell,
  * and running them through one reopens argument escaping.

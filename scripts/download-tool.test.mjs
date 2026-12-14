@@ -8,6 +8,7 @@ import {
   curlArgs,
   FILE_LIMITS,
   leftHttps,
+  nativeToolNames,
   pickNativeTool,
   redirectLocations,
   runDownloadTool,
@@ -250,4 +251,12 @@ test('only Location headers of followed redirects are collected', () => {
     )
   }
   assert.deepEqual(redirectLocations('HTTP/1.1 304 Not Modified\nLocation: /z\n'), [])
+})
+
+test('Windows looks up the native executable by name', () => {
+  assert.deepEqual(nativeToolNames('curl', 'win32'), ['curl.exe', 'curl.com'])
+  assert.deepEqual(nativeToolNames('wget', 'linux'), ['wget'])
+  assert.deepEqual(nativeToolNames('curl', 'darwin'), ['curl'])
+  // A lookup of `curl.exe` can still return `curl.exe.cmd`; that is skipped.
+  assert.equal(pickNativeTool(['C:\\x\\curl.exe.cmd'], 'win32'), undefined)
 })
