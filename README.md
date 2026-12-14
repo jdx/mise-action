@@ -165,6 +165,10 @@ to subsequent workflow steps. PATH entries are added individually through
 Set `export_path: false` to export regular environment variables without
 persisting mise's PATH changes.
 
+The directory of the mise binary the action verified is added last, so `mise`
+in later steps is that binary rather than a `mise` in a tool directory or in
+the shims directory.
+
 Values mise marks as redacted (`redact = true` or `redactions`) are masked in
 the log before anything is exported. This needs mise 2025.8.18 or later; with
 an older mise the action exports the variables without masking them and says
@@ -317,6 +321,12 @@ Don't restore a cache in a workflow that publishes artifacts. A release job can 
 ```
 
 Setting GitHub's `cache-mode: none` on the workflow or job also works. The action honors it, so it skips both restore and save, as do other steps that use the cache.
+
+### What the action checks in a restored cache
+
+The action only runs the mise binary after checking it against `sha256` or the signed checksums for its version, and it checks the restored `bin` directory before it reads or writes anything there: `bin` must be a real directory, and the files the action keeps in it (`mise`, `mise-version`, the saved checksums and, on Windows, `mise-shim.exe`) must be regular files of a sensible size, not links. Anything else at those names is deleted and mise is reinstalled; a binary that fails its check is replaced. On Windows other `mise.*` files in `bin` are deleted, since Windows would run `mise.com` or `mise.cmd` before `mise.exe`. A restore that turns the mise data directory into a link is ignored. With `cache_tasks`, the step fails if the task cache restore changed the verified binary. Programs the action starts itself (`tar`, `zstd`, `curl`, ...) are never looked up in the mise data directory.
+
+None of this covers the installed tools, plugins and shims a cache brings back: mise runs those as they are, which is why release jobs should not restore the cache. The task cache archive can also write files anywhere the runner user can, which is how `@actions/cache` extracts every archive.
 
 ### Template Variables in Cache Keys
 
