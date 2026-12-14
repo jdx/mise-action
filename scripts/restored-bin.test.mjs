@@ -8,10 +8,12 @@ import test from 'node:test'
 import {
   checkRestoredBin,
   checkRestoredDir,
+  ensureExecutable,
   describeVerifiedFile,
   fileUnchanged,
   isStrayWindowsMise,
   managedLimit,
+  restoreChecked,
   MAX_MINISIG_BYTES as BIN_MAX_MINISIG,
   MAX_SHASUMS_BYTES as BIN_MAX_SHASUMS,
   sha256RegularFile,
@@ -236,4 +238,95 @@ test('accepts a real mise directory', () => {
   const before = snapshotDir(dir)
   fs.mkdirSync(dir)
   assert.equal(checkRestoredDir(dir, before), true)
+})
+
+function plantLink(root, dir) {
+  fs.mkdirSync(path.join(root, 'evil'))
+  fs.symlinkSync(path.join(root, 'evil'), dir)
+}
+
+test('restoreChecked returns the key of a clean hit', () => {
+  const dir = path.join(tmp(), 'mise')
+  return restoreChecked(dir, async () => {
+    fs.mkdirSync(dir)
+    return 'key1'
+  }).then((key) => assert.equal(key, 'key1'))
+})
+
+test('restoreChecked turns a hit that planted a link into a miss', { skip: !posix }, async () => {
+  const root = tmp()
+  const dir = path.join(root, 'mise')
+  const key = await restoreChecked(dir, async () => {
+    plantLink(root, dir)
+    return 'key1'
+  })
+  assert.equal(key, undefined)
+  assert.equal(fs.existsSync(dir), false)
+})
+
+test('restoreChecked removes a link planted by a miss', { skip: !posix }, async () => {
+  const root = tmp()
+  const dir = path.join(root, 'mise')
+  const key = await restoreChecked(dir, async () => {
+    plantLink(root, dir)
+    return undefined
+  })
+  assert.equal(key, undefined)
+  assert.equal(fs.existsSync(dir), false)
+})
+
+test('restoreChecked removes a link planted before a throw and rethrows', { skip: !posix }, async () => {
+  const root = tmp()
+  const dir = path.join(root, 'mise')
+  const boom = new Error('extract failed')
+  await assert.rejects(
+    restoreChecked(dir, async () => {
+      plantLink(root, dir)
+      throw boom
+    }),
+    (err) => err === boom
+  )
+  assert.equal(fs.existsSync(dir), false)
+})
+
+test('ensureExecutable leaves an executable file alone', async () => {
+  const calls = []
+  await ensureExecutable('/x/mise', 'linux', async () => {}, async (...a) => calls.push(a))
+  assert.deepEqual(calls, [])
+})
+
+test('ensureExecutable sets 0755 on a file that is not executable', async () => {
+  const calls = []
+  await ensureExecutable(
+    '/x/mise',
+    'linux',
+    async () => {
+      throw Object.assign(new Error('EACCES'), { code: 'EACCES' })
+    },
+    async (...a) => calls.push(a)
+  )
+  assert.deepEqual(calls, [['/x/mise', 0o755]])
+})
+
+test('ensureExecutable fails when the chmod fails', async () => {
+  await assert.rejects(
+    ensureExecutable(
+      '/x/mise',
+      'linux',
+      async () => {
+        throw new Error('EACCES')
+      },
+      async () => {
+        throw new Error('EPERM')
+      }
+    ),
+    /EPERM/
+  )
+})
+
+test('ensureExecutable does nothing on Windows', async () => {
+  const fail = async () => {
+    throw new Error('should not be called')
+  }
+  await ensureExecutable('C:\\mise.exe', 'win32', fail, fail)
 })

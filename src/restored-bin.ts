@@ -197,3 +197,47 @@ export function checkRestoredDir(
   }
   return false
 }
+
+/**
+ * Run a cache restore and check the data directory afterwards, whatever the
+ * restore did: a restore that fails or misses can still have extracted part of
+ * the archive, a link included. The check runs when the restore throws too,
+ * and the original error then propagates. When it removes a link the result is
+ * a miss.
+ */
+export async function restoreChecked<T>(
+  dir: string,
+  restore: () => Promise<T | undefined>,
+  warn: Warn = () => {}
+): Promise<T | undefined> {
+  const before = snapshotDir(dir)
+  let result: T | undefined
+  try {
+    result = await restore()
+  } finally {
+    // A link removed here makes the restore a miss, even when it threw.
+    if (!checkRestoredDir(dir, before, warn)) result = undefined
+  }
+  return result
+}
+
+/**
+ * Give a verified binary its execute bit when it lacks one (a cache can
+ * restore it without). A binary that is already executable is left alone, so a
+ * read-only or foreign-owned install keeps working; a failed chmod throws.
+ */
+export async function ensureExecutable(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+  access: (p: string, mode: number) => Promise<void> = fs.promises.access,
+  chmod: (p: string, mode: number) => Promise<void> = fs.promises.chmod
+): Promise<void> {
+  if (platform === 'win32') return
+  try {
+    await access(filePath, fs.constants.X_OK)
+    return
+  } catch {
+    // Not executable by us: set the mode below.
+  }
+  await chmod(filePath, 0o755)
+}

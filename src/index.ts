@@ -41,12 +41,12 @@ import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
 import { misePathDirs, withPathOutside } from './mise-path.js'
 import {
   checkRestoredBin,
-  checkRestoredDir,
+  ensureExecutable,
   describeVerifiedFile,
   fileUnchanged,
   MAX_VERSION_RECORD_BYTES,
   sha256RegularFile,
-  snapshotDir,
+  restoreChecked,
   type VerifiedFile
 } from './restored-bin.js'
 import { exitProcess, exitWhenDone } from './exit-when-done.js'
@@ -551,13 +551,12 @@ async function restoreMiseCache(): Promise<string | undefined> {
   core.saveState('PRIMARY_KEY', primaryKey)
   core.saveState('MISE_DIR', cachePath)
 
-  const before = snapshotDir(cachePath)
-  let cacheKey = await retryCache('restore', () =>
-    cache.restoreCache([cachePath], primaryKey)
+  const cacheKey = await restoreChecked(
+    cachePath,
+    () =>
+      retryCache('restore', () => cache.restoreCache([cachePath], primaryKey)),
+    core.warning
   )
-  if (cacheKey && !checkRestoredDir(cachePath, before, core.warning)) {
-    cacheKey = undefined
-  }
   core.setOutput('cache-hit', Boolean(cacheKey))
 
   if (!cacheKey) {
@@ -952,16 +951,17 @@ async function restoreMiseBinCache(
   paths: string[]
 ): Promise<void> {
   const dir = miseDir()
-  const before = snapshotDir(dir)
   try {
-    if (await retryCache('restore', () => cache.restoreCache(paths, key))) {
-      core.info(`mise binary restored from key: ${key}`)
-    }
+    // The restored files are untrusted like the main cache's.
+    const restored = await restoreChecked(
+      dir,
+      () => retryCache('restore', () => cache.restoreCache(paths, key)),
+      core.warning
+    )
+    if (restored) core.info(`mise binary restored from key: ${key}`)
   } catch (err) {
     core.warning(`Failed to restore mise binary cache: ${errorMessage(err)}`)
   }
-  // The restored files are untrusted like the main cache's.
-  checkRestoredDir(dir, before, core.warning)
   checkRestoredBin(path.join(dir, 'bin'), process.platform, core.warning)
 }
 
@@ -1339,9 +1339,8 @@ async function verifyExistingMiseAsset(
 }
 
 /** A cache can restore the verified binary without its execute bit. */
-async function makeExecutable(filePath: string): Promise<void> {
-  if (process.platform !== 'win32') await fs.promises.chmod(filePath, 0o755)
-}
+const makeExecutable = (filePath: string): Promise<void> =>
+  ensureExecutable(filePath)
 
 async function verifyExistingMiseVersion(
   filePath: string,
@@ -1839,8 +1838,13 @@ async function restoreTaskCache(): Promise<void> {
     )
     core.saveState('TASK_CACHE_DIR', dir)
     core.saveState('TASK_CACHE_KEY', saveKey)
-    const restored = await retryCache('restore', () =>
-      cache.restoreCache([dir], saveKey, restoreKeys)
+    const restored = await restoreChecked(
+      dir,
+      () =>
+        retryCache('restore', () =>
+          cache.restoreCache([dir], saveKey, restoreKeys)
+        ),
+      core.warning
     )
     core.info(
       restored

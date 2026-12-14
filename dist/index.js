@@ -142334,6 +142334,43 @@ function checkRestoredDir(dir, before, warn = () => { }) {
     }
     return false;
 }
+/**
+ * Run a cache restore and check the data directory afterwards, whatever the
+ * restore did: a restore that fails or misses can still have extracted part of
+ * the archive, a link included. The check runs when the restore throws too,
+ * and the original error then propagates. When it removes a link the result is
+ * a miss.
+ */
+async function restoreChecked(dir, restore, warn = () => { }) {
+    const before = snapshotDir(dir);
+    let result;
+    try {
+        result = await restore();
+    }
+    finally {
+        // A link removed here makes the restore a miss, even when it threw.
+        if (!checkRestoredDir(dir, before, warn))
+            result = undefined;
+    }
+    return result;
+}
+/**
+ * Give a verified binary its execute bit when it lacks one (a cache can
+ * restore it without). A binary that is already executable is left alone, so a
+ * read-only or foreign-owned install keeps working; a failed chmod throws.
+ */
+async function ensureExecutable(filePath, platform = process.platform, access = fs$1.promises.access, chmod = fs$1.promises.chmod) {
+    if (platform === 'win32')
+        return;
+    try {
+        await access(filePath, fs$1.constants.X_OK);
+        return;
+    }
+    catch {
+        // Not executable by us: set the mode below.
+    }
+    await chmod(filePath, 0o755);
+}
 
 const STALLED_MESSAGE = 'mise-action stopped before it finished: a request never completed (for example a cache download that was cut off), so mise was not fully set up. Rerun the job.';
 /**
@@ -142894,11 +142931,7 @@ async function restoreMiseCache() {
     const primaryKey = await processCacheKeyTemplate(cacheKeyTemplate);
     saveState('PRIMARY_KEY', primaryKey);
     saveState('MISE_DIR', cachePath);
-    const before = snapshotDir(cachePath);
-    let cacheKey = await retryCache('restore', () => restoreCache([cachePath], primaryKey));
-    if (cacheKey && !checkRestoredDir(cachePath, before, warning)) {
-        cacheKey = undefined;
-    }
+    const cacheKey = await restoreChecked(cachePath, () => retryCache('restore', () => restoreCache([cachePath], primaryKey)), warning);
     setOutput('cache-hit', Boolean(cacheKey));
     if (!cacheKey) {
         info(`mise cache not found for ${primaryKey}`);
@@ -143205,17 +143238,15 @@ function readRecordedMiseVersion(versionFile) {
 }
 async function restoreMiseBinCache(key, paths) {
     const dir = miseDir();
-    const before = snapshotDir(dir);
     try {
-        if (await retryCache('restore', () => restoreCache(paths, key))) {
+        // The restored files are untrusted like the main cache's.
+        const restored = await restoreChecked(dir, () => retryCache('restore', () => restoreCache(paths, key)), warning);
+        if (restored)
             info(`mise binary restored from key: ${key}`);
-        }
     }
     catch (err) {
         warning(`Failed to restore mise binary cache: ${errorMessage(err)}`);
     }
-    // The restored files are untrusted like the main cache's.
-    checkRestoredDir(dir, before, warning);
     checkRestoredBin(path$2.join(dir, 'bin'), process.platform, warning);
 }
 async function saveMiseBinCache(key, paths) {
@@ -143485,10 +143516,7 @@ async function verifyExistingMiseAsset(filePath, version, assetName) {
     info(`Verified existing ${assetName} against signed checksums`);
 }
 /** A cache can restore the verified binary without its execute bit. */
-async function makeExecutable(filePath) {
-    if (process.platform !== 'win32')
-        await fs.promises.chmod(filePath, 0o755);
-}
+const makeExecutable = (filePath) => ensureExecutable(filePath);
 async function verifyExistingMiseVersion(filePath, expectedVersion) {
     let actualVersion;
     try {
@@ -143907,7 +143935,7 @@ async function restoreTaskCache() {
         const { saveKey, restoreKeys } = taskCacheKeys(prefix, process.env.GITHUB_RUN_ID ?? '0', process.env.GITHUB_RUN_ATTEMPT ?? '1', crypto$1.randomBytes(4).toString('hex'));
         saveState('TASK_CACHE_DIR', dir);
         saveState('TASK_CACHE_KEY', saveKey);
-        const restored = await retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys));
+        const restored = await restoreChecked(dir, () => retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys)), warning);
         info(restored
             ? `mise task cache restored from key: ${restored}`
             : `mise task cache not found for ${restoreKeys[0]}`);
