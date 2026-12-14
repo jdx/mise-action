@@ -152,8 +152,9 @@ export function resolveExisting(
           followed + 1
         )
         return pp.join(
-          resolveExisting(
-            pp.resolve(from, target),
+          followTarget(
+            from,
+            target,
             platform,
             realpath,
             readlink,
@@ -166,6 +167,50 @@ export function resolveExisting(
       cur = parent
     }
   }
+}
+
+/**
+ * Where the link target `target`, read from a link in the real directory
+ * `from`, leads. Its parts are taken in order, the way the file system does:
+ * a link is followed before a later `..` steps out of it, so `jump/../tasks`
+ * goes to the parent of wherever `jump` points. From the first part that does
+ * not exist and is not a link, the rest is where the directory would be
+ * created and is joined as written.
+ */
+export function followTarget(
+  from: string,
+  target: string,
+  platform: NodeJS.Platform,
+  realpath: (p: string) => string,
+  readlink: (p: string) => string | undefined,
+  followed: number
+): string {
+  const pp = platform === 'win32' ? path.win32 : path.posix
+  const root = pp.parse(target).root
+  // A backslash separates only on Windows; elsewhere it is part of a name.
+  const parts = target
+    .slice(root.length)
+    .split(platform === 'win32' ? /[\\/]/ : '/')
+  let cur = root ? pp.resolve(from, root) : from
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (part === '' || part === '.') continue
+    if (part === '..') {
+      cur = pp.dirname(cur)
+      continue
+    }
+    const next = pp.join(cur, part)
+    try {
+      cur = realpath(next)
+      continue
+    } catch {
+      // Missing, or a link whose target is missing.
+    }
+    const link = followed < MAX_DANGLING_LINKS ? readlink(next) : undefined
+    if (link === undefined) return pp.resolve(next, ...parts.slice(i + 1))
+    cur = followTarget(cur, link, platform, realpath, readlink, followed + 1)
+  }
+  return cur
 }
 
 /**

@@ -93994,6 +93994,33 @@ function quoteForLog(value) {
 /** A partial line of child output is written out once it grows past this. */
 const MAX_HELD_BYTES = 64 * 1024;
 /**
+ * How many bytes at the end of a forced flush to keep for the next read: up to
+ * two `#` or `:`, which `[` or `:` could turn into a marker, and an unfinished
+ * UTF-8 character, which would otherwise be written as a replacement
+ * character. The next read then starts with the whole of either.
+ */
+function heldTail(bytes) {
+    let n = 0;
+    while (n < 2 &&
+        n < bytes.length &&
+        (bytes[bytes.length - 1 - n] === 0x23 ||
+            bytes[bytes.length - 1 - n] === 0x3a)) {
+        n++;
+    }
+    if (n > 0)
+        return n;
+    // Back over continuation bytes to the lead byte of the last character.
+    let i = bytes.length - 1;
+    while (i >= 0 && bytes.length - i <= 4 && (bytes[i] & 0xc0) === 0x80)
+        i--;
+    if (i < 0)
+        return 0;
+    const lead = bytes[i];
+    const size = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+    const have = bytes.length - i;
+    return have < size ? have : 0;
+}
+/**
  * Run `fn` with stdout writes guarded. A string is one write from
  * `@actions/core` or `@actions/exec` and goes through
  * `neutralizeWorkflowCommands`. Bytes are a child process's output, which
@@ -94034,8 +94061,11 @@ async function withGuardedStdout(fn, stream = process.stdout) {
         }
         const all = Buffer$1.concat(held);
         // Everything up to the last line break; with none, the line is too long
-        // to keep holding and goes out as it is.
-        const cut = end === -1 ? all.length : all.length - (bytes.length - end - 1);
+        // to keep holding and goes out, less a tail that could start a marker the
+        // next read completes.
+        const cut = end === -1
+            ? all.length - heldTail(all)
+            : all.length - (bytes.length - end - 1);
         const rest = all.subarray(cut);
         held = rest.length > 0 ? [rest] : [];
         heldBytes = rest.length;
@@ -142323,12 +142353,51 @@ function resolveExisting(p, platform = process.platform, realpath = nativeRealpa
             const target = followed < MAX_DANGLING_LINKS ? readlink(cur) : undefined;
             if (target !== undefined) {
                 const from = resolveExisting(parent, platform, realpath, readlink, followed + 1);
-                return pp.join(resolveExisting(pp.resolve(from, target), platform, realpath, readlink, followed + 1), ...rest.reverse());
+                return pp.join(followTarget(from, target, platform, realpath, readlink, followed + 1), ...rest.reverse());
             }
             rest.push(pp.basename(cur));
             cur = parent;
         }
     }
+}
+/**
+ * Where the link target `target`, read from a link in the real directory
+ * `from`, leads. Its parts are taken in order, the way the file system does:
+ * a link is followed before a later `..` steps out of it, so `jump/../tasks`
+ * goes to the parent of wherever `jump` points. From the first part that does
+ * not exist and is not a link, the rest is where the directory would be
+ * created and is joined as written.
+ */
+function followTarget(from, target, platform, realpath, readlink, followed) {
+    const pp = platform === 'win32' ? path$2.win32 : path$2.posix;
+    const root = pp.parse(target).root;
+    // A backslash separates only on Windows; elsewhere it is part of a name.
+    const parts = target
+        .slice(root.length)
+        .split(platform === 'win32' ? /[\\/]/ : '/');
+    let cur = root ? pp.resolve(from, root) : from;
+    for (let i = 0; i < parts.length; i++) {
+        const part = parts[i];
+        if (part === '' || part === '.')
+            continue;
+        if (part === '..') {
+            cur = pp.dirname(cur);
+            continue;
+        }
+        const next = pp.join(cur, part);
+        try {
+            cur = realpath(next);
+            continue;
+        }
+        catch {
+            // Missing, or a link whose target is missing.
+        }
+        const link = followed < MAX_DANGLING_LINKS ? readlink(next) : undefined;
+        if (link === undefined)
+            return pp.resolve(next, ...parts.slice(i + 1));
+        cur = followTarget(cur, link, platform, realpath, readlink, followed + 1);
+    }
+    return cur;
 }
 /**
  * Why the task cache must be skipped, or undefined when it may be used. A

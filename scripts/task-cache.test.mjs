@@ -174,3 +174,27 @@ test('the stored spelling decides overlap on a volume that ignores case', () => 
     undefined
   )
 })
+
+test('a link target is followed part by part, links before ..', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'tc-')))
+  try {
+    const data = path.join(root, 'data', 'mise')
+    fs.mkdirSync(data, { recursive: true })
+    fs.mkdirSync(path.join(root, 'elsewhere', 'sub'), { recursive: true })
+    fs.mkdirSync(path.join(root, 'cache'))
+    // jump leads out of the data directory, so jump/../tasks is elsewhere/tasks.
+    fs.symlinkSync(path.join(root, 'elsewhere', 'sub'), path.join(data, 'jump'))
+    fs.symlinkSync('../data/mise/jump/../tasks', path.join(root, 'cache', 'link'))
+    assert.equal(
+      resolveExisting(path.join(root, 'cache', 'link'), 'linux'),
+      path.join(root, 'elsewhere', 'tasks')
+    )
+    assert.equal(taskCacheSkipReason(path.join(root, 'cache', 'link'), data, 'linux'), undefined)
+    // The same shape that stays inside the data directory is still caught.
+    fs.mkdirSync(path.join(data, 'real'))
+    fs.symlinkSync('../data/mise/real/../tasks', path.join(root, 'cache', 'in'))
+    assert.match(taskCacheSkipReason(path.join(root, 'cache', 'in'), data, 'linux'), /overlap/)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

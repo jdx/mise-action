@@ -2,6 +2,7 @@ import { Buffer } from 'node:buffer'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  heldTail,
   neutralizeChildOutput,
   neutralizeWorkflowCommands,
   quoteForLog,
@@ -127,6 +128,32 @@ test('a very long line of child output is not held forever', async () => {
     assert.equal(out.length, 1)
   }, stream)
   assert.equal(out.join('').length, 70 * 1024)
+})
+
+test('a marker split across a forced flush of a very long line is still broken', async () => {
+  for (const [a, b] of [['##', '[error]x\n'], ['#', '#[error]x\n']]) {
+    const out = await written(async s => {
+      s.write(Buffer.concat([Buffer.alloc(70 * 1024, 0x61), Buffer.from(a)]))
+      s.write(Buffer.from(b))
+    })
+    const all = out.join('')
+    assert.equal(all.includes('##['), false, a)
+    // Every byte arrives once, plus the space that breaks the marker.
+    assert.equal(all.length, 70 * 1024 + a.length + b.length + 1, a)
+    assert.ok(all.endsWith('## [error]x\n'), a)
+  }
+})
+
+test('heldTail keeps marker starts and unfinished characters only', () => {
+  assert.equal(heldTail(Buffer.from('abc')), 0)
+  assert.equal(heldTail(Buffer.from('abc#')), 1)
+  assert.equal(heldTail(Buffer.from('abc##')), 2)
+  assert.equal(heldTail(Buffer.from('abc###')), 2)
+  assert.equal(heldTail(Buffer.from('abc:')), 1)
+  const euro = Buffer.from('\u20ac') // three bytes
+  assert.equal(heldTail(Buffer.concat([Buffer.from('a'), euro.subarray(0, 2)])), 2)
+  assert.equal(heldTail(Buffer.concat([Buffer.from('a'), euro])), 0)
+  assert.equal(heldTail(Buffer.alloc(0)), 0)
 })
 
 test('the wrapper restores write when fn throws', async () => {

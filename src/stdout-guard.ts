@@ -51,6 +51,32 @@ type Write = typeof process.stdout.write
 const MAX_HELD_BYTES = 64 * 1024
 
 /**
+ * How many bytes at the end of a forced flush to keep for the next read: up to
+ * two `#` or `:`, which `[` or `:` could turn into a marker, and an unfinished
+ * UTF-8 character, which would otherwise be written as a replacement
+ * character. The next read then starts with the whole of either.
+ */
+export function heldTail(bytes: Uint8Array): number {
+  let n = 0
+  while (
+    n < 2 &&
+    n < bytes.length &&
+    (bytes[bytes.length - 1 - n] === 0x23 || bytes[bytes.length - 1 - n] === 0x3a)
+  ) {
+    n++
+  }
+  if (n > 0) return n
+  // Back over continuation bytes to the lead byte of the last character.
+  let i = bytes.length - 1
+  while (i >= 0 && bytes.length - i <= 4 && (bytes[i] & 0xc0) === 0x80) i--
+  if (i < 0) return 0
+  const lead = bytes[i]
+  const size = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
+  const have = bytes.length - i
+  return have < size ? have : 0
+}
+
+/**
  * Run `fn` with stdout writes guarded. A string is one write from
  * `@actions/core` or `@actions/exec` and goes through
  * `neutralizeWorkflowCommands`. Bytes are a child process's output, which
@@ -98,8 +124,12 @@ export async function withGuardedStdout<T>(
     }
     const all = Buffer.concat(held)
     // Everything up to the last line break; with none, the line is too long
-    // to keep holding and goes out as it is.
-    const cut = end === -1 ? all.length : all.length - (bytes.length - end - 1)
+    // to keep holding and goes out, less a tail that could start a marker the
+    // next read completes.
+    const cut =
+      end === -1
+        ? all.length - heldTail(all)
+        : all.length - (bytes.length - end - 1)
     const rest = all.subarray(cut)
     held = rest.length > 0 ? [rest] : []
     heldBytes = rest.length
