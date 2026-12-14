@@ -550,10 +550,25 @@ jobs:
           mise_dir: ${{ runner.temp }}/mise-env-input-data
           working_directory: ${{ runner.temp }}/mise-env-input
           cache_key: "mise-env-input-ci-${{ github.run_id }}-${{ github.run_attempt }}"
+      # The cache service sometimes does not list an entry yet when it was saved
+      # a fraction of a second earlier, so a miss is looked up once more.
+      - name: Wait for the saved cache to be listed
+        if: steps.restore.outputs.cache-hit != 'true'
+        shell: bash
+        run: sleep 20
+      - name: Restore the cache again after a miss
+        id: restore-again
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: $/
+        with:
+          install: false
+          mise_dir: ${{ runner.temp }}/mise-env-input-data
+          working_directory: ${{ runner.temp }}/mise-env-input
+          cache_key: "mise-env-input-ci-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Check the cache key used the mise_env input
         shell: bash
         env:
-          CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+          CACHE_HIT: ${{ steps.restore.outputs.cache-hit == 'true' || steps.restore-again.outputs.cache-hit == 'true' }}
         run: test "$CACHE_HIT" = "true"
 
   fetch_from_github:
