@@ -33,6 +33,16 @@ import { setupGitHubToken, takeJobToken } from './github-token.js'
 import * as packslip from 'packslip'
 import { verifyAgainstPackslip } from './packslip.js'
 import { moveFile, tempRoot } from './file-move.js'
+import {
+  runQuiet,
+  createShimRunState,
+  removeRefusedShim,
+  settleShimDecision,
+  shimInstallDecision,
+  verifyExtractedBinary,
+  verifyInstalledBinary,
+  type QuietExec
+} from './install-verify.js'
 import { parsePlugins } from './plugins.js'
 import {
   mayInstallWithoutSignedChecksums,
@@ -75,6 +85,7 @@ const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex')
 const verifiedShasums = new Map<string, string>()
 
 type DownloadTool = 'curl' | 'wget'
+const shimRunState = createShimRunState()
 let cachedDownloadTool: DownloadTool | undefined
 class MiseIntegrityMismatchError extends Error {}
 
@@ -793,7 +804,19 @@ async function setupMise(
         downloadAssetName,
         checksumAssetName,
         async (downloadPath, tempDir) => {
+          // With `sha256` set the download is not checked against the release
+          // checksums, so the binary is checked against the digest before it
+          // is moved anywhere.
+          const wantSha256 = core.getInput('sha256')
           if (!extractArchive) {
+            if (wantSha256) {
+              await verifyExtractedBinary(
+                downloadPath,
+                tempDir,
+                wantSha256,
+                sha256File
+              )
+            }
             await moveIntoPlace(downloadPath, miseBinPath)
             await exec.exec('chmod', ['+x', miseBinPath])
             return
@@ -809,13 +832,25 @@ async function setupMise(
                     'mise',
                     'bin'
                   )
-                  await moveIntoPlace(
-                    path.join(extractedMiseBinDir, 'mise.exe'),
-                    miseBinPath
-                  )
-                  await installWindowsMiseShim(
+                  const extractedMisePath = path.join(
                     extractedMiseBinDir,
-                    miseShimPath
+                    'mise.exe'
+                  )
+                  if (wantSha256) {
+                    await verifyExtractedBinary(
+                      extractedMisePath,
+                      extractDir,
+                      wantSha256,
+                      sha256File
+                    )
+                  }
+                  await moveIntoPlace(extractedMisePath, miseBinPath)
+                  await installShimFromZip(
+                    extractedMiseBinDir,
+                    miseShimPath,
+                    downloadPath,
+                    resolvedVersion,
+                    checksumAssetName
                   )
                 }
               )
@@ -825,7 +860,8 @@ async function setupMise(
                 downloadPath,
                 ['--zstd', '-xf'],
                 tempDir,
-                miseBinPath
+                miseBinPath,
+                wantSha256
               )
               break
             case '.tar.gz':
@@ -833,10 +869,19 @@ async function setupMise(
                 downloadPath,
                 ['-xzf'],
                 tempDir,
-                miseBinPath
+                miseBinPath,
+                wantSha256
               )
               break
             default:
+              if (wantSha256) {
+                await verifyExtractedBinary(
+                  downloadPath,
+                  tempDir,
+                  wantSha256,
+                  sha256File
+                )
+              }
               await moveIntoPlace(downloadPath, miseBinPath)
               await exec.exec('chmod', ['+x', miseBinPath])
               break
@@ -871,6 +916,22 @@ async function setupMise(
       }
     }
   }
+  // compare with provided hash
+  // The download was already checked before it was installed. A mismatch here
+  // removes what was installed, so it never stays where PATH may point, and
+  // happens before the version record is written.
+  const want = core.getInput('sha256')
+  if (want) {
+    await verifyInstalledBinary(
+      miseBinPath,
+      want,
+      needsInstall
+        ? [miseBinPath, ...(process.platform === 'win32' ? [miseShimPath] : [])]
+        : [],
+      sha256File,
+      p => fs.promises.rm(p, { force: true })
+    )
+  }
   await ensureWindowsMiseShim(miseBinPath, miseShimPath, installedVersion)
   if (needsInstall) {
     writeFileReplacing(versionFile, installedVersion)
@@ -892,19 +953,6 @@ async function setupMise(
       }
     }
   }
-  // compare with provided hash
-  const want = core.getInput('sha256')
-  if (want) {
-    const hash = crypto.createHash('sha256')
-    const fileBuffer = await fs.promises.readFile(miseBinPath)
-    const got = hash.update(fileBuffer).digest('hex')
-    if (got !== want) {
-      throw new Error(
-        `SHA256 mismatch: expected ${want}, got ${got} for ${miseBinPath}`
-      )
-    }
-  }
-
   if (needsInstall && binCacheKey && core.getBooleanInput('cache_save')) {
     await saveMiseBinCache(binCacheKey, binCacheFiles)
   }
@@ -988,7 +1036,8 @@ async function withExtractedZip(
   // Windows PowerShell ships with every Windows runner, unlike `unzip`, which
   // is missing on many self-hosted ones. Paths go through the environment to
   // avoid quoting issues.
-  await exec.exec(
+  await runQuiet(
+    quietExec,
     'powershell',
     [
       '-NoProfile',
@@ -1026,12 +1075,59 @@ async function installWindowsMiseShim(
   await moveIntoPlace(extractedMiseShimPath, miseShimPath)
 }
 
+const removeShimFile = (file: string): Promise<void> =>
+  fs.promises.rm(file, { force: true })
+
+/**
+ * Installs `mise-shim.exe` from a zip only when the zip is known to be a
+ * release asset. With `sha256` set the zip was not checked when it was
+ * downloaded, so it is checked now; if that can't be done the shim is left out
+ * and mise falls back to file shims.
+ */
+async function installShimFromZip(
+  extractedMiseBinDir: string,
+  miseShimPath: string,
+  zipPath: string,
+  version: string,
+  assetName: string
+): Promise<void> {
+  if (shimRunState.skipped) return
+  const decision = await shimInstallDecision({
+    platform: process.platform,
+    sha256: core.getInput('sha256'),
+    verifyArchive: async () => {
+      if (miseReleasePredatesMinisign(version)) {
+        throw new Error(`mise ${version} has no signed release checksums`)
+      }
+      await verifyDownloadedMiseAsset(zipPath, version, assetName, true)
+    }
+  })
+  settleShimDecision(shimRunState, decision)
+  // A shim restored from the cache was not verified in this run.
+  await removeRefusedShim(shimRunState, miseShimPath, removeShimFile)
+  if (!decision.install) {
+    if (decision.reason) {
+      core.warning(
+        `Not installing mise-shim.exe because the mise archive could not be verified as a release asset (${decision.reason}). mise can fall back to file shim mode on Windows.`
+      )
+    }
+    return
+  }
+  await installWindowsMiseShim(extractedMiseBinDir, miseShimPath)
+}
+
 async function ensureWindowsMiseShim(
   miseBinPath: string,
   miseShimPath: string,
   version?: string
 ): Promise<void> {
   if (process.platform !== 'win32') return
+  // The download may have recovered from a failed removal by installing from
+  // another source. Setup does not finish while the refused shim is there.
+  await removeRefusedShim(shimRunState, miseShimPath, removeShimFile)
+  // The install step already refused the shim; downloading the same zip again
+  // would repeat the same failing check.
+  if (shimRunState.skipped) return
   if (fs.existsSync(miseShimPath)) return
 
   core.info(
@@ -1051,9 +1147,12 @@ async function ensureWindowsMiseShim(
       archiveName,
       async (downloadPath, tempDir) => {
         await withExtractedZip(downloadPath, tempDir, async extractDir => {
-          await installWindowsMiseShim(
+          await installShimFromZip(
             path.join(extractDir, 'mise', 'bin'),
-            miseShimPath
+            miseShimPath,
+            downloadPath,
+            installedVersion,
+            archiveName
           )
         })
       }
@@ -1247,9 +1346,10 @@ async function fetchPackslipBundle(url: string): Promise<string | undefined> {
 async function verifyDownloadedMiseAsset(
   filePath: string,
   version: string,
-  assetName: string
+  assetName: string,
+  ignoreSha256 = false
 ): Promise<void> {
-  if (core.getInput('sha256')) {
+  if (!ignoreSha256 && core.getInput('sha256')) {
     return
   }
 
@@ -1467,17 +1567,41 @@ async function installFromTarFile(
   archivePath: string,
   tarArgs: string[],
   tempDir: string,
-  miseBinPath: string
+  miseBinPath: string,
+  wantSha256?: string
 ): Promise<void> {
-  await exec.exec('tar', [...tarArgs, archivePath, '-C', tempDir])
+  // Neither tool prints anything: tar reads an archive that may not have been
+  // verified, and its output would reach the runner's command parser.
+  await runQuiet(quietExec, 'tar', [...tarArgs, archivePath, '-C', tempDir])
   const extractedMisePath = path.join(tempDir, 'mise', 'bin', 'mise')
-  await exec.exec('mv', [extractedMisePath, miseBinPath])
+  if (wantSha256) {
+    await verifyExtractedBinary(
+      extractedMisePath,
+      tempDir,
+      wantSha256,
+      sha256File
+    )
+  }
+  await runQuiet(quietExec, 'mv', [extractedMisePath, miseBinPath])
 }
 
-async function getInstalledMiseVersion(miseBinPath: string): Promise<string> {
-  const versionOutput = await exec.getExecOutput(miseBinPath, ['version'], {
-    silent: true
+const quietExec: QuietExec = (command, args, options) =>
+  exec.getExecOutput(command, args, {
+    silent: true,
+    ignoreReturnCode: true,
+    env: options?.env
   })
+
+async function getInstalledMiseVersion(miseBinPath: string): Promise<string> {
+  // @actions/exec splits the command on whitespace, so a path with a space
+  // has to be quoted.
+  const versionOutput = await exec.getExecOutput(
+    `"${miseBinPath}"`,
+    ['version'],
+    {
+      silent: true
+    }
+  )
   const version = versionOutput.stdout.trim().split(/\s+/)[0]
   if (!version) throw new Error('mise did not report a version')
   return cleanVersion(version)
