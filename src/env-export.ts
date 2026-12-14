@@ -154,8 +154,9 @@ async function readEnvJson(
 /**
  * Export mise's environment to later steps: variables through GITHUB_ENV and
  * mise's PATH entries through GITHUB_PATH. Every value mise marks as redacted
- * is masked before anything is written, and nothing is written unless all of
- * it can be.
+ * is masked before anything is written. The evaluations and the checks all
+ * happen before the first write, so a failure in them exports nothing. A
+ * failure while writing can leave the variables already appended.
  */
 export async function exportMiseEnvironment(
   options: EnvExportOptions
@@ -262,15 +263,21 @@ function matchReportedPaths(
 ): string[] {
   const { platform } = options
   const delimiter = platform === 'win32' ? ';' : ':'
+  const entries = computedPath.split(delimiter).filter(Boolean)
+  const exact = new Set(entries)
   const computed = new Map<string, string>()
-  for (const entry of computedPath.split(delimiter).filter(Boolean)) {
+  for (const entry of entries) {
     const key = normalizePathEntry(entry, platform)
     if (!computed.has(key)) computed.set(key, entry)
   }
   const additions: string[] = []
   let skipped = 0
   for (const line of reported) {
-    const entry = computed.get(normalizePathEntry(line, platform))
+    // Two spellings that normalize alike can be different directories, so a
+    // line that is itself in the PATH is exported as written.
+    const entry = exact.has(line)
+      ? line
+      : computed.get(normalizePathEntry(line, platform))
     if (entry === undefined) skipped++
     else additions.push(entry)
   }

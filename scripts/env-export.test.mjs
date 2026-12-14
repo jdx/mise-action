@@ -239,6 +239,17 @@ test('adds the computed entry for a reported line that normalizes to it', async 
   assert.deepEqual(result.paths, ['/mise/installs/node//bin'])
 })
 
+test('exports both spellings that normalize alike when both are computed', async () => {
+  const result = await run({
+    ...CURRENT,
+    'env --json': json({ PATH: '/work/bin:/work/link/../bin:/usr/bin:/bin' }),
+    'env --redacted --json': json({}),
+    'env --paths': '/work/bin\n/work/link/../bin\n'
+  })
+  assert.equal(result.error, undefined)
+  assert.deepEqual(result.paths, ['/work/link/../bin', '/work/bin'])
+})
+
 test('derives the entries when mise has no --paths', async () => {
   const result = await run({
     ...CURRENT,
