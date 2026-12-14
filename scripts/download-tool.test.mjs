@@ -244,7 +244,13 @@ test('only Location headers of followed redirects are collected', () => {
     '  HTTP/1.1 200 OK\r\n  Location: http://evil/x\r\n'
   assert.deepEqual(redirectLocations(chain), ['https://b/y'])
   assert.equal(leftHttps('https://a/x', redirectLocations(chain)), false)
-  for (const code of [301, 303, 307, 308]) {
+  // GNU wget follows a 300 that names a Location, so its plaintext target is refused.
+  const to300 =
+    '  HTTP/1.1 300 Multiple Choices\r\n  Location: http://other.example/body\r\n' +
+    '  HTTP/1.1 200 OK\r\n'
+  assert.deepEqual(redirectLocations(to300), ['http://other.example/body'])
+  assert.equal(leftHttps('https://a/x', redirectLocations(to300)), true)
+  for (const code of [300, 301, 303, 305, 307, 308]) {
     assert.deepEqual(
       redirectLocations(`HTTP/1.1 ${code} X\nLocation: /z\n`),
       ['/z']

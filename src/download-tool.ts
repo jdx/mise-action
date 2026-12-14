@@ -119,17 +119,20 @@ export function leftHttps(url: string, locations: string[]): boolean {
 
 /**
  * The `Location:` headers of the redirects wget followed, from its
- * `--server-response` output. A `Location:` on any other response (a 200, say)
- * is not followed and is ignored.
+ * `--server-response` output. Every 3xx but 304 counts: GNU wget also follows
+ * a 300 that names a `Location:`, and counting a status wget does not follow
+ * can only refuse a download, never accept one. A `Location:` on any other
+ * response (a 200, say) is not followed and is ignored.
  */
 export function redirectLocations(serverResponse: string): string[] {
-  const followed = new Set([301, 302, 303, 307, 308])
+  const followed = (code: number): boolean =>
+    code >= 300 && code < 400 && code !== 304
   const locations: string[] = []
   let following = false
   for (const line of serverResponse.split(/\r?\n/)) {
     const status = /^\s*HTTP\/\S+\s+(\d{3})/.exec(line)
     if (status) {
-      following = followed.has(Number(status[1]))
+      following = followed(Number(status[1]))
       continue
     }
     const location = /^\s*Location:\s*(\S+)/i.exec(line)
