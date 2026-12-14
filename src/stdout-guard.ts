@@ -61,7 +61,8 @@ export function heldTail(bytes: Uint8Array): number {
   while (
     n < 2 &&
     n < bytes.length &&
-    (bytes[bytes.length - 1 - n] === 0x23 || bytes[bytes.length - 1 - n] === 0x3a)
+    (bytes[bytes.length - 1 - n] === 0x23 ||
+      bytes[bytes.length - 1 - n] === 0x3a)
   ) {
     n++
   }
