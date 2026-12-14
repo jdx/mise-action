@@ -47,7 +47,7 @@ import {
   writeCachedShasums,
   writeFileReplacing
 } from './shasums-cache.js'
-import { setupGitHubToken, takeJobToken } from './github-token.js'
+import { setupGitHubToken, takeActionTokens } from './github-token.js'
 import * as packslip from 'packslip'
 import { tufCacheDirIn, verifyAgainstPackslip } from './packslip.js'
 import { moveFile, tempRoot } from './file-move.js'
@@ -70,7 +70,7 @@ import {
 } from './release-index.js'
 import { toolVersionOutputs } from './tool-versions.js'
 import { buildInstallCommand } from './install-args.js'
-import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
+import { exportMiseEnvironment } from './env-export.js'
 import { misePathDirs, withPathOutside } from './mise-path.js'
 import {
   checkRestoredBin,
@@ -255,202 +255,33 @@ function setupWings(): void {
 }
 
 async function exportMiseEnv(): Promise<void> {
-  core.startGroup('Exporting mise environment variables')
-
   const cwd = getCwd()
-
-  // Check if mise supports --redacted flags based on version input
-  const supportsRedacted = checkMiseSupportsRedacted()
-
-  if (supportsRedacted) {
-    try {
-      // First, get the redacted values to identify what needs masking
-      const redactedOutput = await exec.getExecOutput(
-        quotedMiseBin(),
-        ['env', '--redacted', '--json'],
-        { silent: true, cwd }
-      )
-      const redactedVars = JSON.parse(redactedOutput.stdout)
-
-      // Mask sensitive values in GitHub Actions
-      for (const [key, actualValue] of Object.entries(redactedVars)) {
-        core.setSecret(actualValue as string)
-        core.info(`Masked sensitive value for: ${key}`)
-      }
-
-      // Then get the actual values
-      const actualOutput = await exec.getExecOutput(
-        quotedMiseBin(),
-        ['env', '--json'],
-        { cwd }
-      )
-      const actualVars = JSON.parse(actualOutput.stdout)
-      const managedPaths = await getMiseManagedPaths(cwd)
-
-      // Export environment variables and add only mise's PATH changes through
-      // GITHUB_PATH. Exporting the complete computed PATH through GITHUB_ENV
-      // would snapshot the runner environment and interfere with other actions.
-      for (const [key, value] of Object.entries(actualVars)) {
-        if (typeof value !== 'string') continue
-
-        if (key.toUpperCase() === 'PATH') {
-          exportMisePath(value, managedPaths)
-        } else {
-          core.exportVariable(key, value)
-        }
-      }
-    } catch {
-      // Fall back to dotenv format if the redacted command fails
-      core.info('Falling back to dotenv format')
-      const output = await exec.getExecOutput(
-        quotedMiseBin(),
-        ['env', '--dotenv'],
-        { cwd }
-      )
-      exportMiseDotenv(output.stdout)
-      await exportMisePathFromJson(cwd)
-    }
-  } else {
-    // Fall back to the old --dotenv format for older versions
-    const output = await exec.getExecOutput(
-      quotedMiseBin(),
-      ['env', '--dotenv'],
-      { cwd }
-    )
-    exportMiseDotenv(output.stdout)
-    await exportMisePathFromJson(cwd)
-  }
-
-  core.endGroup()
-}
-
-function exportMiseDotenv(dotenv: string): void {
-  // PATH must flow through GITHUB_PATH so it composes with PATH changes from
-  // other actions and honors export_path. Keep using the dotenv output for
-  // older mise versions, but never persist its complete PATH snapshot.
-  const withoutPath = dotenv.replace(/^PATH=.*(?:\r?\n|$)/gim, '')
-  fs.appendFileSync(process.env.GITHUB_ENV!, withoutPath)
-}
-
-function normalizePathEntry(entry: string): string {
-  const normalized = path.normalize(entry)
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
-}
-
-function getMisePathAdditions(computedPath: string): string[] {
-  const currentEntries = (process.env.PATH || '')
-    .split(path.delimiter)
-    .filter(Boolean)
-  const computedEntries = computedPath.split(path.delimiter).filter(Boolean)
-  const normalizedCurrent = currentEntries.map(normalizePathEntry)
-  const normalizedComputed = computedEntries.map(normalizePathEntry)
-
-  // mise prepends its tool and [env] _.path entries to the existing PATH.
-  // Prefer the prefix before the unchanged current PATH so entries that mise
-  // intentionally promotes retain their position.
-  if (normalizedCurrent.length > 0) {
-    for (
-      let index = 0;
-      index <= normalizedComputed.length - normalizedCurrent.length;
-      index++
-    ) {
-      const currentPathStartsHere = normalizedCurrent.every(
-        (entry, offset) => normalizedComputed[index + offset] === entry
-      )
-      if (currentPathStartsHere) return computedEntries.slice(0, index)
-    }
-  }
-
-  // Fall back to a set difference if mise normalized the inherited PATH.
-  const currentSet = new Set(normalizedCurrent)
-  return computedEntries.filter(
-    entry => !currentSet.has(normalizePathEntry(entry))
+  await core.group('Exporting mise environment variables', () =>
+    exportMiseEnvironment({
+      runMise: async (args, env) => {
+        const { exitCode, stdout } = await exec.getExecOutput(
+          quotedMiseBin(),
+          args,
+          { cwd, env, silent: true, ignoreReturnCode: true }
+        )
+        return { exitCode, stdout }
+      },
+      setSecret: core.setSecret,
+      exportVariable: core.exportVariable,
+      addPath: core.addPath,
+      info: core.info,
+      warning: core.warning,
+      platform: process.platform,
+      env: process.env,
+      exportPath: core.getBooleanInput('export_path'),
+      persistGitHubToken: core.getInput('persist_github_token')
+    })
   )
-}
-
-/**
- * The PATH entries mise manages, as `mise env --paths` reports them. Older
- * mise versions reject the flag, so this returns undefined for them and the
- * caller derives the entries from the computed PATH instead.
- */
-async function getMiseManagedPaths(cwd: string): Promise<string[] | undefined> {
-  if (!core.getBooleanInput('export_path')) return undefined
-
-  const output = await exec.getExecOutput(quotedMiseBin(), ['env', '--paths'], {
-    cwd,
-    silent: true,
-    ignoreReturnCode: true
-  })
-  return parseManagedPaths(output.exitCode, output.stdout)
-}
-
-function exportMisePath(computedPath: string, managedPaths?: string[]): void {
-  if (!core.getBooleanInput('export_path')) return
-
-  const additions = selectPathAdditions(managedPaths, () =>
-    getMisePathAdditions(computedPath)
-  )
-  for (const entry of additions.slice().reverse()) {
-    core.info(`Adding ${entry} to PATH`)
-    core.addPath(entry)
-  }
-}
-
-async function exportMisePathFromJson(cwd: string): Promise<void> {
-  if (!core.getBooleanInput('export_path')) return
-
-  try {
-    const output = await exec.getExecOutput(
-      quotedMiseBin(),
-      ['env', '--json'],
-      { cwd, silent: true }
-    )
-    const vars = JSON.parse(output.stdout)
-    const pathEntry = Object.entries(vars).find(
-      ([key, value]) =>
-        key.toUpperCase() === 'PATH' && typeof value === 'string'
-    )
-    if (pathEntry) {
-      exportMisePath(pathEntry[1] as string, await getMiseManagedPaths(cwd))
-    }
-  } catch {
-    core.warning('Unable to export mise PATH entries from JSON output')
-  }
 }
 
 function cleanVersion(version: string) {
   // remove 'v' prefix if present
   return version.replace(/^v/, '')
-}
-
-function checkMiseSupportsRedacted(): boolean {
-  const version = core.getInput('version')
-
-  // If no version is specified, assume latest which supports redacted
-  if (!version) {
-    return true
-  }
-
-  const versionMatch = cleanVersion(version).match(/^(\d+)\.(\d+)\.(\d+)/)
-
-  if (!versionMatch) {
-    // If we can't parse the version, assume it supports redacted
-    return true
-  }
-
-  const [, year, month, patch] = versionMatch
-  const yearNum = parseInt(year, 10)
-  const monthNum = parseInt(month, 10)
-  const patchNum = parseInt(patch, 10)
-
-  // Check if version is >= 2025.8.17
-  if (yearNum > 2025) return true
-  if (yearNum === 2025) {
-    if (monthNum > 8) return true
-    if (monthNum === 8 && patchNum >= 17) return true
-  }
-
-  return false
 }
 
 /**
@@ -509,7 +340,7 @@ async function setEnvVars(): Promise<void> {
     core.exportVariable('MISE_DATA_DIR', dataDir)
   }
 
-  setupGitHubToken(jobToken)
+  setupGitHubToken(actionTokens)
 
   set('MISE_TRUSTED_CONFIG_PATHS', process.cwd())
   set('MISE_YES', '1')
@@ -2105,7 +1936,7 @@ async function saveTaskCache(): Promise<void> {
 const exitDeps = { setFailed: core.setFailed, exit: exitProcess }
 
 // Before anything can start a child process.
-const jobToken = takeJobToken()
+const actionTokens = takeActionTokens()
 
 if (core.getState('IS_POST')) {
   void exitWhenDone(post(), exitDeps)

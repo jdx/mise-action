@@ -169,6 +169,30 @@ The directory of the mise binary the action verified is added last, so `mise`
 in later steps is that binary rather than a `mise` in a tool directory or in
 the shims directory.
 
+Values mise marks as redacted (`redact = true` or `redactions`) are masked in
+the log before anything is exported. This needs mise 2025.8.18 or later; with
+an older mise the action exports the variables without masking them and says
+so in the log. The action does not print the output of `mise env`, only how
+many variables it masked and exported and the PATH entries it adds.
+
+The export fails the step, and exports nothing, when `mise env --json` or
+`mise env --redacted --json` fails or
+reports a variable name that cannot be written to `GITHUB_ENV` (empty, or
+containing a line break, NUL, `=` or `<<`), or when `export_path` is on and
+the computed `PATH` contains a line break or NUL. If `mise env --paths` fails
+(an older mise may not have it), the action derives the PATH additions from the
+computed `PATH` instead and still exports. A PATH entry that
+`mise env --paths` reports but that is not in the computed `PATH` is skipped
+with a warning. Outside Windows only `PATH` is treated as the path; `path` or
+`Path` in `[env]` is exported as an ordinary variable.
+
+The `mise env` calls for the export run without `MISE_GITHUB_TOKEN` and
+`MISE_GITHUB_ENTERPRISE_TOKEN` unless `persist_github_token` is `true`, so a
+value that refers to `$MISE_GITHUB_TOKEN` does not get the action's token. This
+does not mean it gets what a later step has: a later step can still have a
+token from the job's `env`, or the separate credential you set in
+`persist_github_token`, which the export evaluation never sees.
+
 ## Outputs
 
 - `cache-hit`: `true` if the mise cache was restored.

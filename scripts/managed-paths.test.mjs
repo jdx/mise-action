@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseManagedPaths, selectPathAdditions } from '../src/managed-paths.ts'
+import { parseManagedPaths, selectPathAdditions } from '../src/env-export.ts'
 
 test('reads one entry per line, tolerating CRLF and blank lines', () => {
   assert.deepEqual(

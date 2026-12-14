@@ -176,7 +176,7 @@ inputs:
     default: "true"
     description: If true (default), fetch the mise binary from GitHub, falling back to mise.jdx.dev when the latest version is requested and the GitHub download fails. If false and using the latest version, fetch from mise.jdx.dev first and fall back to GitHub. A pinned version is only ever fetched from GitHub. Downloads are verified against the signed checksums either way.
   env:
-    description: Automatically load mise environment variables for subsequent steps.
+    description: Automatically load mise environment variables for subsequent steps. Values mise marks as redacted are masked (needs mise 2025.8.18 or later).
     required: false
     default: "true"
   export_path:
