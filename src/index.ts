@@ -17,14 +17,17 @@ import {
   downloadError,
   failedStatus,
   hostOf,
+  isNotFoundError,
   parseCurlTrailer,
   redirectedHost,
   retryDownload
 } from './download-retry.js'
 import {
   readCachedShasums,
+  readRegularFile,
   shasumsPaths,
-  writeCachedShasums
+  writeCachedShasums,
+  writeFileReplacing
 } from './shasums-cache.js'
 import { setupGitHubToken, takeJobToken } from './github-token.js'
 import * as packslip from 'packslip'
@@ -35,7 +38,18 @@ import { selectMiseRelease } from './release-index.js'
 import { toolVersionOutputs } from './tool-versions.js'
 import { buildInstallCommand } from './install-args.js'
 import { parseManagedPaths, selectPathAdditions } from './managed-paths.js'
-import { misePathDirs } from './mise-path.js'
+import { misePathDirs, withPathOutside } from './mise-path.js'
+import {
+  checkRestoredBin,
+  checkRestoredDir,
+  describeVerifiedFile,
+  fileUnchanged,
+  MAX_VERSION_RECORD_BYTES,
+  sha256RegularFile,
+  snapshotDir,
+  type VerifiedFile
+} from './restored-bin.js'
+import { exitWhenDone } from './exit-when-done.js'
 import { maySaveTaskCache, taskCacheDir, taskCacheKeys } from './task-cache.js'
 import { workspaceDataDir } from './data-dir.js'
 import { isOlderThan, parseMinVersion } from './min-version.js'
@@ -69,7 +83,7 @@ async function run(): Promise<void> {
 
     let cacheKey: string | undefined
     if (core.getBooleanInput('cache')) {
-      cacheKey = await restoreMiseCache()
+      cacheKey = await withActionPath(() => restoreMiseCache())
     } else {
       core.setOutput('cache-hit', false)
     }
@@ -98,23 +112,27 @@ async function run(): Promise<void> {
     const autoUpdate = core.getBooleanInput('auto_update')
     const minVersion = parseMinVersion(core.getInput('min_version'))
     const fetchFromGitHub = core.getBooleanInput('fetch_from_github')
-    await setupMise(
-      version,
-      fetchFromGitHub,
-      minimumReleaseAge,
-      autoUpdate,
-      minVersion
+    await withActionPath(() =>
+      setupMise(
+        version,
+        fetchFromGitHub,
+        minimumReleaseAge,
+        autoUpdate,
+        minVersion
+      )
     )
     await setEnvVars()
+    // Export PATH only for a mise that runs.
+    await testMise()
     addMiseToPath()
     if (core.getBooleanInput('reshim')) {
       await miseReshim()
     }
-    await testMise()
     await miseInstallPlugins()
     // Before install, since bootstrap can run tasks that read the cache.
     if (core.getBooleanInput('cache') && core.getBooleanInput('cache_tasks')) {
-      await restoreTaskCache()
+      await withActionPath(() => restoreTaskCache())
+      await checkMiseUnchangedBy('the task cache restore')
     }
     if (core.getBooleanInput('install')) {
       if (core.getBooleanInput('bootstrap')) {
@@ -128,7 +146,7 @@ async function run(): Promise<void> {
           // monorepo sub-project or task-level tools) are included.
           core.saveState('SAVE_CACHE_KEY', cacheKey)
         } else {
-          await saveCache(cacheKey)
+          await withActionPath(() => saveCache(cacheKey))
         }
       }
     }
@@ -137,6 +155,13 @@ async function run(): Promise<void> {
     const loadEnv = core.getBooleanInput('env')
     if (loadEnv) {
       await exportMiseEnv()
+      if (core.getBooleanInput('export_path')) {
+        // Each exported entry is prepended, so put the verified mise back in
+        // front of the tool directories mise added.
+        const binDir = path.dirname(miseBin())
+        core.info(`Adding ${binDir} to PATH`)
+        core.addPath(binDir)
+      }
     }
   } catch (err) {
     if (err instanceof Error) core.setFailed(err.message)
@@ -464,6 +489,37 @@ function addMiseToPath(): void {
   }
 }
 
+/**
+ * Run `fn` with the mise data directory left out of PATH. Its `bin` and
+ * `shims` may come from the cache, and `addMiseToPath` puts them on this
+ * process's PATH too, so the programs the action and `@actions/cache` start by
+ * name (tar, zstd, curl, wget, ldd, ...) must not be looked up there. mise
+ * itself still gets the full PATH when the action runs it.
+ */
+function withActionPath<T>(fn: () => Promise<T>): Promise<T> {
+  const dir = miseDir()
+  const dirs = [dir]
+  try {
+    dirs.push(fs.realpathSync(dir))
+  } catch {
+    // Not there yet.
+  }
+  return withPathOutside(dirs, fn)
+}
+
+/**
+ * Fail when something restored after `setupMise` verified mise replaced or
+ * changed the binary. The task cache is extracted with absolute paths, so its
+ * archive can write over `bin/mise`.
+ */
+async function checkMiseUnchangedBy(what: string): Promise<void> {
+  if (!verifiedMise) return
+  if (await fileUnchanged(miseBin(), verifiedMise)) return
+  throw new Error(
+    `${what} changed the verified mise binary at ${miseBin()}. Delete the mise task cache entries for this repository and rerun.`
+  )
+}
+
 /** Run a cache call, retrying while GitHub throttles it (see cache-retry.ts). */
 function cacheRetryBudgetMs(kind: 'restore' | 'save'): number {
   const input = `cache_${kind}_retry_budget`
@@ -495,9 +551,13 @@ async function restoreMiseCache(): Promise<string | undefined> {
   core.saveState('PRIMARY_KEY', primaryKey)
   core.saveState('MISE_DIR', cachePath)
 
-  const cacheKey = await retryCache('restore', () =>
+  const before = snapshotDir(cachePath)
+  let cacheKey = await retryCache('restore', () =>
     cache.restoreCache([cachePath], primaryKey)
   )
+  if (cacheKey && !checkRestoredDir(cachePath, before, core.warning)) {
+    cacheKey = undefined
+  }
   core.setOutput('cache-hit', Boolean(cacheKey))
 
   if (!cacheKey) {
@@ -555,6 +615,7 @@ async function setupMise(
     return latest
   }
   const versionFile = path.join(miseBinDir, 'mise-version')
+  checkRestoredBin(miseBinDir, process.platform, core.warning)
   // Read before a binary-cache restore can overwrite the record.
   const originalRecordedVersion = readRecordedMiseVersion(versionFile)
   let resolvedVersion = cleanVersion(version)
@@ -668,7 +729,7 @@ async function setupMise(
                 `Could not update mise because ${miseBinPath} is in use (${errorMessage(rmErr)}); continuing with the verified existing mise@${recorded}`
               )
               resolvedVersion = recorded
-              await fs.promises.writeFile(versionFile, recorded)
+              writeFileReplacing(versionFile, recorded)
               existingInUse = true
             } catch (verifyErr) {
               if (!(verifyErr instanceof MiseIntegrityMismatchError)) {
@@ -808,7 +869,7 @@ async function setupMise(
   }
   await ensureWindowsMiseShim(miseBinPath, miseShimPath, installedVersion)
   if (needsInstall) {
-    await fs.promises.writeFile(versionFile, installedVersion)
+    writeFileReplacing(versionFile, installedVersion)
     // Releases checked against a packslip never fetch the signed checksums, so
     // save them now: the cache saved after this run is what later runs verify
     // the binary from.
@@ -845,7 +906,11 @@ async function setupMise(
   }
 
   verifiedMiseBinPath = path.resolve(miseBinPath)
+  verifiedMise = await describeVerifiedFile(verifiedMiseBinPath)
 }
+
+/** The binary `setupMise` verified, to notice a later change. */
+let verifiedMise: VerifiedFile | undefined
 
 /**
  * The mise binary `setupMise` installed or verified. Every call the action
@@ -875,18 +940,19 @@ function isFileInUseError(err: unknown): boolean {
 }
 
 function readRecordedMiseVersion(versionFile: string): string | undefined {
-  try {
-    const recorded = cleanVersion(fs.readFileSync(versionFile, 'utf8').trim())
-    return /^[0-9A-Za-z][0-9A-Za-z._+-]*$/.test(recorded) ? recorded : undefined
-  } catch {
-    return undefined
-  }
+  // Never follows a link or opens anything but a small regular file.
+  const text = readRegularFile(versionFile, MAX_VERSION_RECORD_BYTES)
+  if (text === undefined) return undefined
+  const recorded = cleanVersion(text.trim())
+  return /^[0-9A-Za-z][0-9A-Za-z._+-]*$/.test(recorded) ? recorded : undefined
 }
 
 async function restoreMiseBinCache(
   key: string,
   paths: string[]
 ): Promise<void> {
+  const dir = miseDir()
+  const before = snapshotDir(dir)
   try {
     if (await retryCache('restore', () => cache.restoreCache(paths, key))) {
       core.info(`mise binary restored from key: ${key}`)
@@ -894,6 +960,9 @@ async function restoreMiseBinCache(
   } catch (err) {
     core.warning(`Failed to restore mise binary cache: ${errorMessage(err)}`)
   }
+  // The restored files are untrusted like the main cache's.
+  checkRestoredDir(dir, before, core.warning)
+  checkRestoredBin(path.join(dir, 'bin'), process.platform, core.warning)
 }
 
 async function saveMiseBinCache(key: string, paths: string[]): Promise<void> {
@@ -1134,7 +1203,7 @@ async function downloadRawText(url: string): Promise<string> {
 function moveIntoPlace(src: string, dest: string): Promise<void> {
   return moveFile(src, dest, {
     mv: (s, d) => io.mv(s, d),
-    copyFile: (s, d) => fs.promises.copyFile(s, d),
+    copyFile: (s, d, mode) => fs.promises.copyFile(s, d, mode),
     unlink: p => fs.promises.unlink(p)
   })
 }
@@ -1214,7 +1283,15 @@ async function verifyExistingMiseAsset(
   version: string,
   assetName: string
 ): Promise<void> {
-  const got = await sha256File(filePath)
+  let got: string
+  try {
+    got = await sha256File(filePath)
+  } catch (err) {
+    // Unreadable (no read permission, not a regular file): replace it.
+    throw new MiseIntegrityMismatchError(
+      `Could not read existing mise: ${errorMessage(err)}`
+    )
+  }
   const explicitChecksum = core.getInput('sha256')
   if (explicitChecksum) {
     if (got !== explicitChecksum) {
@@ -1222,12 +1299,23 @@ async function verifyExistingMiseAsset(
         `SHA256 mismatch: expected ${explicitChecksum}, got ${got} for ${filePath}`
       )
     }
+    await makeExecutable(filePath)
     await verifyExistingMiseVersion(filePath, version)
     core.info(`Verified existing mise against configured SHA256`)
     return
   }
 
-  const shasums = await verifiedMiseShasums(version)
+  let shasums: string | undefined
+  try {
+    shasums = await verifiedMiseShasums(version)
+  } catch (err) {
+    // A release that was never published cannot vouch for the cached binary;
+    // replace it rather than fail every run that restores this cache.
+    if (!isNotFoundError(err)) throw err
+    throw new MiseIntegrityMismatchError(
+      `No signed checksums for mise ${version}: ${errorMessage(err)}`
+    )
+  }
   if (!shasums) {
     throw new MiseIntegrityMismatchError(
       `Cannot verify existing mise ${version} without signed checksums`
@@ -1246,7 +1334,13 @@ async function verifyExistingMiseAsset(
       `SHA256 mismatch: expected ${want}, got ${got} for ${assetName}`
     )
   }
+  await makeExecutable(filePath)
   core.info(`Verified existing ${assetName} against signed checksums`)
+}
+
+/** A cache can restore the verified binary without its execute bit. */
+async function makeExecutable(filePath: string): Promise<void> {
+  if (process.platform !== 'win32') await fs.promises.chmod(filePath, 0o755)
 }
 
 async function verifyExistingMiseVersion(
@@ -1314,7 +1408,8 @@ function checksumForAsset(shasums: string, assetName: string): string {
 }
 
 function verifyMinisign(data: string, minisig: string): void {
-  const lines = minisig.trimEnd().split(/\r?\n/)
+  // Only the first four lines matter; don't split a huge file into all of them.
+  const lines = minisig.trimEnd().split(/\r?\n/, 4)
   if (lines.length < 4) {
     throw new Error('Invalid minisign signature')
   }
@@ -1371,10 +1466,9 @@ function miseReleasePredatesMinisign(version: string): boolean {
   return patch < MISE_MINISIGN_STARTED_AT.patch
 }
 
+/** Hash of a regular file; a link or anything else is an error. */
 async function sha256File(filePath: string): Promise<string> {
-  const hash = crypto.createHash('sha256')
-  const fileBuffer = await fs.promises.readFile(filePath)
-  return hash.update(fileBuffer).digest('hex')
+  return sha256RegularFile(filePath)
 }
 
 async function installFromTarFile(
@@ -1683,14 +1777,14 @@ async function post(): Promise<void> {
   const cacheKey = core.getState('SAVE_CACHE_KEY')
   if (cacheKey) {
     try {
-      await saveCache(cacheKey)
+      await withActionPath(() => saveCache(cacheKey))
     } catch (err) {
       // The job's work is done; a failed cache save should not fail it.
       core.warning(`Failed to save mise cache: ${errorMessage(err)}`)
     }
   }
   try {
-    await saveTaskCache()
+    await withActionPath(() => saveTaskCache())
   } catch (err) {
     core.warning(`Failed to save mise task cache: ${errorMessage(err)}`)
   }
@@ -1779,37 +1873,19 @@ async function saveTaskCache(): Promise<void> {
   })
 }
 
-/**
- * End the process once `work` settles instead of waiting for the event loop to
- * drain. `@actions/cache` leaves a segment timer armed after a failed download
- * (actions/toolkit#2470), which would keep the step open for ten minutes.
- * `process.exit()` keeps the exit code `core.setFailed` set. Queued output is
- * flushed first, but only for a bounded time, so the leaked timer can't hold
- * the step open through a stream that never drains.
- */
-async function exitWhenDone(work: Promise<void>): Promise<void> {
-  try {
-    await work
-  } catch (err) {
-    core.setFailed(errorMessage(err))
-  }
-  const flush = (stream: NodeJS.WriteStream): Promise<void> =>
-    new Promise(resolve => stream.write('', () => resolve()))
-  await Promise.race([
-    Promise.all([flush(process.stdout), flush(process.stderr)]),
-    new Promise(resolve => setTimeout(resolve, 5000))
-  ])
-  process.exit()
+const exitDeps = {
+  setFailed: core.setFailed,
+  exit: (code?: number) => process.exit(code)
 }
 
 // Before anything can start a child process.
 const jobToken = takeJobToken()
 
 if (core.getState('IS_POST')) {
-  void exitWhenDone(post())
+  void exitWhenDone(post(), exitDeps)
 } else {
   core.saveState('IS_POST', 'true')
-  void exitWhenDone(run())
+  void exitWhenDone(run(), exitDeps)
 }
 
 function getCwd(): string {
