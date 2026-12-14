@@ -1,7 +1,23 @@
 # Changelog
 
 ---
-## [5.6.1](https://github.com/jdx/mise-action/compare/v5.6.0..v5.6.1) - 2026-12-13
+## [5.6.2](https://github.com/jdx/mise-action/compare/v5.6.1..v5.6.2) - 2026-12-14
+
+### 🐛 Bug Fixes
+
+- stop the unsigned release index from choosing an unverified or outdated mise (#776) by [@jdx](https://github.com/jdx) in [#776](https://github.com/jdx/mise-action/pull/776)
+- check the restored mise bin directory before trusting it (#781) by [@jdx](https://github.com/jdx) in [#781](https://github.com/jdx/mise-action/pull/781)
+- verify the mise binary before installing it when sha256 is set (#777) by [@jdx](https://github.com/jdx) in [#777](https://github.com/jdx/mise-action/pull/777)
+- limit the size and duration of curl and wget downloads (#780) by [@jdx](https://github.com/jdx) in [#780](https://github.com/jdx/mise-action/pull/780)
+- verify packslips with an empty TUF cache and skip unsafe task cache paths (#778) by [@jdx](https://github.com/jdx) in [#778](https://github.com/jdx/mise-action/pull/778)
+- mask and validate the exported mise environment before writing it (#779) by [@jdx](https://github.com/jdx) in [#779](https://github.com/jdx/mise-action/pull/779)
+
+### ⚙️ Miscellaneous Tasks
+
+- look the mise_env cache up again when the first restore misses (#782) by [@jdx](https://github.com/jdx) in [#782](https://github.com/jdx/mise-action/pull/782)
+
+---
+## [5.6.1](https://github.com/jdx/mise-action/compare/v5.6.0..v5.6.1) - 2026-12-14
 
 ### 🐛 Bug Fixes
 
