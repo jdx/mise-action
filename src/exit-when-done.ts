@@ -1,6 +1,16 @@
 export const STALLED_MESSAGE =
   'mise-action stopped before it finished: a request never completed (for example a cache download that was cut off), so mise was not fully set up. Rerun the job.'
 
+/**
+ * `process.exit` that keeps the exit code `setFailed` set. Passing `undefined`
+ * to `process.exit` counts as passing a code and resets `process.exitCode`,
+ * which would turn a failed step into a passing one.
+ */
+export function exitProcess(code?: number): never {
+  if (code === undefined) process.exit()
+  process.exit(code)
+}
+
 export interface ExitDeps {
   setFailed: (message: string) => void
   exit: (code?: number) => void

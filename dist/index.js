@@ -142337,6 +142337,16 @@ function checkRestoredDir(dir, before, warn = () => { }) {
 
 const STALLED_MESSAGE = 'mise-action stopped before it finished: a request never completed (for example a cache download that was cut off), so mise was not fully set up. Rerun the job.';
 /**
+ * `process.exit` that keeps the exit code `setFailed` set. Passing `undefined`
+ * to `process.exit` counts as passing a code and resets `process.exitCode`,
+ * which would turn a failed step into a passing one.
+ */
+function exitProcess(code) {
+    if (code === undefined)
+        process.exit();
+    process.exit(code);
+}
+/**
  * End the process once `work` settles instead of waiting for the event loop to
  * drain. `@actions/cache` leaves a segment timer armed after a failed download
  * (actions/toolkit#2470), which would keep the step open for ten minutes.
@@ -143922,10 +143932,7 @@ async function saveTaskCache() {
             info(`Task cache saved from ${dir} with key: ${key}`);
     });
 }
-const exitDeps = {
-    setFailed: setFailed,
-    exit: (code) => process.exit(code)
-};
+const exitDeps = { setFailed: setFailed, exit: exitProcess };
 // Before anything can start a child process.
 const jobToken = takeJobToken();
 if (getState('IS_POST')) {

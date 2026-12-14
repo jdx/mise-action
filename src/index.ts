@@ -49,7 +49,7 @@ import {
   snapshotDir,
   type VerifiedFile
 } from './restored-bin.js'
-import { exitWhenDone } from './exit-when-done.js'
+import { exitProcess, exitWhenDone } from './exit-when-done.js'
 import { maySaveTaskCache, taskCacheDir, taskCacheKeys } from './task-cache.js'
 import { workspaceDataDir } from './data-dir.js'
 import { isOlderThan, parseMinVersion } from './min-version.js'
@@ -1873,10 +1873,7 @@ async function saveTaskCache(): Promise<void> {
   })
 }
 
-const exitDeps = {
-  setFailed: core.setFailed,
-  exit: (code?: number) => process.exit(code)
-}
+const exitDeps = { setFailed: core.setFailed, exit: exitProcess }
 
 // Before anything can start a child process.
 const jobToken = takeJobToken()
