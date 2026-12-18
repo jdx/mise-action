@@ -15,5 +15,5 @@ communique = { version = 'latest', minimum_release_age = '0s' }
 # hk.pkl loads its schema from the hk binary (hk:/Config.pkl); the tools float and are resolved by mise.lock.
 hk = { version = 'latest', minimum_release_age = '0s' }
 pkl = 'latest'
-jactionlint = 'latest'
+arbitre = 'latest'
 oxfmt = 'latest'

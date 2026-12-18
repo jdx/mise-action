@@ -824,10 +824,10 @@ jobs:
         with:
           cache: false
           minimum_release_age: 0s
-      # Online checks run in CI only; locally: JACTIONLINT_ONLINE=1 hk check --all
+      # Online checks run in CI only; locally: ARBITRE_ONLINE=1 hk check --all
       - run: mise x hk -- hk check --all
         env:
-          JACTIONLINT_ONLINE: 1
+          ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
 
   final:

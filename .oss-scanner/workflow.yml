@@ -1,5 +1,5 @@
-# Runs this action inside the OSS Scanner image with jactionlint's local runner
-# (`jactionlint run`, https://jactionlint.jdx.dev/run), so the audit can exercise action.yml the way a
+# Runs this action inside the OSS Scanner image with arbitre's local runner
+# (`arbitre run`, https://arbitre.jdx.dev/run), so the audit can exercise action.yml the way a
 # workflow does: inputs, the main and post steps, GITHUB_ENV and GITHUB_PATH, and the Actions cache.
 # Start it with .oss-scanner/run-action.sh, which passes the version and SHA-256 of the mise binary
 # installed in the image, so the action verifies it without the network.
@@ -28,13 +28,13 @@ jobs:
     env:
       MISE_DATA_DIR: /opt/mise
       MISE_CACHE_DIR: /opt/mise/cache
-      # The runner's copy of the checkout sits under /src/.jactionlint, so stop mise from walking up
+      # The runner's copy of the checkout sits under /src/.arbitre, so stop mise from walking up
       # into /src, which the sandbox does not let a step read. mise does not read the ceiling
-      # directory itself, so it can't be the copy. jactionlint sets this itself from
-      # jdx/jactionlint#370 on; it stays here for the jactionlint version in mise.lock.
+      # directory itself, so it can't be the copy. arbitre sets this itself from
+      # jdx/arbitre#370 on; it stays here for the arbitre version in mise.lock.
       MISE_CEILING_PATHS: ${{ inputs.ceiling }}
     steps:
-      # jactionlint's runner already works in a copy of the checkout, so this step does nothing there.
+      # arbitre's runner already works in a copy of the checkout, so this step does nothing there.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
