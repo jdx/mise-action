@@ -54,7 +54,7 @@ import https$1 from 'node:https';
 import require$$0$e from 'tty';
 import * as fs$1 from 'node:fs';
 import fs__default, { createReadStream } from 'node:fs';
-import require$$1$7, { spawn } from 'node:child_process';
+import require$$0$i, { spawn } from 'node:child_process';
 import * as path$3 from 'node:path';
 import path__default from 'node:path';
 import require$$1$6 from 'http2';
@@ -9164,9 +9164,31 @@ function requireClientH1 () {
 	  finish () {
 	    assert(currentParser === null);
 	    assert(this.ptr != null);
-	    assert(!this.paused);
 
 	    const { llhttp } = this;
+
+	    // The peer closed the connection. If the body parser was paused by
+	    // backpressure we must finish parsing before signalling EOF, otherwise
+	    // llhttp_finish() would crash (it used to assert !paused) or report a
+	    // half-parsed message. Backpressure is advisory here: onData keeps buffering
+	    // delivered bytes into the response stream, so resume across pauses and
+	    // drain whatever is still buffered on the socket. A Content-Length/chunked
+	    // body reaches on_message_complete during execute(); an EOF-delimited body
+	    // stays paused (its length is unknown) and is completed by llhttp_finish().
+	    if (this.paused) {
+	      let data;
+	      do {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	        data = this.socket.read() || EMPTY_BUF;
+	        this.execute(data);
+	      } while (this.paused && data.length > 0)
+
+	      if (this.paused) {
+	        llhttp.llhttp_resume(this.ptr);
+	        this.paused = false;
+	      }
+	    }
 
 	    let ret;
 
@@ -11298,8 +11320,17 @@ function requireRedirectHandler () {
 	    // Remove headers referring to the original URL.
 	    // By default it is Host only, unless it's a 303 (see below), which removes also all Content-* headers.
 	    // https://tools.ietf.org/html/rfc7231#section-6.4
-	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, this.opts.origin !== origin);
+	    // this.opts.origin may be a URL object or a non-canonical string, while
+	    // origin is always URL.origin, so compare normalized origins.
+	    const crossOrigin = !this.opts.origin || new URL(this.opts.origin).origin !== origin;
+	    this.opts.headers = cleanRequestHeaders(this.opts.headers, statusCode === 303, crossOrigin);
 	    this.opts.path = path;
+	    if (crossOrigin && this.opts.servername != null) {
+	      // A TLS servername chosen for the original host must not be used to
+	      // verify the certificate of another origin. Let the next request derive
+	      // it from the new host instead.
+	      this.opts.servername = null;
+	    }
 	    this.opts.origin = origin;
 	    this.opts.maxRedirections = 0;
 	    this.opts.query = null;
@@ -13018,7 +13049,10 @@ function requireProxyAgent () {
 	      : [];
 	    this[kRequestTls] = opts.requestTls;
 	    this[kProxyTls] = opts.proxyTls;
-	    this[kProxyHeaders] = opts.headers || {};
+	    // Copy the caller's headers: proxy-authorization is added below, and it
+	    // must not leak into an object the caller shares with other agents (such
+	    // as the HTTP and HTTPS proxies of an EnvHttpProxyAgent) or requests.
+	    this[kProxyHeaders] = { ...opts.headers };
 	    this[kTunnelProxy] = proxyTunnel;
 
 	    if (opts.auth && opts.token) {
@@ -13216,18 +13250,36 @@ function requireEnvHttpProxyAgent () {
 
 	    const { httpProxy, httpsProxy, noProxy, ...agentOpts } = opts;
 
-	    this[kNoProxyAgent] = new Agent(agentOpts);
+	    // The environment picks the route (direct, NO_PROXY or proxied), so the
+	    // TLS options for the target must apply on every route, merged the same
+	    // way: field by field, `connect` over `requestTls` over `tls`. The direct
+	    // Agent reads them from `connect` and `tls`, a ProxyAgent from
+	    // `requestTls`. A `connect` function is a custom connector: it is used
+	    // as-is on direct routes and cannot be applied to the target of a proxy.
+	    const { connect, tls, requestTls } = agentOpts;
+	    const connectOpts = typeof connect === 'function' ? undefined : connect;
+	    const tlsOpts = typeof tls === 'object' ? tls : undefined;
+
+	    this[kNoProxyAgent] = new Agent(
+	      requestTls && typeof connect !== 'function'
+	        ? { ...agentOpts, connect: { ...requestTls, ...connect } }
+	        : agentOpts
+	    );
+
+	    const proxyOpts = connectOpts || tlsOpts
+	      ? { ...agentOpts, requestTls: { ...tlsOpts, ...requestTls, ...connectOpts } }
+	      : agentOpts;
 
 	    const HTTP_PROXY = httpProxy ?? process.env.http_proxy ?? process.env.HTTP_PROXY;
 	    if (HTTP_PROXY) {
-	      this[kHttpProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTP_PROXY });
+	      this[kHttpProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTP_PROXY });
 	    } else {
 	      this[kHttpProxyAgent] = this[kNoProxyAgent];
 	    }
 
 	    const HTTPS_PROXY = httpsProxy ?? process.env.https_proxy ?? process.env.HTTPS_PROXY;
 	    if (HTTPS_PROXY) {
-	      this[kHttpsProxyAgent] = new ProxyAgent({ ...agentOpts, uri: HTTPS_PROXY });
+	      this[kHttpsProxyAgent] = new ProxyAgent({ ...proxyOpts, uri: HTTPS_PROXY });
 	    } else {
 	      this[kHttpsProxyAgent] = this[kHttpProxyAgent];
 	    }
@@ -14682,6 +14734,9 @@ function requireApiStream () {
 	    this.body = body;
 	    this.onInfo = onInfo || null;
 	    this.throwOnError = throwOnError || false;
+	    // Set once the factory's writable is tracked: from then on its lifecycle
+	    // owns the callback, which must not be invoked from onError.
+	    this.responseStarted = false;
 
 	    if (util.isStream(body)) {
 	      body.on('error', (err) => {
@@ -14760,12 +14815,16 @@ function requireApiStream () {
 	        }
 
 	        this.callback = null;
-	        this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        if (callback) {
+	          this.runInAsyncScope(callback, null, err || null, { opaque, trailers });
+	        }
 
 	        if (err) {
 	          abort();
 	        }
 	      });
+
+	      this.responseStarted = true;
 	    }
 
 	    res.on('drain', resume);
@@ -14809,7 +14868,7 @@ function requireApiStream () {
 	    if (res) {
 	      this.res = null;
 	      util.destroy(res, err);
-	    } else if (callback) {
+	    } else if (callback && !this.responseStarted) {
 	      this.callback = null;
 	      queueMicrotask(() => {
 	        this.runInAsyncScope(callback, null, err, { opaque });
@@ -16413,6 +16472,9 @@ function requireGlobal () {
 	const { InvalidArgumentError } = requireErrors$3();
 	const Agent = requireAgent();
 
+	// Fallback storage for when globalThis is not extensible (e.g. frozen)
+	let fallbackDispatcher;
+
 	if (getGlobalDispatcher() === undefined) {
 	  setGlobalDispatcher(new Agent());
 	}
@@ -16421,16 +16483,27 @@ function requireGlobal () {
 	  if (!agent || typeof agent.dispatch !== 'function') {
 	    throw new InvalidArgumentError('Argument agent must implement Agent')
 	  }
-	  Object.defineProperty(globalThis, globalDispatcher, {
-	    value: agent,
-	    writable: true,
-	    enumerable: false,
-	    configurable: false
-	  });
+
+	  try {
+	    Object.defineProperty(globalThis, globalDispatcher, {
+	      value: agent,
+	      writable: true,
+	      enumerable: false,
+	      configurable: false
+	    });
+	  } catch (err) {
+	    // globalThis is not extensible (e.g. Object.freeze(globalThis))
+	    // Use fallback storage instead
+	    if (err instanceof TypeError) {
+	      fallbackDispatcher = agent;
+	      return
+	    }
+	    throw err
+	  }
 	}
 
 	function getGlobalDispatcher () {
-	  return globalThis[globalDispatcher]
+	  return globalThis[globalDispatcher] ?? fallbackDispatcher
 	}
 
 	global$1 = {
@@ -25253,7 +25326,7 @@ function requireUtil$4 () {
 
 	const { kReadyState, kController, kResponse, kBinaryType, kWebSocketURL } = requireSymbols();
 	const { states, opcodes } = requireConstants$5();
-	const { ErrorEvent, createFastMessageEvent } = requireEvents();
+	const { ErrorEvent, CloseEvent, createFastMessageEvent } = requireEvents();
 	const { isUtf8 } = require$$0$7;
 	const { collectASequenceOfCodePointsFast, removeHTTPWhitespace } = requireDataUrl();
 
@@ -25453,11 +25526,26 @@ function requireUtil$4 () {
 	    response.socket.destroy();
 	  }
 
+	  // A connection that was never established has no socket close listener,
+	  // so the connection is closed here instead of in onSocketClose.
+	  const wasConnecting = isConnecting(ws);
+
+	  if (wasConnecting) {
+	    ws[kReadyState] = states.CLOSED;
+	  }
+
 	  if (reason) {
 	    // TODO: process.nextTick
 	    fireEvent('error', ws, (type, init) => new ErrorEvent(type, init), {
 	      error: new Error(reason),
 	      message: reason
+	    });
+	  }
+
+	  if (wasConnecting) {
+	    fireEvent('close', ws, (type, init) => new CloseEvent(type, init), {
+	      wasClean: false,
+	      code: 1006
 	    });
 	  }
 	}
@@ -25693,7 +25781,7 @@ function requireConnection () {
 	  kReceivedClose,
 	  kResponse
 	} = requireSymbols();
-	const { fireEvent, failWebsocketConnection, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$4();
+	const { fireEvent, failWebsocketConnection, isConnecting, isClosing, isClosed, isEstablished, parseExtensions } = requireUtil$4();
 	const { channels } = requireDiagnostics();
 	const { CloseEvent } = requireEvents();
 	const { makeRequest } = requireRequest$1();
@@ -25792,7 +25880,10 @@ function requireConnection () {
 	      // 1. If response is a network error or its status is not 101,
 	      //    fail the WebSocket connection.
 	      if (response.type === 'error' || response.status !== 101) {
-	        failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        // close() aborts the fetch after it has already failed the connection.
+	        if (isConnecting(ws)) {
+	          failWebsocketConnection(ws, 'Received network error or non-101 status code.');
+	        }
 	        return
 	      }
 
@@ -30998,16 +31089,18 @@ const range$2 = (a, b, str) => {
     return result;
 };
 
-const escSlash = '\0SLASH' + Math.random().toFixed(16) + '\0';
-const escOpen = '\0OPEN' + Math.random().toFixed(16) + '\0';
-const escClose = '\0CLOSE' + Math.random().toFixed(16) + '\0';
-const escComma = '\0COMMA' + Math.random().toFixed(16) + '\0';
-const escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\0';
+const escSlash = '\0SLASH' + Math.random().toFixed(16) + '\x01';
+const escOpen = '\0OPEN' + Math.random().toFixed(16) + '\x01';
+const escClose = '\0CLOSE' + Math.random().toFixed(16) + '\x01';
+const escComma = '\0COMMA' + Math.random().toFixed(16) + '\x01';
+const escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\x01';
+const escRewrittenClose = '\0RCLOS' + Math.random().toFixed(16) + '\x01';
 const escSlashPattern = new RegExp(escSlash, 'g');
 const escOpenPattern = new RegExp(escOpen, 'g');
 const escClosePattern = new RegExp(escClose, 'g');
 const escCommaPattern = new RegExp(escComma, 'g');
 const escPeriodPattern = new RegExp(escPeriod, 'g');
+const escRewrittenClosePattern = new RegExp(escRewrittenClose, 'g');
 const slashPattern = /\\\\/g;
 const openPattern = /\\{/g;
 const closePattern = /\\}/g;
@@ -31082,6 +31175,7 @@ function unescapeBraces(str) {
         .replace(escSlashPattern, '\\')
         .replace(escOpenPattern, '{')
         .replace(escClosePattern, '}')
+        .replace(escRewrittenClosePattern, '}')
         .replace(escCommaPattern, ',')
         .replace(escPeriodPattern, '.');
 }
@@ -31090,6 +31184,16 @@ function pushAll(target, items) {
     for (let i = 0; i < items.length; i++) {
         target.push(items[i]);
     }
+}
+// The length `str` will have once unescaped, which is what `maxLength` bounds.
+// Each sentinel stands for one character but is about 25 long, so counting it
+// as is truncated escaped input far below the limit. A string can only hold a
+// sentinel if escaping or the rewrite put one in; otherwise its length is
+// taken as is, since searching it would flatten every concatenated result.
+function unescapedLength(str, budget) {
+    return budget.escaped || budget.rewrote ?
+        unescapeBraces(str).length
+        : str.length;
 }
 // `balanced`, run on `masked` (see `maskUnmatchedOpens`), sliced from `str`
 // and charged for the characters it walks: up to the group's `}`, or the
@@ -31171,6 +31275,126 @@ function commaSetFollows(str, budget) {
     }
     return false;
 }
+const numericSequencePattern = /^[-+]?\d+\.\.[-+]?\d+(?:\.\.[-+]?\d+)?$/;
+const alphaSequencePattern = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.[-+]?\d+)?$/;
+// Inspect the body of a group that is neither a sequence nor a comma set
+// (so `body` has balanced braces and no `,`), charged against `budget`:
+// - `'topLevelSeq'`: `body` has a top-level `..` not directly before `}`
+//   (including a `}` escaped by the `{a},b}` rewrite). In bash's
+//   `brace_gobbler`, such a group closes at its own `}` and stays literal
+//   along with anything nested in it.
+// - `'nestedSeq'`: no top-level `..`, and `body` holds a nested valid
+//   sequence reachable within `maxInnerDepth` (not preceded by `$` and not
+//   inside an enclosing group whose own body has a top-level `..`).
+// - `'none'`: neither, so the group cannot expand anything inside it.
+function scanLiteralBody(body, maxInnerDepth, budget) {
+    if (body.indexOf('..') === -1) {
+        return 'none';
+    }
+    budget.remaining -= body.length;
+    if (budget.remaining < 0) {
+        // Budget exhausted; caller checks `budget.remaining < 0` before using this.
+        return 'none';
+    }
+    const frames = [];
+    let hasNested = false;
+    for (let i = 0; i < body.length; i++) {
+        const c = body.charCodeAt(i);
+        if (c === 0x7b) {
+            const top = frames[frames.length - 1];
+            if (top) {
+                top.hasChild = true;
+            }
+            frames.push({
+                start: i,
+                dollar: i > 0 && body.charCodeAt(i - 1) === 0x24,
+                hasChild: false,
+                hasSeqDots: false,
+                hasValid: false,
+            });
+        }
+        else if (c === 0x7d) {
+            const frame = frames.pop();
+            // `body` has balanced braces, so `frames` is non-empty here.
+            /* c8 ignore start */
+            if (!frame) {
+                continue;
+            }
+            /* c8 ignore stop */
+            const frameDepth = frames.length + 1;
+            let expands = false;
+            if (!frame.dollar) {
+                if (frame.hasChild) {
+                    expands = !frame.hasSeqDots && frame.hasValid;
+                }
+                else if (frame.hasSeqDots && frameDepth <= maxInnerDepth) {
+                    const inner = body.slice(frame.start + 1, i);
+                    expands =
+                        numericSequencePattern.test(inner) ||
+                            alphaSequencePattern.test(inner);
+                }
+            }
+            if (expands) {
+                const parent = frames[frames.length - 1];
+                if (parent) {
+                    parent.hasValid = true;
+                }
+                else {
+                    hasNested = true;
+                }
+            }
+        }
+        else if (c === 0x2e && body.charCodeAt(i + 1) === 0x2e) {
+            const top = frames[frames.length - 1];
+            if (!top) {
+                if (i + 2 < body.length &&
+                    !body.startsWith(escRewrittenClose, i + 2)) {
+                    return 'topLevelSeq';
+                }
+            }
+            else if (body.charCodeAt(i + 2) !== 0x7d &&
+                !body.startsWith(escRewrittenClose, i + 2)) {
+                top.hasSeqDots = true;
+            }
+        }
+    }
+    return hasNested ? 'nestedSeq' : 'none';
+}
+// Bash closes a group at a later `}` when a top-level `,` or `..` (not
+// directly before `}`) comes first (`{a}..{1..2}}`). Returns the index of that
+// `}`, or -1 if none is found. Charged for the prefix scanned; overdrawing
+// leaves `budget.remaining` negative so the caller keeps the rest literal.
+function runsPast(str, budget) {
+    const limit = Math.min(str.length, budget.remaining + 1);
+    let depth = 0;
+    let separated = false;
+    for (let i = 0; i < limit; i++) {
+        const c = str.charCodeAt(i);
+        if (c === 0x7b) {
+            depth++;
+        }
+        else if (c === 0x7d) {
+            if (depth > 0) {
+                depth--;
+            }
+            else if (separated) {
+                budget.remaining -= i + 1;
+                return i;
+            }
+        }
+        else if (depth === 0) {
+            if (c === 0x2c ||
+                (c === 0x2e &&
+                    str.charCodeAt(i + 1) === 0x2e &&
+                    str.charCodeAt(i + 2) !== 0x7d &&
+                    !str.startsWith(escRewrittenClose, i + 2))) {
+                separated = true;
+            }
+        }
+    }
+    budget.remaining -= str.length;
+    return -1;
+}
 /**
  * Basically just str.split(","), but handling cases
  * where we have nested braced sections, which should be
@@ -31240,7 +31464,21 @@ function expand(str, options = {}) {
     if (str.slice(0, 2) === '{}') {
         str = '\\{\\}' + str.slice(2);
     }
-    return expand_(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, { remaining: maxSteps }, true).map(unescapeBraces);
+    const escaped = escapeBraces(str);
+    const budget = {
+        remaining: maxSteps,
+        rewrote: false,
+        escaped: escaped !== str,
+    };
+    const out = expand_(escaped, max, maxLength, maxDepth, 0, maxRewrites, budget, true);
+    // A sentinel can only come from escaping or from the `{a},b}` rewrite (input
+    // cannot hold one, since each has a random part), and every result is built
+    // from the escaped string, braces, commas and sequence values, so with
+    // neither there is nothing to unescape.
+    if (escaped === str && !budget.rewrote) {
+        return out;
+    }
+    return out.map(unescapeBraces);
 }
 function embrace(str) {
     return '{' + str + '}';
@@ -31260,7 +31498,12 @@ function gte(i, y) {
 // accumulator - and therefore memory - flat regardless of how many brace groups
 // are combined (CVE-2026-14257). Each result built is a step, since `max` and
 // `maxLength` bound one combination, not how many brace groups are combined.
-function combine(acc, pre, values, max, maxLength, dropEmpties, budget) {
+// Once a string can hold a sentinel, its length is no longer its output length,
+// and measuring `acc` again for every brace group would be quadratic. So from
+// then on the output length of each result is pushed onto `lengths`, and is
+// read back from `accLengths` when `acc` is combined in turn. A string in `acc`
+// that has none there was built before any sentinel could be in it.
+function combine(acc, accLengths, pre, values, max, maxLength, dropEmpties, budget, lengths = []) {
     const out = [];
     let length = 0;
     // Bash drops empty results at the top level, and they don't count against
@@ -31269,22 +31512,39 @@ function combine(acc, pre, values, max, maxLength, dropEmpties, budget) {
     // without being visited. Visiting them one at a time let a set of empties
     // cost `acc.length * values.length` while keeping nothing.
     let nonEmpty;
+    const measure = budget.escaped || budget.rewrote;
+    const preLength = unescapedLength(pre, budget);
+    // The output length of each value, measured the first time it is used rather
+    // than once for every prefix it is combined with.
+    const valueLengths = [];
+    const nonEmptyLengths = [];
     outer: for (let a = 0; a < acc.length; a++) {
         const prefix = acc[a] + pre;
+        const prefixLength = measure ?
+            (accLengths[a] ?? acc[a].length) + preLength
+            : prefix.length;
         let vs = values;
+        let vLengths = valueLengths;
         if (dropEmpties && !prefix) {
             if (!nonEmpty)
                 nonEmpty = values.filter(v => v);
             vs = nonEmpty;
+            vLengths = nonEmptyLengths;
         }
         for (let v = 0; v < vs.length; v++) {
             if (out.length >= max)
                 break outer;
-            const expansion = prefix + vs[v];
-            if (length + expansion.length > maxLength)
+            const value = vs[v];
+            const valueLength = measure ?
+                (vLengths[v] ??= unescapeBraces(value).length)
+                : value.length;
+            const expansionLength = prefixLength + valueLength;
+            if (length + expansionLength > maxLength)
                 break outer;
-            out.push(expansion);
-            length += expansion.length;
+            out.push(prefix + value);
+            if (measure)
+                lengths.push(expansionLength);
+            length += expansionLength;
         }
     }
     budget.remaining -= out.length;
@@ -31375,6 +31635,7 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
     // longer overflow the stack, and leaves a single accumulator whose size
     // `maxLength` bounds directly (CVE-2026-14257).
     let acc = [''];
+    let accLengths = [];
     // Bash drops empty results, but only when the *first* top-level group is a
     // comma set - a sequence like `{a..\}` may legitimately yield ''. The drop
     // is on the final strings, so it is applied to whichever `combine` produces
@@ -31386,26 +31647,36 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
     let firstGroup = true;
     // `str` with its unmatched `{` masked, once a scan has run into them
     let masked = str;
+    // Each suffix check stays false for every later tail once it fails once.
+    let noCommaSet = false;
+    let noRunsPast = false;
+    // Literal text joined onto the next prefix, as in `{a}{1..3}`.
+    let pending = '';
     for (;;) {
         const m = balancedWithBudget(str, masked, budget);
         // No brace set left, or no step budget left to look for one: the rest of
         // the string is literal.
         if (!m) {
-            return combine(acc, str, [''], max, maxLength, dropEmpties, budget);
+            const tail = pending + str;
+            return combine(acc, accLengths, tail, [''], max, maxLength, dropEmpties, budget);
         }
         if (m.unmatched) {
             masked = maskUnmatchedOpens(masked, budget);
         }
         // no need to expand pre, since it is guaranteed to be free of brace-sets
-        const pre = m.pre;
+        const pre = pending + m.pre;
         // This set and the rest of the string, literal: for a set that cannot
         // expand, and for one the step budget runs out on. Once it is overdrawn,
         // every set still being expanded, at every level, stays literal like this -
         // otherwise each level above would go on combining, and wrapping and
         // expanding again, results the budget was too small for.
-        const literal = () => combine(acc, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties, budget);
-        if (/\$$/.test(pre)) {
-            acc = combine(acc, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length, budget);
+        const literal = () => combine(acc, accLengths, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties, budget);
+        // Test `m.pre`, not `pre`: `pre` carries every literal group so far.
+        if (/\$$/.test(m.pre)) {
+            pending = '';
+            const lengths = [];
+            acc = combine(acc, accLengths, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+            accLengths = lengths;
             firstGroup = false;
             if (!m.post.length)
                 break;
@@ -31413,26 +31684,90 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
             masked = masked.slice(m.end + 1);
             continue;
         }
-        const isNumericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(m.body);
-        const isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(m.body);
+        const isNumericSequence = numericSequencePattern.test(m.body);
+        const isAlphaSequence = alphaSequencePattern.test(m.body);
         const isSequence = isNumericSequence || isAlphaSequence;
         const isOptions = m.body.indexOf(',') >= 0;
         if (!isSequence && !isOptions) {
-            // {a},b}
-            if (rewrites < maxRewrites && commaSetFollows(m.post, budget)) {
-                rewrites++;
-                str = m.pre + '{' + m.body + escClose + m.post;
-                // Taking a `}` away never gives an unmatched `{` a partner, so what
-                // is masked stays unmatched. The `{` it closed can be left without
-                // one, and the next scan masks it.
-                masked =
-                    masked.slice(0, m.end) + escClose + masked.slice(m.end + 1);
-                isTop = true;
+            const bodyInfo = scanLiteralBody(m.body, maxDepth - depth, budget);
+            if (budget.remaining < 0) {
+                return literal();
+            }
+            // {a},b}, and a group bash would close later than this `}`. A body that
+            // already has a top-level `..` (not directly before `}`) closes at its
+            // own `}` in bash, so it skips both checks.
+            if (m.post.length && bodyInfo !== 'topLevelSeq') {
+                if (!noCommaSet && rewrites < maxRewrites) {
+                    if (commaSetFollows(m.post, budget)) {
+                        rewrites++;
+                        budget.rewrote = true;
+                        str = m.pre + '{' + m.body + escRewrittenClose + m.post;
+                        // Taking a `}` away never gives an unmatched `{` a partner, so what
+                        // is masked stays unmatched. The `{` it closed can be left without
+                        // one, and the next scan masks it.
+                        masked =
+                            masked.slice(0, m.end) +
+                                escRewrittenClose +
+                                masked.slice(m.end + 1);
+                        isTop = true;
+                        continue;
+                    }
+                    if (budget.remaining < 0) {
+                        return literal();
+                    }
+                    noCommaSet = true;
+                }
+                if (!noRunsPast) {
+                    const past = runsPast(m.post, budget);
+                    if (budget.remaining < 0) {
+                        return literal();
+                    }
+                    if (past >= 0) {
+                        firstGroup = false;
+                        pending = pre + '{' + m.body + '}' + m.post.slice(0, past + 1);
+                        str = m.post.slice(past + 1);
+                        masked = masked.slice(m.end + 1 + past + 1);
+                        continue;
+                    }
+                    noRunsPast = true;
+                }
+            }
+            // The group is not a set or a sequence, but bash still expands valid
+            // sequences nested in it and keeps its braces: {a{1..2}} ==> {a1} {a2}.
+            // A body with a top-level `..` stays literal, as {{1..2}..3} does in
+            // bash. Only recurse when `scanLiteralBody` found an expandable nested
+            // sequence, so deep nests with no valid sequence aren't rescanned at
+            // every level.
+            if (bodyInfo === 'nestedSeq') {
+                const inner = expand_(m.body, max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
+                // The step budget ran out expanding the body.
+                if (budget.remaining < 0) {
+                    return literal();
+                }
+                pending = '';
+                firstGroup = false;
+                const lengths = [];
+                const next = combine(acc, accLengths, pre, inner.map(embrace), max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+                // The step budget ran out combining the body's results in.
+                if (budget.remaining < 0) {
+                    return literal();
+                }
+                acc = next;
+                accLengths = lengths;
+                if (!m.post.length)
+                    break;
+                str = m.post;
+                masked = masked.slice(m.end + 1);
                 continue;
             }
-            // Nothing here expands, so the whole remaining string is literal.
-            return literal();
+            // Nothing in this group expands, but the groups after it still can.
+            firstGroup = false;
+            pending = pre + '{' + m.body + '}';
+            str = m.post;
+            masked = masked.slice(m.end + 1);
+            continue;
         }
+        pending = '';
         if (firstGroup) {
             dropEmpties = isTop && !isSequence;
             firstGroup = false;
@@ -31460,11 +31795,13 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
                 //XXX is this necessary? Can't seem to hit it in tests.
                 /* c8 ignore start */
                 if (n.length === 1) {
-                    const next = combine(acc, pre + n[0], [''], max, maxLength, dropEmpties && !m.post.length, budget);
+                    const lengths = [];
+                    const next = combine(acc, accLengths, pre + n[0], [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
                     if (budget.remaining < 0) {
                         return literal();
                     }
                     acc = next;
+                    accLengths = lengths;
                     if (!m.post.length)
                         break;
                     str = m.post;
@@ -31496,21 +31833,23 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
                     const v = expanded[k];
                     if (dropsEmpties && !v)
                         continue;
-                    if (values.length >= max ||
-                        valuesLength + v.length > maxLength) {
+                    const vLength = unescapedLength(v, budget);
+                    if (values.length >= max || valuesLength + vLength > maxLength) {
                         break outer;
                     }
                     values.push(v);
-                    valuesLength += v.length;
+                    valuesLength += vLength;
                 }
             }
         }
-        const next = combine(acc, pre, values, max, maxLength, dropEmpties && !m.post.length, budget);
+        const lengths = [];
+        const next = combine(acc, accLengths, pre, values, max, maxLength, dropEmpties && !m.post.length, budget, lengths);
         // The step budget ran out combining the set's values in.
         if (budget.remaining < 0) {
             return literal();
         }
         acc = next;
+        accLengths = lengths;
         if (!m.post.length)
             break;
         str = m.post;
@@ -99110,7 +99449,7 @@ function requireOidc () {
 
 var ua = {};
 
-var version$4 = "5.1.1";
+var version$4 = "5.1.3";
 var require$$1$2 = {
 	version: version$4};
 
@@ -120056,7 +120395,7 @@ var hasRequiredIndex_min$1;
 function requireIndex_min$1 () {
 	if (hasRequiredIndex_min$1) return index_min$1;
 	hasRequiredIndex_min$1 = 1;
-var x=(c,t)=>()=>(t||c((t={exports:{}}).exports,t),t.exports);var I=x(W=>{Object.defineProperty(W,"__esModule",{value:true});W.tracing=W.metrics=void 0;var U={hasSubscribers:false};W.metrics=U;W.tracing=U;});var G=x(R=>{Object.defineProperty(R,"__esModule",{value:true});R.defaultPerf=void 0;R.defaultPerf=typeof performance=="object"&&performance&&typeof performance.now=="function"?performance:Date;});Object.defineProperty(index_min$1,"__esModule",{value:true});index_min$1.LRUCache=void 0;var m=I(),B=G(),C=()=>m.metrics.hasSubscribers||m.tracing.hasSubscribers,k=new Set,P=typeof process=="object"&&process?process:{},H=(c,t,i,e)=>{typeof P.emitWarning=="function"?P.emitWarning(c,t,i,e):console.error(`[${i}] ${t}: ${c}`);},N=c=>!k.has(c);var E=c=>!!c&&c===Math.floor(c)&&c>0&&isFinite(c),V=c=>E(c)?c<=Math.pow(2,8)?Uint8Array:c<=Math.pow(2,16)?Uint16Array:c<=Math.pow(2,32)?Uint32Array:c<=Number.MAX_SAFE_INTEGER?D:null:null,D=class extends Array{constructor(t){super(t),this.fill(0);}},M=class c{heap;length;static#o=false;static create(t){let i=V(t);if(!i)return [];c.#o=true;let e=new c(t,i);return c.#o=false,e}constructor(t,i){if(!c.#o)throw new TypeError("instantiate Stack using Stack.create(n)");this.heap=new i(t),this.length=0;}push(t){this.heap[this.length++]=t;}pop(){return this.heap[--this.length]}},j=class c{#o;#a;#p;#R;#b;#U;#I;#S;get perf(){return this.#S}ttl;ttlResolution;ttlAutopurge;updateAgeOnGet;updateAgeOnHas;allowStale;noDisposeOnSet;noUpdateTTL;maxEntrySize;sizeCalculation;noDeleteOnFetchRejection;noDeleteOnStaleGet;allowStaleOnFetchAbort;allowStaleOnFetchRejection;ignoreFetchAbort;backgroundFetchSize;#n;#w=0;#_;#s;#i;#t;#f;#u;#l;#h;#y;#r;#F;#T;#d;#g;#v;#G;#c;#L;static unsafeExposeInternals(t){return {starts:t.#T,ttls:t.#d,autopurgeTimers:t.#g,sizes:t.#F,keyMap:t.#s,keyList:t.#i,valList:t.#t,next:t.#f,prev:t.#u,get head(){return t.#l},get tail(){return t.#h},free:t.#y,isBackgroundFetch:i=>t.#e(i),backgroundFetch:(i,e,s,n)=>t.#k(i,e,s,n),moveToTail:i=>t.#x(i),indexes:i=>t.#z(i),rindexes:i=>t.#E(i),isStale:i=>t.#m(i)}}get max(){return this.#o}get maxSize(){return this.#a}get calculatedSize(){return this.#_}get size(){return this.#n}get fetchMethod(){return this.#U}get memoMethod(){return this.#I}get dispose(){return this.#p}get onInsert(){return this.#R}get disposeAfter(){return this.#b}constructor(t){let{max:i=0,ttl:e,ttlResolution:s=1,ttlAutopurge:n,updateAgeOnGet:h,updateAgeOnHas:l,allowStale:r,dispose:o,onInsert:f,disposeAfter:a,noDisposeOnSet:T,noUpdateTTL:u,maxSize:p=0,maxEntrySize:S=0,sizeCalculation:A,fetchMethod:F,memoMethod:z,noDeleteOnFetchRejection:d,noDeleteOnStaleGet:b,allowStaleOnFetchRejection:g,allowStaleOnFetchAbort:_,ignoreFetchAbort:w,backgroundFetchSize:v=1,perf:y}=t;if(v!==0&&!E(v))throw new TypeError("backgroundFetchSize must be a nonnegative integer");if(this.backgroundFetchSize=v,y!==void 0&&typeof y?.now!="function")throw new TypeError("perf option must have a now() method if specified");if(this.#S=y??B.defaultPerf,i!==0&&!E(i))throw new TypeError("max option must be a nonnegative integer");let O=i?V(i):Array;if(!O)throw new Error("invalid max value: "+i);if(this.#o=i,this.#a=p,this.maxEntrySize=S||this.#a,this.sizeCalculation=A,this.sizeCalculation){if(!this.#a&&!this.maxEntrySize)throw new TypeError("cannot set sizeCalculation without setting maxSize or maxEntrySize");if(typeof this.sizeCalculation!="function")throw new TypeError("sizeCalculation set to non-function")}if(z!==void 0&&typeof z!="function")throw new TypeError("memoMethod must be a function if defined");if(this.#I=z,F!==void 0&&typeof F!="function")throw new TypeError("fetchMethod must be a function if specified");if(this.#U=F,this.#G=!!F,this.#s=new Map,this.#i=Array.from({length:i}).fill(void 0),this.#t=Array.from({length:i}).fill(void 0),this.#f=new O(i),this.#u=new O(i),this.#l=0,this.#h=0,this.#y=M.create(i),this.#n=0,this.#_=0,typeof o=="function"&&(this.#p=o),typeof f=="function"&&(this.#R=f),typeof a=="function"?(this.#b=a,this.#r=[]):(this.#b=void 0,this.#r=void 0),this.#v=!!this.#p,this.#L=!!this.#R,this.#c=!!this.#b,this.noDisposeOnSet=!!T,this.noUpdateTTL=!!u,this.noDeleteOnFetchRejection=!!d,this.allowStaleOnFetchRejection=!!g,this.allowStaleOnFetchAbort=!!_,this.ignoreFetchAbort=!!w,this.maxEntrySize!==0){if(this.#a!==0&&!E(this.#a))throw new TypeError("maxSize must be a positive integer if specified");if(!E(this.maxEntrySize))throw new TypeError("maxEntrySize must be a positive integer if specified");this.#Y();}if(this.allowStale=!!r,this.noDeleteOnStaleGet=!!b,this.updateAgeOnGet=!!h,this.updateAgeOnHas=!!l,this.ttlResolution=E(s)||s===0?s:1,this.ttlAutopurge=!!n,this.ttl=e||0,this.ttl){if(!E(this.ttl))throw new TypeError("ttl must be a positive integer if specified");this.#V();}if(this.#o===0&&this.ttl===0&&this.#a===0)throw new TypeError("At least one of max, maxSize, or ttl is required");if(!this.ttlAutopurge&&!this.#o&&!this.#a){let L="LRU_CACHE_UNBOUNDED";N(L)&&(k.add(L),H("TTL caching without ttlAutopurge, max, or maxSize can result in unbounded memory consumption.","UnboundedCacheWarning",L,c));}}getRemainingTTL(t){return this.#s.has(t)?1/0:0}#V(){let t=new D(this.#o),i=new D(this.#o);this.#d=t,this.#T=i;let e=this.ttlAutopurge?Array.from({length:this.#o}):void 0;this.#g=e,this.#B=(r,o,f=this.#S.now())=>{i[r]=o!==0?f:0,t[r]=o,s(r,o);},this.#C=r=>{i[r]=t[r]!==0?this.#S.now():0,s(r,t[r]);};let s=this.ttlAutopurge?(r,o)=>{if(e?.[r]&&(clearTimeout(e[r]),e[r]=void 0),o&&o!==0&&e){let f=Math.min(o+1,2147483647),a=setTimeout(()=>{this.#m(r)?(this.#A(this.#i[r],"expire"),e[r]=void 0):s(r,l(r)||1);},f);a.unref&&a.unref(),e[r]=a;}}:()=>{};this.#O=(r,o)=>{if(t[o]){let f=t[o],a=i[o];if(!f||!a)return;r.ttl=f,r.start=a,r.now=n||h();let T=r.now-a;r.remainingTTL=f-T;}};let n=0,h=()=>{let r=this.#S.now();if(this.ttlResolution>0){n=r;let o=setTimeout(()=>n=0,this.ttlResolution);o.unref&&o.unref();}return r};this.getRemainingTTL=r=>{let o=this.#s.get(r);return o===void 0?0:l(o)};let l=r=>{let o=t[r],f=i[r];if(!o||!f)return 1/0;let a=(n||h())-f;return o-a};this.#m=r=>{let o=i[r],f=t[r];return !!f&&!!o&&(n||h())-o>f};}#C=()=>{};#O=()=>{};#B=()=>{};#m=()=>false;#Y(){let t=new D(this.#o);this.#_=0,this.#F=t,this.#W=i=>{this.#_-=t[i],t[i]=0;},this.#H=(i,e,s,n)=>{if(!E(s)){if(this.#e(e))return this.backgroundFetchSize;if(n){if(typeof n!="function")throw new TypeError("sizeCalculation must be a function");if(s=n(e,i),!E(s))throw new TypeError("sizeCalculation return invalid (expect positive integer)")}else throw new TypeError("invalid size value (must be positive integer). When maxSize or maxEntrySize is used, sizeCalculation or size must be set.")}return s},this.#M=(i,e,s)=>{if(t[i]=e,this.#a){let n=this.#a-t[i];for(;this.#_>n;)this.#P(true);}this.#_+=t[i],s&&(s.entrySize=e,s.totalCalculatedSize=this.#_);};}#W=t=>{};#M=(t,i,e)=>{};#H=(t,i,e,s)=>{if(e||s)throw new TypeError("cannot set size without setting maxSize or maxEntrySize on cache");return 0};*#z({allowStale:t=this.allowStale,once:i=true}={}){if(this.#n){let e=this.#w,s=[],n;for(let h=this.#h;this.#N(h);){let l=false;if(i&&(n===void 0&&e!==this.#w&&(n=new Set(s)),n===void 0?s.push(h):n.has(h)?l=true:n.add(h)),!l&&(t||!this.#m(h))&&(yield h),h===this.#l)break;h=this.#u[h];}}}*#E({allowStale:t=this.allowStale,once:i=true}={}){if(this.#n){let e=this.#w,s=[],n;for(let h=this.#l;this.#N(h);){let l=false;if(i&&(n===void 0&&e!==this.#w&&(n=new Set(s)),n===void 0?s.push(h):n.has(h)?l=true:n.add(h)),!l&&(t||!this.#m(h))&&(yield h),h===this.#h)break;h=this.#f[h];}}}#N(t){return t!==void 0&&this.#s.get(this.#i[t])===t}*entries(){for(let t of this.#z())this.#t[t]!==void 0&&this.#i[t]!==void 0&&!this.#e(this.#t[t])&&(yield [this.#i[t],this.#t[t]]);}*rentries(){for(let t of this.#E())this.#t[t]!==void 0&&this.#i[t]!==void 0&&!this.#e(this.#t[t])&&(yield [this.#i[t],this.#t[t]]);}*keys(){for(let t of this.#z()){let i=this.#i[t];i!==void 0&&!this.#e(this.#t[t])&&(yield i);}}*rkeys(){for(let t of this.#E()){let i=this.#i[t];i!==void 0&&!this.#e(this.#t[t])&&(yield i);}}*values(){for(let t of this.#z())this.#t[t]!==void 0&&!this.#e(this.#t[t])&&(yield this.#t[t]);}*rvalues(){for(let t of this.#E())this.#t[t]!==void 0&&!this.#e(this.#t[t])&&(yield this.#t[t]);}[Symbol.iterator](){return this.entries()}[Symbol.toStringTag]="LRUCache";find(t,i={}){for(let e of this.#z()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;if(n!==void 0&&t(n,this.#i[e],this))return this.#j(this.#i[e],i)}}forEach(t,i=this){for(let e of this.#z()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;n!==void 0&&t.call(i,n,this.#i[e],this);}}rforEach(t,i=this){for(let e of this.#E()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;n!==void 0&&t.call(i,n,this.#i[e],this);}}purgeStale(){let t=false;for(let i of this.#E({allowStale:true,once:false}))this.#m(i)&&(this.#A(this.#i[i],"expire"),t=true);return t}info(t){let i=this.#s.get(t);if(i===void 0)return;let e=this.#t[i],s=this.#e(e)?e.__staleWhileFetching:e;if(s===void 0)return;let n={value:s};if(this.#d&&this.#T){let h=this.#d[i],l=this.#T[i];if(h&&l){let r=h-(this.#S.now()-l);n.ttl=r,n.start=Date.now();}}return this.#F&&(n.size=this.#F[i]),n}dump(){let t=[];for(let i of this.#z({allowStale:true})){let e=this.#i[i],s=this.#t[i],n=this.#e(s)?s.__staleWhileFetching:s;if(n===void 0||e===void 0)continue;let h={value:n};if(this.#d&&this.#T){h.ttl=this.#d[i];let l=this.#S.now()-this.#T[i];h.start=Math.floor(Date.now()-l);}this.#F&&(h.size=this.#F[i]),t.unshift([e,h]);}return t}load(t){this.clear();for(let[i,e]of t){let s={...e};if(s.start){let n=Date.now()-s.start;s.start=this.#S.now()-n;}this.#D(i,e.value,s);}}set(t,i,e={}){let{status:s=m.metrics.hasSubscribers?{}:void 0}=e;s&&(s.op="set",s.key=t,i!==void 0&&(s.value=i),s.cache=this);let n=this.#D(t,i,e,void 0,s);return s&&m.metrics.hasSubscribers&&m.metrics.publish(s),n}#D(t,i,e,s,n=e.status){let{ttl:h=this.ttl,start:l,noDisposeOnSet:r=this.noDisposeOnSet,sizeCalculation:o=this.sizeCalculation}=e,f=this.#e(i);if(i===void 0)return n&&(n.set="deleted"),this.delete(t),this;let{noUpdateTTL:a=this.noUpdateTTL}=e;n&&!f&&(n.value=i);let T=this.#H(t,i,e.size||0,o,n);if(this.maxEntrySize&&T>this.maxEntrySize)return this.#A(t,"set"),n&&(n.set="miss",n.maxEntrySizeExceeded=true),this;let u=this.#n===0?void 0:this.#s.get(t);if(u===void 0)u=this.#n===0?this.#h:this.#y.length!==0?this.#y.pop():this.#n===this.#o?this.#P(false):this.#n,this.#i[u]=t,this.#t[u]=i,this.#s.set(t,u),this.#f[this.#h]=u,this.#u[u]=this.#h,this.#h=u,this.#n++,this.#M(u,T,n),n&&(n.set="add"),a=false,this.#L&&!f&&this.#R?.(i,t,"add");else {this.#x(u);let p=this.#t[u];if(i!==p){if(this.#e(p)){if(p!==s&&p.__abortController.abort(new Error("replaced")),!r){let{__staleWhileFetching:S}=p;S!==void 0&&S!==i&&(this.#v&&this.#p?.(S,t,"set"),this.#c&&this.#r?.push([S,t,"set"]));}}else r||(this.#v&&this.#p?.(p,t,"set"),this.#c&&this.#r?.push([p,t,"set"]));if(this.#W(u),this.#M(u,T,n),this.#t[u]=i,!f){let S=p&&this.#e(p)?p.__staleWhileFetching:p,A=S===void 0?"add":i!==S?"replace":"update";n&&(n.set=A,S!==void 0&&(n.oldValue=S)),this.#L&&this.onInsert?.(i,t,A);}}else f||(this.#W(u),this.#M(u,T,n),n&&(n.set="update"),this.#L&&this.onInsert?.(i,t,"update"));}if(h!==0&&!this.#d&&this.#V(),this.#d&&(a||this.#B(u,h,l),n&&this.#O(n,u)),this.#c&&this.#r){let p=this.#r,S;for(;S=p?.shift();)this.#b?.(...S);}return this}pop(){try{for(;this.#n;){let t=this.#t[this.#l];if(this.#P(!0),this.#e(t)){if(t.__staleWhileFetching!==void 0)return t.__staleWhileFetching}else if(t!==void 0)return t}}finally{if(this.#c&&this.#r){let t=this.#r,i;for(;i=t?.shift();)this.#b?.(...i);}}}#P(t){let i=this.#l;this.#w++;let e=this.#i[i],s=this.#t[i],n=this.#e(s);n&&s.__abortController.abort(new Error("evicted"));let h=n?s.__staleWhileFetching:s;return (this.#v||this.#c)&&h!==void 0&&(this.#v&&this.#p?.(h,e,"evict"),this.#c&&this.#r?.push([h,e,"evict"])),this.#W(i),this.#g?.[i]&&(clearTimeout(this.#g[i]),this.#g[i]=void 0),t&&(this.#i[i]=void 0,this.#t[i]=void 0,this.#y.push(i)),this.#n===1?(this.#l=this.#h=0,this.#y.length=0):this.#l=this.#f[i],this.#s.delete(e),this.#n--,i}has(t,i={}){let{status:e=m.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="has",e.key=t,e.cache=this);let s=this.#J(t,i,e);return m.metrics.hasSubscribers&&m.metrics.publish(e),s}#J(t,i={},e=i.status){let{updateAgeOnHas:s=this.updateAgeOnHas}=i,n=this.#s.get(t);if(n!==void 0){let h=this.#t[n];if(this.#e(h)&&h.__staleWhileFetching===void 0)return  false;if(this.#m(n))e&&(e.has="stale",this.#O(e,n));else return s&&this.#C(n),e&&(e.has="hit",this.#O(e,n)),true}else e&&(e.has="miss");return  false}peek(t,i={}){let{status:e=C()?{}:void 0}=i;e&&(e.op="peek",e.key=t,e.cache=this);let s=this.#K(t,i,e);return m.metrics.hasSubscribers&&m.metrics.publish(e),s}#K(t,i,e=i.status){let{allowStale:s=this.allowStale}=i,n=this.#s.get(t);if(n===void 0||!s&&this.#m(n)){e&&(e.peek=n===void 0?"miss":"stale");return}let h=this.#t[n],l=this.#e(h)?h.__staleWhileFetching:h;return e&&(l!==void 0?(e.peek="hit",e.value=l):e.peek="miss"),l}#k(t,i,e,s){let n=i===void 0?void 0:this.#t[i];if(this.#e(n))return n;let h=new AbortController,{signal:l}=e,r=()=>h.abort(l?.reason),o,f=()=>{l?.removeEventListener("abort",r),o&&h.signal.removeEventListener("abort",o);};l?.aborted?h.abort(l.reason):l?.addEventListener("abort",r);let a={signal:h.signal,options:e,context:s},T=(d,b=false)=>{f();let{aborted:g}=h.signal,_=e.ignoreFetchAbort&&d!==void 0,w=e.ignoreFetchAbort||!!(e.allowStaleOnFetchAbort&&d!==void 0);if(e.status&&(g&&!b?(e.status.fetchAborted=true,e.status.fetchError=h.signal.reason,_&&(e.status.fetchAbortIgnored=true)):e.status.fetchResolved=true),g&&!_&&!b)return p(h.signal.reason,w);let v=F,y=this.#t[i];return (y===F||y===void 0&&_&&b)&&(d===void 0?v.__staleWhileFetching!==void 0?this.#t[i]=v.__staleWhileFetching:this.#A(t,"fetch"):(e.status&&(e.status.fetchUpdated=true),this.#D(t,d,a.options,v))),d},u=d=>(f(),e.status&&(e.status.fetchRejected=true,e.status.fetchError=d),p(d,false)),p=(d,b)=>{let{aborted:g}=h.signal,_=g&&e.allowStaleOnFetchAbort,w=_||e.allowStaleOnFetchRejection,v=w||e.noDeleteOnFetchRejection,y=F;if(this.#t[i]===F&&(!v||y.__staleWhileFetching===void 0&&!(b&&_)?this.#A(t,"fetch"):_||(this.#t[i]=y.__staleWhileFetching)),w)return e.status&&y.__staleWhileFetching!==void 0&&(e.status.returnedStale=true),y.__staleWhileFetching;if(y.__returned===y)throw d},S=()=>{if(this.#t[i]!==F)return;let d=F;(e.noDeleteOnFetchRejection||e.allowStaleOnFetchRejection)&&d.__staleWhileFetching!==void 0?this.#t[i]=d.__staleWhileFetching:this.#A(t,"fetch");},A=(d,b)=>{let g=this.#U?.(t,n,a);o=()=>{f(),(!e.ignoreFetchAbort||e.allowStaleOnFetchAbort)&&(d(void 0),e.allowStaleOnFetchAbort&&(d=w=>T(w,true),b=S));};let _=o;h.signal.addEventListener("abort",_),h.signal.aborted&&_(),g&&g instanceof Promise?g.then(w=>d(w===void 0?void 0:w),w=>b(w)):d(g===void 0?void 0:g);};e.status&&(e.status.fetchDispatched=true);let F=new Promise(A).then(T,u),z=Object.assign(F,{__abortController:h,__staleWhileFetching:n,__returned:void 0});return i===void 0?(this.#D(t,z,{...a.options,status:void 0}),i=this.#s.get(t)):this.#t[i]=z,z}#e(t){if(!this.#G)return  false;let i=t;return !!i&&i instanceof Promise&&Object.hasOwn(i,"__staleWhileFetching")&&i.__abortController instanceof AbortController}fetch(t,i={}){let e=m.tracing.hasSubscribers,{status:s=C()?{}:void 0}=i;s&&i.context&&(s.context=i.context);let n=this.#q(t,i,s);return s&&e&&(s.trace=true,m.tracing.tracePromise(()=>n,s).catch(()=>{})),n}async#q(t,i={},e=i.status){let{allowStale:s=this.allowStale,updateAgeOnGet:n=this.updateAgeOnGet,noDeleteOnStaleGet:h=this.noDeleteOnStaleGet,ttl:l=this.ttl,noDisposeOnSet:r=this.noDisposeOnSet,size:o=0,sizeCalculation:f=this.sizeCalculation,noUpdateTTL:a=this.noUpdateTTL,noDeleteOnFetchRejection:T=this.noDeleteOnFetchRejection,allowStaleOnFetchRejection:u=this.allowStaleOnFetchRejection,ignoreFetchAbort:p=this.ignoreFetchAbort,allowStaleOnFetchAbort:S=this.allowStaleOnFetchAbort,context:A,forceRefresh:F=false,signal:z}=i;if(e&&(e.op="fetch",e.key=t,F&&(e.forceRefresh=true),e.cache=this),!this.#G)return e&&(e.fetch="get"),this.#j(t,{allowStale:s,updateAgeOnGet:n,noDeleteOnStaleGet:h,status:e});let d={allowStale:s,updateAgeOnGet:n,noDeleteOnStaleGet:h,ttl:l,noDisposeOnSet:r,size:o,sizeCalculation:f,noUpdateTTL:a,noDeleteOnFetchRejection:T,allowStaleOnFetchRejection:u,allowStaleOnFetchAbort:S,ignoreFetchAbort:p,status:e,signal:z},b=this.#s.get(t);if(b===void 0){e&&(e.fetch="miss");let g=this.#k(t,b,d,A);return g.__returned=g}else {let g=this.#t[b];if(this.#e(g)){let O=s&&g.__staleWhileFetching!==void 0;return e&&(e.fetch="inflight",O&&(e.returnedStale=true)),O?g.__staleWhileFetching:g.__returned=g}let _=this.#m(b);if(!F&&!_)return e&&(e.fetch="hit"),this.#x(b),n&&this.#C(b),e&&this.#O(e,b),g;let w=this.#k(t,b,d,A),y=w.__staleWhileFetching!==void 0&&s;return e&&(e.fetch=_?"stale":"refresh",y&&_&&(e.returnedStale=true)),y?w.__staleWhileFetching:w.__returned=w}}forceFetch(t,i={}){let e=m.tracing.hasSubscribers,{status:s=C()?{}:void 0}=i;s&&i.context&&(s.context=i.context);let n=this.#Q(t,i,s);return s&&e&&(s.trace=true,m.tracing.tracePromise(()=>n,s).catch(()=>{})),n}async#Q(t,i={},e=i.status){let s=await this.#q(t,i,e);if(s===void 0)throw new Error("fetch() returned undefined");return s}memo(t,i={}){let{status:e=m.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="memo",e.key=t,i.context&&(e.context=i.context),e.cache=this);let s=this.#Z(t,i,e);return e&&(e.value=s),m.metrics.hasSubscribers&&m.metrics.publish(e),s}#Z(t,i={},e=i.status){let s=this.#I;if(!s)throw new Error("no memoMethod provided to constructor");let{context:n,status:h=e,forceRefresh:l,...r}=i;h&&l&&(h.forceRefresh=true);let o=this.#j(t,r),f=l||o===void 0;if(h&&(h.memo=f?"miss":"hit",f||(h.value=o)),!f)return o;let a=s(t,o,{options:r,context:n});return h&&(h.value=a),this.#D(t,a,r),a}get(t,i={}){let{status:e=m.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="get",e.key=t,e.cache=this);let s=this.#j(t,i,e);return e&&(s!==void 0&&(e.value=s),m.metrics.hasSubscribers&&m.metrics.publish(e)),s}#j(t,i={},e=i.status){let{allowStale:s=this.allowStale,updateAgeOnGet:n=this.updateAgeOnGet,noDeleteOnStaleGet:h=this.noDeleteOnStaleGet}=i,l=this.#s.get(t);if(l===void 0){e&&(e.get="miss");return}let r=this.#t[l],o=this.#e(r);return e&&this.#O(e,l),this.#m(l)?o?(e&&(e.get="stale-fetching"),s&&r.__staleWhileFetching!==void 0?(e&&(e.returnedStale=true),r.__staleWhileFetching):void 0):(h||this.#A(t,"expire"),e&&(e.get="stale"),s?(e&&(e.returnedStale=true),r):void 0):(e&&(e.get=o?"fetching":"hit"),this.#x(l),n&&this.#C(l),o?r.__staleWhileFetching:r)}#$(t,i){this.#u[i]=t,this.#f[t]=i;}#x(t){t!==this.#h&&(this.#w++,t===this.#l?this.#l=this.#f[t]:this.#$(this.#u[t],this.#f[t]),this.#$(this.#h,t),this.#h=t);}delete(t){return this.#A(t,"delete")}#A(t,i){m.metrics.hasSubscribers&&m.metrics.publish({op:"delete",delete:i,key:t,cache:this});let e=false;if(this.#n!==0){let s=this.#s.get(t);if(s!==void 0)if(this.#g?.[s]&&(clearTimeout(this.#g[s]),this.#g[s]=void 0),e=true,this.#w++,this.#n===1)this.#X(i);else {this.#W(s);let n=this.#t[s],h=this.#e(n);h&&n.__abortController.abort(new Error("deleted"));let l=h?n.__staleWhileFetching:n;if(l!==void 0&&(this.#v||this.#c)&&(this.#v&&this.#p?.(l,t,i),this.#c&&this.#r?.push([l,t,i])),this.#s.delete(t),this.#i[s]=void 0,this.#t[s]=void 0,s===this.#h)this.#h=this.#u[s];else if(s===this.#l)this.#l=this.#f[s];else {let r=this.#u[s];this.#f[r]=this.#f[s];let o=this.#f[s];this.#u[o]=this.#u[s];}this.#n--,this.#y.push(s);}}if(this.#c&&this.#r?.length){let s=this.#r,n;for(;n=s?.shift();)this.#b?.(...n);}return e}clear(){return this.#X("delete")}#X(t){this.#w++;for(let i of this.#E({allowStale:true})){let e=this.#t[i],s=this.#e(e);s&&e.__abortController.abort(new Error("deleted"));let n=s?e.__staleWhileFetching:e;if(n!==void 0){let h=this.#i[i];this.#v&&this.#p?.(n,h,t),this.#c&&this.#r?.push([n,h,t]);}}if(this.#s.clear(),this.#t.fill(void 0),this.#i.fill(void 0),this.#d&&this.#T){this.#d.fill(0),this.#T.fill(0);for(let i of this.#g??[])i!==void 0&&clearTimeout(i);this.#g?.fill(void 0);}if(this.#F&&this.#F.fill(0),this.#l=0,this.#h=0,this.#y.length=0,this.#_=0,this.#n=0,this.#c&&this.#r){let i=this.#r,e;for(;e=i?.shift();)this.#b?.(...e);}}};index_min$1.LRUCache=j;
+var U=(u,t)=>()=>(t||u((t={exports:{}}).exports,t),t.exports);var P=U(D=>{Object.defineProperty(D,"__esModule",{value:true});D.tracing=D.metrics=void 0;var I={hasSubscribers:false};D.metrics=I;D.tracing=I;});var G=U(L=>{Object.defineProperty(L,"__esModule",{value:true});L.defaultPerf=void 0;L.defaultPerf=typeof performance=="object"&&performance&&typeof performance.now=="function"?performance:Date;});Object.defineProperty(index_min$1,"__esModule",{value:true});index_min$1.LRUCache=void 0;var S=P(),H=G(),C=()=>S.metrics.hasSubscribers||S.tracing.hasSubscribers,V=new Set,k=typeof process=="object"&&process?process:{},N=(u,t,i,e)=>{typeof k.emitWarning=="function"?k.emitWarning(u,t,i,e):console.error(`[${i}] ${t}: ${u}`);},q=u=>!V.has(u);var z=u=>!!u&&u===Math.floor(u)&&u>0&&isFinite(u),B=u=>z(u)?u<=Math.pow(2,8)?Uint8Array:u<=Math.pow(2,16)?Uint16Array:u<=Math.pow(2,32)?Uint32Array:u<=Number.MAX_SAFE_INTEGER?R:null:null,R=class extends Array{constructor(t){super(t),this.fill(0);}},x=class u{heap;length;static#l=false;static create(t){let i=B(t);if(!i)return [];u.#l=true;let e=new u(t,i);return u.#l=false,e}constructor(t,i){if(!u.#l)throw new TypeError("instantiate Stack using Stack.create(n)");this.heap=new i(t),this.length=0;}push(t){this.heap[this.length++]=t;}pop(){return this.heap[--this.length]}},j=class u{#l;#f;#p;#R;#b;#U;#I;#S;get perf(){return this.#S}ttl;ttlResolution;ttlAutopurge;updateAgeOnGet;updateAgeOnHas;allowStale;noDisposeOnSet;noUpdateTTL;maxEntrySize;sizeCalculation;noDeleteOnFetchRejection;noDeleteOnStaleGet;allowStaleOnFetchAbort;allowStaleOnFetchRejection;ignoreFetchAbort;staleFetchTimeout;backgroundFetchSize;#n;#w=0;#_;#s;#i;#t;#c;#u;#o;#h;#y;#r;#F;#T;#d;#g;#v;#P;#a;#L;static unsafeExposeInternals(t){return {starts:t.#T,ttls:t.#d,autopurgeTimers:t.#g,sizes:t.#F,keyMap:t.#s,keyList:t.#i,valList:t.#t,next:t.#c,prev:t.#u,get head(){return t.#o},get tail(){return t.#h},free:t.#y,isBackgroundFetch:i=>t.#e(i),backgroundFetch:(i,e,s,n)=>t.#k(i,e,s,n),moveToTail:i=>t.#j(i),indexes:i=>t.#A(i),rindexes:i=>t.#E(i),isStale:i=>t.#m(i)}}get max(){return this.#l}get maxSize(){return this.#f}get calculatedSize(){return this.#_}get size(){return this.#n}get fetchMethod(){return this.#U}get memoMethod(){return this.#I}get dispose(){return this.#p}get onInsert(){return this.#R}get disposeAfter(){return this.#b}constructor(t){let{max:i=0,ttl:e,ttlResolution:s=1,ttlAutopurge:n,updateAgeOnGet:h,updateAgeOnHas:l,allowStale:r,dispose:o,onInsert:c,disposeAfter:d,noDisposeOnSet:y,noUpdateTTL:f,maxSize:b=0,maxEntrySize:_=0,sizeCalculation:A,fetchMethod:v,memoMethod:E,noDeleteOnFetchRejection:O,noDeleteOnStaleGet:a,allowStaleOnFetchRejection:m,allowStaleOnFetchAbort:p,ignoreFetchAbort:w,staleFetchTimeout:F,backgroundFetchSize:T=1,perf:g}=t;if(T!==0&&!z(T))throw new TypeError("backgroundFetchSize must be a nonnegative integer");if(this.backgroundFetchSize=T,g!==void 0&&typeof g?.now!="function")throw new TypeError("perf option must have a now() method if specified");if(this.#S=g??H.defaultPerf,i!==0&&!z(i))throw new TypeError("max option must be a nonnegative integer");let W=i?B(i):Array;if(!W)throw new Error("invalid max value: "+i);if(this.#l=i,this.#f=b,this.maxEntrySize=_||this.#f,this.sizeCalculation=A,this.sizeCalculation){if(!this.#f&&!this.maxEntrySize)throw new TypeError("cannot set sizeCalculation without setting maxSize or maxEntrySize");if(typeof this.sizeCalculation!="function")throw new TypeError("sizeCalculation set to non-function")}if(E!==void 0&&typeof E!="function")throw new TypeError("memoMethod must be a function if defined");if(this.#I=E,v!==void 0&&typeof v!="function")throw new TypeError("fetchMethod must be a function if specified");if(this.#U=v,this.#P=!!v,this.#s=new Map,this.#i=Array.from({length:i}).fill(void 0),this.#t=Array.from({length:i}).fill(void 0),this.#c=new W(i),this.#u=new W(i),this.#o=0,this.#h=0,this.#y=x.create(i),this.#n=0,this.#_=0,typeof o=="function"&&(this.#p=o),typeof c=="function"&&(this.#R=c),typeof d=="function"?(this.#b=d,this.#r=[]):(this.#b=void 0,this.#r=void 0),this.#v=!!this.#p,this.#L=!!this.#R,this.#a=!!this.#b,this.noDisposeOnSet=!!y,this.noUpdateTTL=!!f,this.noDeleteOnFetchRejection=!!O,this.allowStaleOnFetchRejection=!!m,this.allowStaleOnFetchAbort=!!p,this.ignoreFetchAbort=!!w,this.staleFetchTimeout=F||0,this.staleFetchTimeout&&!z(this.staleFetchTimeout))throw new TypeError("staleFetchTimeout must be a positive integer if specified");if(this.maxEntrySize!==0){if(this.#f!==0&&!z(this.#f))throw new TypeError("maxSize must be a positive integer if specified");if(!z(this.maxEntrySize))throw new TypeError("maxEntrySize must be a positive integer if specified");if(this.#f!==0&&this.maxEntrySize>this.#f)throw new TypeError("maxEntrySize cannot be larger than maxSize");this.#Y();}if(this.allowStale=!!r,this.noDeleteOnStaleGet=!!a,this.updateAgeOnGet=!!h,this.updateAgeOnHas=!!l,this.ttlResolution=z(s)||s===0?s:1,this.ttlAutopurge=!!n,this.ttl=e||0,this.ttl){if(!z(this.ttl))throw new TypeError("ttl must be a positive integer if specified");this.#V();}if(this.#l===0&&this.ttl===0&&this.#f===0)throw new TypeError("At least one of max, maxSize, or ttl is required");if(!this.ttlAutopurge&&!this.#l&&!this.#f){let M="LRU_CACHE_UNBOUNDED";q(M)&&(V.add(M),N("TTL caching without ttlAutopurge, max, or maxSize can result in unbounded memory consumption.","UnboundedCacheWarning",M,u));}}getRemainingTTL(t){return this.#s.has(t)?1/0:0}#V(){let t=new R(this.#l),i=new R(this.#l);this.#d=t,this.#T=i;let e=this.ttlAutopurge?Array.from({length:this.#l}):void 0;this.#g=e,this.#B=(r,o,c=this.#S.now())=>{i[r]=o!==0?c:0,t[r]=o,s(r,o);},this.#M=r=>{i[r]=t[r]!==0?this.#S.now():0,s(r,t[r]);};let s=this.ttlAutopurge?(r,o)=>{if(e?.[r]&&(clearTimeout(e[r]),e[r]=void 0),o&&o!==0&&e){let c=Math.min(o+1,2147483647),d=setTimeout(()=>{this.#m(r)?(this.#z(this.#i[r],"expire"),e[r]=void 0):s(r,l(r)||1);},c);d.unref&&d.unref(),e[r]=d;}}:()=>{};this.#O=(r,o)=>{if(t[o]){let c=t[o],d=i[o];if(!c||!d)return;r.ttl=c,r.start=d,r.now=n||h();let y=r.now-d;r.remainingTTL=c-y;}};let n=0,h=()=>{let r=this.#S.now();if(this.ttlResolution>0){n=r;let o=setTimeout(()=>n=0,this.ttlResolution);o.unref&&o.unref();}return r};this.getRemainingTTL=r=>{let o=this.#s.get(r);return o===void 0?0:l(o)};let l=r=>{let o=t[r],c=i[r];if(!o||!c)return 1/0;let d=(n||h())-c;return o-d};this.#m=r=>{let o=i[r],c=t[r];return !!c&&!!o&&(n||h())-o>c};}#M=()=>{};#O=()=>{};#B=()=>{};#m=()=>false;#Y(){let t=new R(this.#l);this.#_=0,this.#F=t,this.#W=i=>{this.#_-=t[i],t[i]=0;},this.#H=(i,e,s,n)=>{if(!z(s)){if(this.#e(e))return this.backgroundFetchSize;if(n){if(typeof n!="function")throw new TypeError("sizeCalculation must be a function");if(s=n(e,i),!z(s))throw new TypeError("sizeCalculation return invalid (expect positive integer)")}else throw new TypeError("invalid size value (must be positive integer). When maxSize or maxEntrySize is used, sizeCalculation or size must be set.")}return s},this.#C=(i,e,s)=>{if(t[i]=e,this.#f){let n=this.#f-t[i];for(;this.#_>n;)this.#G(true);}this.#_+=t[i],s&&(s.entrySize=e,s.totalCalculatedSize=this.#_);};}#W=t=>{};#C=(t,i,e)=>{};#H=(t,i,e,s)=>{if(e||s)throw new TypeError("cannot set size without setting maxSize or maxEntrySize on cache");return 0};*#A({allowStale:t=this.allowStale,once:i=true}={}){if(this.#n){let e=this.#w,s=[],n;for(let h=this.#h;this.#N(h);){let l=false;if(i&&(n===void 0&&e!==this.#w&&(n=new Set(s)),n===void 0?s.push(h):n.has(h)?l=true:n.add(h)),!l&&(t||!this.#m(h))&&(yield h),h===this.#o)break;h=this.#u[h];}}}*#E({allowStale:t=this.allowStale,once:i=true}={}){if(this.#n){let e=this.#w,s=[],n;for(let h=this.#o;this.#N(h);){let l=false;i&&(n===void 0&&e!==this.#w&&(n=new Set(s)),n===void 0?s.push(h):n.has(h)?l=true:n.add(h));let r=h===this.#h;if(!l&&(t||!this.#m(h))&&(yield h),h!==this.#h)h=this.#c[h];else {if(r||!i)break;h=this.#o;}}}}#N(t){return t!==void 0&&this.#s.get(this.#i[t])===t}*entries(){for(let t of this.#A())this.#t[t]!==void 0&&this.#i[t]!==void 0&&!this.#e(this.#t[t])&&(yield [this.#i[t],this.#t[t]]);}*rentries(){for(let t of this.#E())this.#t[t]!==void 0&&this.#i[t]!==void 0&&!this.#e(this.#t[t])&&(yield [this.#i[t],this.#t[t]]);}*keys(){for(let t of this.#A()){let i=this.#i[t];i!==void 0&&!this.#e(this.#t[t])&&(yield i);}}*rkeys(){for(let t of this.#E()){let i=this.#i[t];i!==void 0&&!this.#e(this.#t[t])&&(yield i);}}*values(){for(let t of this.#A())this.#t[t]!==void 0&&!this.#e(this.#t[t])&&(yield this.#t[t]);}*rvalues(){for(let t of this.#E())this.#t[t]!==void 0&&!this.#e(this.#t[t])&&(yield this.#t[t]);}[Symbol.iterator](){return this.entries()}[Symbol.toStringTag]="LRUCache";find(t,i={}){for(let e of this.#A()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;if(n!==void 0&&t(n,this.#i[e],this))return this.#x(this.#i[e],i)}}forEach(t,i=this){for(let e of this.#A()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;n!==void 0&&t.call(i,n,this.#i[e],this);}}rforEach(t,i=this){for(let e of this.#E()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;n!==void 0&&t.call(i,n,this.#i[e],this);}}purgeStale(){let t=false;for(let i of this.#E({allowStale:true,once:false}))this.#m(i)&&(this.#z(this.#i[i],"expire"),t=true);return t}info(t){let i=this.#s.get(t);if(i===void 0)return;let e=this.#t[i],s=this.#e(e)?e.__staleWhileFetching:e;if(s===void 0)return;let n={value:s};if(this.#d&&this.#T){let h=this.#d[i],l=this.#T[i];if(h&&l){let r=h-(this.#S.now()-l);n.ttl=r,n.start=Date.now();}}return this.#F&&(n.size=this.#F[i]),n}dump(){let t=[];for(let i of this.#A({allowStale:true})){let e=this.#i[i],s=this.#t[i],n=this.#e(s)?s.__staleWhileFetching:s;if(n===void 0||e===void 0)continue;let h={value:n};if(this.#d&&this.#T){h.ttl=this.#d[i];let l=this.#S.now()-this.#T[i];h.start=Math.floor(Date.now()-l);}this.#F&&(h.size=this.#F[i]),t.unshift([e,h]);}return t}load(t){this.clear();for(let[i,e]of t){let s={...e};if(s.start){let n=Date.now()-s.start;s.start=this.#S.now()-n;}this.#D(i,e.value,s);}}set(t,i,e={}){let{status:s=S.metrics.hasSubscribers?{}:void 0}=e;s&&(s.op="set",s.key=t,i!==void 0&&(s.value=i),s.cache=this);let n=this.#D(t,i,e,void 0,s);return s&&S.metrics.hasSubscribers&&S.metrics.publish(s),n}#D(t,i,e,s,n=e.status){let{ttl:h=this.ttl,start:l,noDisposeOnSet:r=this.noDisposeOnSet,sizeCalculation:o=this.sizeCalculation}=e,c=this.#e(i);if(i===void 0)return n&&(n.set="deleted"),this.delete(t),this;let{noUpdateTTL:d=this.noUpdateTTL}=e;n&&!c&&(n.value=i);let y=this.#H(t,i,e.size||0,o,n);if(this.maxEntrySize&&y>this.maxEntrySize)return this.#z(t,"set"),n&&(n.set="miss",n.maxEntrySizeExceeded=true),this;let f=this.#n===0?void 0:this.#s.get(t);if(f===void 0)f=this.#n===0?this.#h:this.#y.length!==0?this.#y.pop():this.#n===this.#l?this.#G(false):this.#n,this.#i[f]=t,this.#t[f]=i,this.#s.set(t,f),this.#c[this.#h]=f,this.#u[f]=this.#h,this.#h=f,this.#n++,this.#C(f,y,n),n&&(n.set="add"),d=false,this.#L&&!c&&this.#R?.(i,t,"add");else {this.#j(f);let b=this.#t[f];if(i!==b){if(this.#e(b)){if(b!==s&&b.__abortController.abort(new Error("replaced")),!r){let{__staleWhileFetching:_}=b;_!==void 0&&_!==i&&(this.#v&&this.#p?.(_,t,"set"),this.#a&&this.#r?.push([_,t,"set"]));}}else r||(this.#v&&this.#p?.(b,t,"set"),this.#a&&this.#r?.push([b,t,"set"]));if(this.#W(f),this.#C(f,y,n),this.#t[f]=i,!c){let _=b&&this.#e(b)?b.__staleWhileFetching:b,A=_===void 0?"add":i!==_?"replace":"update";n&&(n.set=A,_!==void 0&&(n.oldValue=_)),this.#L&&this.onInsert?.(i,t,A);}}else c||(this.#W(f),this.#C(f,y,n),n&&(n.set="update"),this.#L&&this.onInsert?.(i,t,"update"));}if(h!==0&&!this.#d&&this.#V(),this.#d&&(d||this.#B(f,h,l),n&&this.#O(n,f)),this.#a&&this.#r){let b=this.#r,_;for(;_=b?.shift();)this.#b?.(..._);}return this}pop(){try{for(;this.#n;){let t=this.#t[this.#o];if(this.#G(!0),this.#e(t)){if(t.__staleWhileFetching!==void 0)return t.__staleWhileFetching}else if(t!==void 0)return t}}finally{if(this.#a&&this.#r){let t=this.#r,i;for(;i=t?.shift();)this.#b?.(...i);}}}#G(t){let i=this.#o;this.#w++;let e=this.#i[i],s=this.#t[i],n=this.#e(s);n&&s.__abortController.abort(new Error("evicted"));let h=n?s.__staleWhileFetching:s;return (this.#v||this.#a)&&h!==void 0&&(this.#v&&this.#p?.(h,e,"evict"),this.#a&&this.#r?.push([h,e,"evict"])),this.#W(i),this.#g?.[i]&&(clearTimeout(this.#g[i]),this.#g[i]=void 0),t&&(this.#i[i]=void 0,this.#t[i]=void 0,this.#y.push(i)),this.#n===1?(this.#o=this.#h=0,this.#y.length=0):this.#o=this.#c[i],this.#s.delete(e),this.#n--,i}has(t,i={}){let{status:e=S.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="has",e.key=t,e.cache=this);let s=this.#J(t,i,e);return S.metrics.hasSubscribers&&S.metrics.publish(e),s}#J(t,i={},e=i.status){let{updateAgeOnHas:s=this.updateAgeOnHas}=i,n=this.#s.get(t);if(n!==void 0){let h=this.#t[n];if(this.#e(h)&&h.__staleWhileFetching===void 0)return  false;if(this.#m(n))e&&(e.has="stale",this.#O(e,n));else return s&&this.#M(n),e&&(e.has="hit",this.#O(e,n)),true}else e&&(e.has="miss");return  false}peek(t,i={}){let{status:e=C()?{}:void 0}=i;e&&(e.op="peek",e.key=t,e.cache=this);let s=this.#K(t,i,e);return S.metrics.hasSubscribers&&S.metrics.publish(e),s}#K(t,i,e=i.status){let{allowStale:s=this.allowStale}=i,n=this.#s.get(t);if(n===void 0||!s&&this.#m(n)){e&&(e.peek=n===void 0?"miss":"stale");return}let h=this.#t[n],l=this.#e(h)?h.__staleWhileFetching:h;return e&&(l!==void 0?(e.peek="hit",e.value=l):e.peek="miss"),l}#k(t,i,e,s){let n=i===void 0?void 0:this.#t[i];if(this.#e(n))return n;let h=new AbortController,{signal:l}=e,r=()=>h.abort(l?.reason),o,c=()=>{l?.removeEventListener("abort",r),o&&h.signal.removeEventListener("abort",o);};l?.aborted?h.abort(l.reason):l?.addEventListener("abort",r);let d={signal:h.signal,options:e,context:s},y=false,f,b=(a,m=false)=>{if(!f)return queueMicrotask(()=>b(a,m)),a;if(y&&!m)return e.status&&(e.status.fetchTimedOut=true,e.status.returnedStale=true),f.__staleWhileFetching;c();let{aborted:p}=h.signal,w=e.ignoreFetchAbort&&a!==void 0,F=e.ignoreFetchAbort||!!(e.allowStaleOnFetchAbort&&a!==void 0);if(e.status&&(p&&!m?(e.status.fetchAborted=true,e.status.fetchError=h.signal.reason,w&&(e.status.fetchAbortIgnored=true)):e.status.fetchResolved=true),p&&!w&&!m)return A(h.signal.reason,F);let T=f,g=this.#t[i];return (g===f||g===void 0&&w&&m)&&(a===void 0?T.__staleWhileFetching!==void 0?this.#t[i]=T.__staleWhileFetching:this.#z(t,"fetch"):(e.status&&(e.status.fetchUpdated=true),this.#D(t,a,d.options,T))),a},_=a=>(c(),e.status&&(e.status.fetchRejected=true,e.status.fetchError=a),A(a,false)),A=(a,m)=>{let{aborted:p}=h.signal,w=p&&e.allowStaleOnFetchAbort,F=w||e.allowStaleOnFetchRejection,T=F||e.noDeleteOnFetchRejection,g=f;if(this.#t[i]===f&&(!T||g.__staleWhileFetching===void 0&&!(m&&w)?this.#z(t,"fetch"):w||(this.#t[i]=g.__staleWhileFetching)),F)return e.status&&g.__staleWhileFetching!==void 0&&(e.status.returnedStale=true),g.__staleWhileFetching;if(g.__returned===g)throw a},v=()=>{if(c(),this.#t[i]!==f)return;let a=f;(e.noDeleteOnFetchRejection||e.allowStaleOnFetchRejection)&&a.__staleWhileFetching!==void 0?this.#t[i]=a.__staleWhileFetching:this.#z(t,"fetch");},E=(a,m)=>{let p=this.#U?.(t,n,d),w,{staleFetchTimeout:F}=e;F&&n!==void 0&&p instanceof Promise&&(w=setTimeout(()=>{y=true,a(void 0),a=g=>b(g,true),m=v;},F),w.unref&&w.unref()),o=()=>{c(),!y&&(!e.ignoreFetchAbort||e.allowStaleOnFetchAbort)&&(clearTimeout(w),a(void 0),e.allowStaleOnFetchAbort&&(a=g=>b(g,true),m=v));};let T=o;h.signal.addEventListener("abort",T),h.signal.aborted&&T(),p&&p instanceof Promise?p.then(g=>{clearTimeout(w),a(g===void 0?void 0:g);},g=>{clearTimeout(w),m(g);}):a(p===void 0?void 0:p);};e.status&&(e.status.fetchDispatched=true),f=new Promise(E).then(b,_);let O=Object.assign(f,{__abortController:h,__staleWhileFetching:n,__returned:void 0});return i===void 0?(this.#D(t,O,{...d.options,status:void 0}),i=this.#s.get(t)):this.#t[i]=O,O}#e(t){if(!this.#P)return  false;let i=t;return !!i&&i instanceof Promise&&Object.hasOwn(i,"__staleWhileFetching")&&i.__abortController instanceof AbortController}fetch(t,i={}){let e=S.tracing.hasSubscribers,{status:s=C()?{}:void 0}=i;s&&i.context&&(s.context=i.context);let n=this.#q(t,i,s);return s&&e&&(s.trace=true,S.tracing.tracePromise(()=>n,s).catch(()=>{})),n}async#q(t,i={},e=i.status){let{allowStale:s=this.allowStale,updateAgeOnGet:n=this.updateAgeOnGet,noDeleteOnStaleGet:h=this.noDeleteOnStaleGet,ttl:l=this.ttl,noDisposeOnSet:r=this.noDisposeOnSet,size:o=0,sizeCalculation:c=this.sizeCalculation,noUpdateTTL:d=this.noUpdateTTL,noDeleteOnFetchRejection:y=this.noDeleteOnFetchRejection,allowStaleOnFetchRejection:f=this.allowStaleOnFetchRejection,ignoreFetchAbort:b=this.ignoreFetchAbort,allowStaleOnFetchAbort:_=this.allowStaleOnFetchAbort,staleFetchTimeout:A=this.staleFetchTimeout,context:v,forceRefresh:E=false,signal:O}=i;if(e&&(e.op="fetch",e.key=t,E&&(e.forceRefresh=true),e.cache=this),!this.#P)return e&&(e.fetch="get"),this.#x(t,{allowStale:s,updateAgeOnGet:n,noDeleteOnStaleGet:h,status:e});let a={allowStale:s,updateAgeOnGet:n,noDeleteOnStaleGet:h,ttl:l,noDisposeOnSet:r,size:o,sizeCalculation:c,noUpdateTTL:d,noDeleteOnFetchRejection:y,allowStaleOnFetchRejection:f,allowStaleOnFetchAbort:_,ignoreFetchAbort:b,staleFetchTimeout:A,status:e,signal:O},m=this.#s.get(t);if(m===void 0){e&&(e.fetch="miss");let p=this.#k(t,m,a,v);return p.__returned=p}else {let p=this.#t[m];if(this.#e(p)){let W=s&&p.__staleWhileFetching!==void 0;return e&&(e.fetch="inflight",W&&(e.returnedStale=true)),W?p.__staleWhileFetching:p.__returned=p}let w=this.#m(m);if(!E&&!w)return e&&(e.fetch="hit"),this.#j(m),n&&this.#M(m),e&&this.#O(e,m),p;let F=this.#k(t,m,a,v),g=F.__staleWhileFetching!==void 0&&s;return e&&(e.fetch=w?"stale":"refresh",g&&w&&(e.returnedStale=true)),g?F.__staleWhileFetching:F.__returned=F}}forceFetch(t,i={}){let e=S.tracing.hasSubscribers,{status:s=C()?{}:void 0}=i;s&&i.context&&(s.context=i.context);let n=this.#Q(t,i,s);return s&&e&&(s.trace=true,S.tracing.tracePromise(()=>n,s).catch(()=>{})),n}async#Q(t,i={},e=i.status){let s=await this.#q(t,i,e);if(s===void 0)throw new Error("fetch() returned undefined");return s}memo(t,i={}){let{status:e=S.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="memo",e.key=t,i.context&&(e.context=i.context),e.cache=this);let s=this.#Z(t,i,e);return e&&(e.value=s),S.metrics.hasSubscribers&&S.metrics.publish(e),s}#Z(t,i={},e=i.status){let s=this.#I;if(!s)throw new Error("no memoMethod provided to constructor");let{context:n,status:h=e,forceRefresh:l,...r}=i;h&&l&&(h.forceRefresh=true);let o=this.#x(t,r),c=l||o===void 0;if(h&&(h.memo=c?"miss":"hit",c||(h.value=o)),!c)return o;let d=s(t,o,{options:r,context:n});return h&&(h.value=d),this.#D(t,d,r),d}get(t,i={}){let{status:e=S.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="get",e.key=t,e.cache=this);let s=this.#x(t,i,e);return e&&(s!==void 0&&(e.value=s),S.metrics.hasSubscribers&&S.metrics.publish(e)),s}#x(t,i={},e=i.status){let{allowStale:s=this.allowStale,updateAgeOnGet:n=this.updateAgeOnGet,noDeleteOnStaleGet:h=this.noDeleteOnStaleGet}=i,l=this.#s.get(t);if(l===void 0){e&&(e.get="miss");return}let r=this.#t[l],o=this.#e(r);return e&&this.#O(e,l),this.#m(l)?o?(e&&(e.get="stale-fetching"),s&&r.__staleWhileFetching!==void 0?(e&&(e.returnedStale=true),r.__staleWhileFetching):void 0):(h||this.#z(t,"expire"),e&&(e.get="stale"),s?(e&&(e.returnedStale=true),r):void 0):(e&&(e.get=o?"fetching":"hit"),this.#j(l),n&&this.#M(l),o?r.__staleWhileFetching:r)}#$(t,i){this.#u[i]=t,this.#c[t]=i;}#j(t){t!==this.#h&&(this.#w++,t===this.#o?this.#o=this.#c[t]:this.#$(this.#u[t],this.#c[t]),this.#$(this.#h,t),this.#h=t);}delete(t){return this.#z(t,"delete")}#z(t,i){S.metrics.hasSubscribers&&S.metrics.publish({op:"delete",delete:i,key:t,cache:this});let e=false;if(this.#n!==0){let s=this.#s.get(t);if(s!==void 0)if(this.#g?.[s]&&(clearTimeout(this.#g[s]),this.#g[s]=void 0),e=true,this.#w++,this.#n===1)this.#X(i);else {this.#W(s);let n=this.#t[s],h=this.#e(n);h&&n.__abortController.abort(new Error("deleted"));let l=h?n.__staleWhileFetching:n;if(l!==void 0&&(this.#v||this.#a)&&(this.#v&&this.#p?.(l,t,i),this.#a&&this.#r?.push([l,t,i])),this.#s.delete(t),this.#i[s]=void 0,this.#t[s]=void 0,s===this.#h)this.#h=this.#u[s];else if(s===this.#o)this.#o=this.#c[s];else {let r=this.#u[s];this.#c[r]=this.#c[s];let o=this.#c[s];this.#u[o]=this.#u[s];}this.#n--,this.#y.push(s);}}if(this.#a&&this.#r?.length){let s=this.#r,n;for(;n=s?.shift();)this.#b?.(...n);}return e}clear(){return this.#X("delete")}#X(t){this.#w++;for(let i of this.#E({allowStale:true})){let e=this.#t[i],s=this.#e(e);s&&e.__abortController.abort(new Error("deleted"));let n=s?e.__staleWhileFetching:e;if(n!==void 0){let h=this.#i[i];this.#v&&this.#p?.(n,h,t),this.#a&&this.#r?.push([n,h,t]);}}if(this.#s.clear(),this.#t.fill(void 0),this.#i.fill(void 0),this.#d&&this.#T){this.#d.fill(0),this.#T.fill(0);for(let i of this.#g??[])i!==void 0&&clearTimeout(i);this.#g?.fill(void 0);}if(this.#F&&this.#F.fill(0),this.#o=0,this.#h=0,this.#y.length=0,this.#_=0,this.#n=0,this.#a&&this.#r){let i=this.#r,e;for(;e=i?.shift();)this.#b?.(...e);}}};index_min$1.LRUCache=j;
 	
 	return index_min$1;
 }
@@ -121263,8 +121602,8 @@ function requireIndex_min () {
 	if (hasRequiredIndex_min) return index_min;
 	hasRequiredIndex_min = 1;
 	(function (exports) {
-var C=(r,t)=>()=>{try{return t||r((t={exports:{}}).exports,t),t.exports}catch(e){throw t=0,e}};var ms=C(tt=>{"use strict";Object.defineProperty(tt,"__esModule",{value:!0});tt.range=tt.balanced=void 0;var Ei=(r,t,e)=>{let s=r instanceof RegExp?ps(r,e):r,i=t instanceof RegExp?ps(t,e):t,n=s!==null&&i!=null&&(0,tt.range)(s,i,e);return n&&{start:n[0],end:n[1],pre:e.slice(0,n[0]),body:e.slice(n[0]+s.length,n[1]),post:e.slice(n[1]+i.length)}};tt.balanced=Ei;var ps=(r,t)=>{let e=t.match(r);return e?e[0]:null},Oi=(r,t,e)=>{let s,i,n,o,h,a=e.indexOf(r),l=e.indexOf(t,a+1),c=a;if(a>=0&&l>0){if(r===t)return [a,l];for(s=[],n=e.length;c>=0&&!h;){if(c===a)s.push(c),a=e.indexOf(r,c+1);else if(s.length===1){let u=s.pop();u!==void 0&&(h=[u,l]);}else i=s.pop(),i!==void 0&&i<n&&(n=i,o=l),l=e.indexOf(t,c+1);c=a<l&&a>=0?a:l;}s.length&&o!==void 0&&(h=[n,o]);}return h};tt.range=Oi;});var vs=C(T=>{"use strict";Object.defineProperty(T,"__esModule",{value:!0});T.EXPANSION_MAX_REWRITES=T.EXPANSION_MAX_DEPTH=T.EXPANSION_MAX_LENGTH=T.EXPANSION_MAX=void 0;T.expand=Wi;var gs=ms(),ws="\0SLASH"+Math.random()+"\0",bs="\0OPEN"+Math.random()+"\0",xe="\0CLOSE"+Math.random()+"\0",ys="\0COMMA"+Math.random()+"\0",Ss="\0PERIOD"+Math.random()+"\0",xi=new RegExp(ws,"g"),Ci=new RegExp(bs,"g"),Mi=new RegExp(xe,"g"),ki=new RegExp(ys,"g"),Ai=new RegExp(Ss,"g"),Ri=/\\\\/g,Pi=/\\{/g,Ti=/\\}/g,Fi=/\\,/g,ji=/\\\./g;T.EXPANSION_MAX=1e5;T.EXPANSION_MAX_LENGTH=4e6;T.EXPANSION_MAX_DEPTH=1e3;T.EXPANSION_MAX_REWRITES=1e3;function _e(r){return isNaN(r)?r.charCodeAt(0):parseInt(r,10)}function Ni(r){return r.replace(Ri,ws).replace(Pi,bs).replace(Ti,xe).replace(Fi,ys).replace(ji,Ss)}function Di(r){return r.replace(xi,"\\").replace(Ci,"{").replace(Mi,"}").replace(ki,",").replace(Ai,".")}function Ee(r,t){for(let e=0;e<t.length;e++)r.push(t[e]);}function Li(r){let t=[],e="";for(;;){let s=(0,gs.balanced)("{","}",r);if(!s){let a=r.split(",");return a[0]=e+a[0],Ee(t,a),t}let{pre:i,body:n,post:o}=s,h=i.split(",");if(h[0]=e+h[0],h[h.length-1]+="{"+n+"}",!o.length)return Ee(t,h),t;e=h.pop(),Ee(t,h),r=o;}}function Wi(r,t={}){if(!r)return [];let{max:e=T.EXPANSION_MAX,maxLength:s=T.EXPANSION_MAX_LENGTH,maxDepth:i=T.EXPANSION_MAX_DEPTH,maxRewrites:n=T.EXPANSION_MAX_REWRITES}=t;return r.slice(0,2)==="{}"&&(r="\\{\\}"+r.slice(2)),Oe(Ni(r),e,s,i,0,n,!0).map(Di)}function zi(r){return "{"+r+"}"}function Bi(r){return /^-?0\d/.test(r)}function Gi(r,t){return r<=t}function Ii(r,t){return r>=t}function ct(r,t,e,s,i,n){let o=[],h=0;for(let a=0;a<r.length;a++)for(let l=0;l<e.length;l++){if(o.length>=s)return o;let c=r[a]+t+e[l];if(!(n&&!c)){if(h+c.length>i)return o;o.push(c),h+=c.length;}}return o}function $i(r,t,e,s){let i=r.split(/\.\./),n=[];if(i[0]===void 0||i[1]===void 0)return n;let o=_e(i[0]),h=_e(i[1]),a=Math.max(i[0].length,i[1].length),l=i.length===3&&i[2]!==void 0?Math.max(Math.abs(_e(i[2])),1):1,c=Gi;h<o&&(l*=-1,c=Ii);let f=i.some(Bi),p=0;for(let g=o;c(g,h)&&n.length<e;g+=l){let d;if(t)d=String.fromCharCode(g),d==="\\"&&(d="");else if(d=String(g),f){let b=a-d.length;if(b>0){let m=new Array(b+1).join("0");g<0?d="-"+m+d.slice(1):d=m+d;}}if(p+d.length>s)break;n.push(d),p+=d.length;}return n}function Oe(r,t,e,s,i,n,o){if(i>s)return [r];let h=[""],a=0,l=!1,c=!0;for(;;){let u=(0,gs.balanced)("{","}",r);if(!u)return ct(h,r,[""],t,e,l);let f=u.pre;if(/\$$/.test(f)){if(h=ct(h,f+"{"+u.body+"}",[""],t,e,l&&!u.post.length),c=!1,!u.post.length)break;r=u.post;continue}let p=/^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(u.body),g=/^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(u.body),d=p||g,b=u.body.indexOf(",")>=0;if(!d&&!b){if(a<n&&u.post.match(/,(?!,).*\}/)){a++,r=u.pre+"{"+u.body+xe+u.post,o=!0;continue}return ct(h,f+"{"+u.body+"}"+u.post,[""],t,e,l)}c&&(l=o&&!d,c=!1);let m;if(d)m=$i(u.body,g,t,e);else {let y=Li(u.body);if(y.length===1&&y[0]!==void 0&&(y=Oe(y[0],t,e,s,i+1,n,!1).map(zi),y.length===1)){if(h=ct(h,f+y[0],[""],t,e,l&&!u.post.length),!u.post.length)break;r=u.post;continue}let _=l&&!u.post.length&&!f;for(let S=0;_&&S<h.length;S++)h[S]&&(_=!1);m=[];let v=0;t:for(let S=0;S<y.length;S++){let K=Oe(y[S],t,e,s,i+1,n,!1);for(let B=0;B<K.length;B++){let U=K[B];if(!(_&&!U)){if(m.length>=t||v+U.length>e)break t;m.push(U),v+=U.length;}}}}if(h=ct(h,f,m,t,e,l&&!u.post.length),!u.post.length)break;r=u.post;}return h}});var Es=C(jt=>{"use strict";Object.defineProperty(jt,"__esModule",{value:!0});jt.numericRange=void 0;var Me=(r,t)=>r===t?{t:"lit",ch:String(r)}:{t:"class",re:new RegExp(`^[${r}-${t}]$`)},Ce=(r,t)=>t.map(e=>[Me(r,r),...e]),ut=(r,t)=>{if(!r)return [[]];let e=+r[0],s=+t[0],i=r.slice(1),n=t.slice(1);if(e===s)return Ce(e,ut(i,n));let o="0".repeat(i.length),h="9".repeat(i.length),a=[];i!==o&&a.push(...Ce(e++,ut(i,h)));let l=n===h?[]:Ce(s--,ut(o,n));return e<=s&&a.push([Me(e,s),...Array.from(i,()=>Me(0,9))]),a.push(...l),a},_s=(r,t,e)=>{if(e)return ut(String(r).padStart(e,"0"),String(t).padStart(e,"0"));let s=[];for(let i=String(r).length;i<=String(t).length;i++){let n=Math.max(r,i===1?0:10**(i-1)),o=Math.min(t,10**i-1);s.push(...ut(String(n),String(o)));}return s},Ui=(r,t)=>{let e=Number(r),s=Number(t);if(!Number.isSafeInteger(e)||!Number.isSafeInteger(s))return;e>s&&([e,s]=[s,e]);let n=/^-?0\d/.test(r)||/^-?0\d/.test(t)?Math.max(r.length,t.length):0,o=[];if(e<0){let h=_s(Math.max(-s,1),-e,n&&n-1);o.push(...h.map(a=>[{t:"lit",ch:"-"},...a]));}return s>=0&&o.push(..._s(Math.max(e,0),s,n)),o};jt.numericRange=Ui;});var Os=C(Nt=>{"use strict";Object.defineProperty(Nt,"__esModule",{value:!0});Nt.parseClass=void 0;var qi={"[:alnum:]":["\\p{L}\\p{Nl}\\p{Nd}"],"[:alpha:]":["\\p{L}\\p{Nl}"],"[:ascii:]":["\\x00-\\x7f"],"[:blank:]":["\\p{Zs}\\t"],"[:cntrl:]":["\\p{Cc}"],"[:digit:]":["\\p{Nd}"],"[:graph:]":["\\p{Z}\\p{C}",!0],"[:lower:]":["\\p{Ll}"],"[:print:]":["\\p{C}",!0],"[:punct:]":["\\p{P}\\p{S}"],"[:space:]":["\\p{Z}\\t\\r\\n\\v\\f"],"[:upper:]":["\\p{Lu}"],"[:word:]":["\\p{L}\\p{Nl}\\p{Nd}\\p{Pc}"],"[:xdigit:]":["A-Fa-f0-9"]},ft=r=>r.replace(/[[\]\\-]/g,"\\$&"),ke=/$./,Hi=(r,t,e=!1,s)=>{let i=m=>{let y=s?m.normalize(s):m;return [...y].length===1?y:m},n=t;if(r.charAt(n)!=="[")throw new Error("not in a brace expression");let o=[],h=[],a=n+1,l=!1,c=!1,u=!1,f=n,p="";t:for(;a<r.length;){let m=String.fromCodePoint(r.codePointAt(a));if((m==="!"||m==="^")&&a===n+1){u=!0,a++;continue}if(m==="]"&&l&&!c){f=a+1;break}if(l=!0,m==="\\"&&!c){c=!0,a++;continue}if(m==="["&&!c){for(let[_,[v,S]]of Object.entries(qi))if(r.startsWith(_,a)){if(p)return [ke,r.length-n];a+=_.length,S?h.push(v):o.push(v);continue t}}c=!1;let y=i(m);if(p){y.codePointAt(0)>p.codePointAt(0)?o.push(ft(p)+"-"+ft(y)):y===p&&o.push(ft(y)),p="",a+=m.length;continue}if(r.startsWith("-]",a+m.length)){o.push(ft(y+"-")),a+=m.length+1;continue}if(r.startsWith("-",a+m.length)){p=y,a+=m.length+1;continue}o.push(ft(y)),a+=m.length;}if(f<a)return [ke,0];if(!o.length&&!h.length)return [ke,r.length-n];let g="["+(u?"^":"")+o.join("")+"]",d="["+(u?"":"^")+h.join("")+"]",b="^"+(o.length&&h.length?"("+g+"|"+d+")":o.length?g:d);return [new RegExp(b,e?"iu":"u"),f-n]};Nt.parseClass=Hi;});var Ns=C(Wt=>{"use strict";Object.defineProperty(Wt,"__esModule",{value:!0});Wt.Matcher=void 0;var Xi=Es(),Ki=Os(),Ae={t:"match",id:0},Vi="!?+*@",et=r=>({t:"lit",ch:r}),Yi=r=>r.replace(/[\\^$.*+?()[\]{}|/]/g,"\\$&"),ks=r=>new RegExp(`^${Yi(r)}$`,"iu"),Dt=new Map,As=r=>{let t=Dt.get(r);return t||(t=ks(r),Dt.size>=1e3&&Dt.clear(),Dt.set(r,t)),t},Fe=(r,t)=>{if(t===r.ch)return !0;if(!r.re)return !1;let e=t.charCodeAt(0);if(e>=128)return r.re.test(t);let s=r.ascii??=new Uint8Array(128);return s[e]||=r.re.test(t)?1:2,s[e]===1},Ji=(r,t,e,s,i)=>{let n=[];for(let o=0;o<r.length;){let h=String.fromCodePoint(r.codePointAt(o));if(i){let a=h==="\\"&&r.startsWith(i,o+1)?1:0;if(a||h===i){let l=o+a+i.length,c=r.indexOf(i,l),u=/^(-?\d+)\.\.(-?\d+)$/.exec(r.slice(l,c)),f=c!==-1&&u&&(0,Xi.numericRange)(u[1],u[2]);if(f){n.push({t:"ext",type:"@",alts:f}),o=c+i.length;continue}}}if(h==="\\"){let a=r.codePointAt(o+1),l=a===void 0?h:String.fromCodePoint(a);n.push(et(l)),o+=1+l.length;continue}if(h==="["){let[a,l]=(0,Ki.parseClass)(r,o,t,s);if(l){n.push({t:"class",re:a}),o+=l;continue}}if(!e&&Vi.includes(h)&&r[o+1]==="("){n.push({t:"open",type:h}),o+=2;continue}n.push(!e&&h==="|"?{t:"bar"}:!e&&h===")"?{t:"close"}:h==="*"?{t:"star"}:h==="?"?{t:"any"}:et(h)),o+=h.length;}return n},Zi=r=>{let t=new Map,e=[];return r.forEach((s,i)=>{s.t==="open"?e.push(i):s.t==="close"&&e.length&&t.set(e.pop(),i);}),t},Rs=(r,t,e,s,i)=>{let n=[],o=[n];for(let h=e;h<s;h++){let a=r[h],l=t.get(h);if(a.t==="open"&&l!==void 0){let c=Rs(r,t,h+1,l,!1);n.push({t:"ext",type:a.type,alts:c}),h=l;}else a.t==="bar"&&!i?o.push(n=[]):a.t==="open"?n.push(et(a.type),et("(")):a.t==="bar"?n.push(et("|")):a.t==="close"?n.push(et(")")):n.push(a);}return o},Ps=(r,t)=>{let e=[],s="",i=()=>{for(let n of s.normalize(t))e.push(et(n));s="";};for(let n of r){if(n.t==="lit"){s+=n.ch;continue}i(),e.push(n.t==="ext"?{...n,alts:n.alts.map(o=>Ps(o,t))}:n);}return i(),e},Qi=(r,t)=>{let e=1,s=h=>({t:"split",id:e++,out:h}),i=(h,a)=>h.reduceRight((l,c)=>n(c,l),a),n=(h,a)=>{switch(h.t){case "lit":let f=t?As(h.ch):void 0;return {t:"lit",id:e++,ch:h.ch,re:f,next:a};case "any":case "star":return {t:h.t,id:e++,next:a};case "class":return {t:"class",id:e++,re:h.re,next:a}}let l=f=>h.alts.map(p=>i(p,f));switch(h.type){case "@":return s(l(a));case "?":return s([a,...l(a)]);case "!":return {t:"neg",id:e++,sub:s(l(Ae)),next:a}}let c=s([]),u=s(l(c));return c.out.push(a,u),h.type==="*"?c:u};return [i(r,Ae),e]},tn=r=>{let t=[],e=new Set,s=n=>n.t==="match"?"match":String(n.id),i=(n,o)=>{if(n.t==="match"||e.has(n))return;e.add(n);let h=a=>t.push(`${o}${n.id}: ${a}`);switch(n.t){case "split":h(`split -> ${n.out.map(s).join(", ")}`);for(let a of n.out)i(a,o);return;case "neg":return h(`!(${s(n.sub)}) -> ${s(n.next)}`),i(n.sub,o+"  "),i(n.next,o);case "lit":h(`${JSON.stringify(n.ch)} -> ${s(n.next)}`);break;case "class":h(`${n.re} -> ${s(n.next)}`);break;default:h(`${n.t==="any"?"?":"*"} -> ${s(n.next)}`);}i(n.next,o);};return i(r,""),[`start -> ${s(r)}`,...t].join(`
-`)},Re=class{gen;threads=[];match=!1;runs=[];ids=[];constructor(t){this.gen=t;}get dead(){return !this.threads.length&&!this.match&&!this.runs.length}},Ts=(r,t)=>r.ids.length!==t.ids.length||r.runs.length!==t.runs.length||r.ids.some((e,s)=>e!==t.ids[s])?!1:r.runs.every(e=>t.runs.some(s=>s.neg===e.neg&&Ts(s.state,e.state))),xs=r=>({has:new Float64Array(r),seen:new Float64Array(r),gen:0}),dt=class{dots;dotStart;#t;constructor(t,e,s){this.dots=t,this.dotStart=e,this.#t=s;}state(){return new Re(++this.#t.gen)}done(t){return t.ids=t.threads.map(e=>e.id).sort((e,s)=>e-s),t.match&&t.ids.unshift(Ae.id),t}#n(t,e){let{seen:s}=this.#t;return s[e.id]===t.gen?!1:(s[e.id]=t.gen,!0)}#e(t,e){let{has:s}=this.#t;return s[e.id]===t.gen?!1:(s[e.id]=t.gen,t.threads.push(e),!0)}restricted(t,e){return e&&(this.dots||this.dotStart&&t===0)}add(t,e,s,i){switch(e.t){case "split":if(!this.#n(t,e))return;for(let o of e.out)this.add(t,o,s,i);return;case "neg":if(!this.#n(t,e))return;let n=this.state();return this.add(n,e.sub,s,!1),this.done(n),this.addRun(t,{t:"run",neg:e,state:n},s,i);case "star":if(this.restricted(s,i))return;this.#e(t,e)&&this.add(t,e.next,s,i);return;case "match":t.match=!0;return;default:this.#e(t,e);}}addRun(t,e,s,i){for(let n of t.runs)if(n.neg===e.neg&&Ts(n.state,e.state))return;t.runs.push(e),e.state.match||this.add(t,e.neg.next,s,i);}step(t,e,s,i){let n=this.state();for(let o of t.threads)switch(o.t){case "lit":Fe(o,e)&&this.add(n,o.next,s+1,i);break;case "any":this.restricted(s,i)||this.add(n,o.next,s+1,i);break;case "class":!this.restricted(s,i)&&o.re.test(e)&&this.add(n,o.next,s+1,i);break;case "star":this.restricted(s,i)||this.add(n,o,s+1,i);}if(!this.restricted(s,i))for(let o of t.runs){if(o.state.dead){this.addRun(n,o,s+1,i);continue}let h=this.step(o.state,e,s,!1);this.addRun(n,{t:"run",neg:o.neg,state:h},s+1,i);}return this.done(n)}},Fs=r=>{let t=r.ids.join();if(!r.runs.length)return t;let e=r.runs.map(s=>`${s.neg.id}(${Fs(s.state)})`);return `${t}|${e.sort().join("|")}`},en=1<<18,Pe=class{#t;#n=new Map;#e=0;#a;#r;#d;#l;constructor(t,e){this.#t=t,this.#d=new dt(!1,!1,e),this.#l=new dt(!1,!0,e);}#f(t){return {state:t,match:t.match,dead:t.dead,next:new Map}}#o(t){let e=Fs(t),s=this.#n.get(e);if(s)return s;this.#e>en&&this.#m();let i=this.#f(t);return this.#n.set(e,i),this.#e+=e.length+1,i}#m(){this.#n.clear(),this.#e=0,this.#a=void 0,this.#r=void 0;}start(t){if(t){if(this.#r)return this.#r;let s=this.#l.state();return this.#l.add(s,this.#t,0,!0),this.#r=this.#f(this.#l.done(s))}if(this.#a)return this.#a;let e=this.#d.state();return this.#d.add(e,this.#t,0,!0),this.#a=this.#o(this.#d.done(e))}next(t,e){let s=e.charCodeAt(0),i=s<128?void 0:t.next.get(e);if(i)return i;let n=t===this.#r?this.#o(this.#l.step(t.state,e,0,!0)):this.#o(this.#d.step(t.state,e,1,!0));return s<128?(t.ascii||(t.ascii=new Array(128),this.#e+=128),t.ascii[s]=n):t.next.set(e,n),this.#e++,n}},sn=r=>{let t=[];for(let e=r;e.t!=="match";e=e.next){if(e.t==="split"||e.t==="neg")return;t.push(e);}return t},nn=(r,t,e,s)=>{let i=0,n=e,o=-1,h=0;for(;n<s;){let a=r[i];if(a?.t==="star"){o=i++,h=n;continue}let l=t[n];if(a&&(a.t==="any"||a.t==="lit"&&Fe(a,l)||a.t==="class"&&a.re.test(l))){i++,n++;continue}if(o===-1)return !1;i=o+1,n=++h;}for(;r[i]?.t==="star";)i++;return i===r.length},js=r=>{let t=0,e=0;for(let s of r){let[i,n]=rn(s);t+=i,e+=n;}return [t,e]},rn=r=>{if(r.t==="star")return [0,1/0];if(r.t!=="ext")return [1,1];if(r.type==="!")return [0,1/0];let t=r.alts.map(js),e=Math.min(...t.map(n=>n[0])),s=Math.max(...t.map(n=>n[1])),i=s===0?0:1/0;return r.type==="@"?[e,s]:r.type==="?"?[0,s]:r.type==="*"?[0,i]:[e,i]},Cs=(r,t,e)=>{for(let s=0;s<r.length;s++)if(!Fe(r[s],t[e+s]))return !1;return !0},on=/[/\ud800-\udfff]/,hn=/[\ud800-\udfff]/,Lt=r=>hn.test(r)?[...r]:r,Ms=r=>{if(r.includes("/"))throw new Error("can only match a single path portion, got: "+r)},Te=class{pattern;options;#t;#n;#e;#a;#r;#d=!1;#l;#f;#o=!1;#m=0;#c=1/0;#h=[];#i=[];#b;#E;#y=!1;#g;#w;constructor(t,e={}){if(t.includes("/"))throw new Error("can only match a single path portion, got pattern: "+t);this.pattern=t,this.options=e;let{nocase:s=!1,noext:i=!1,normalize:n}=e;this.#w=n===!0?"NFC":n||void 0;let o=/^[?*+@]\(\)$/.test(t),h=Ji(t,s,i||o,this.#w,e.rangeMark),[a]=Rs(h,Zi(h),0,h.length,!0);this.#w&&(a=Ps(a,this.#w));let[l,c]=Qi(a,s);if(this.#t=l,this.#n=c,a.every(u=>u.t==="lit"))this.#r=a.map(u=>u.ch).join(""),this.#d=s;else {let u=g=>g.t!=="lit"?void 0:s?{ch:g.ch,re:As(g.ch)}:{ch:g.ch};for(let g of a){let d=u(g);if(!d)break;this.#h.push(d);}for(let g=a.length-1;g>=0;g--){let d=u(a[g]);if(!d)break;this.#i.unshift(d);}this.#y=!!(this.#h.length||this.#i.length),s||(this.#b=this.#h.map(g=>g.ch).join(""),this.#E=this.#i.map(g=>g.ch).join("")),this.#f=sn(this.#t)?.slice(this.#h.length,-this.#i.length||void 0),this.#o=!!this.#f?.every(g=>g.t==="star"||g.t==="any");let[f,p]=js(a);this.#m=f,this.#c=p;}}test(t){return this.#w?(Ms(t),this.#p(t.normalize(this.#w))):on.test(t)?(Ms(t),this.#p(t,[...t])):this.#p(t,t)}testUnchecked(t){return this.#p(this.#w?t.normalize(this.#w):t)}#p(t,e){if(this.#r!==void 0)return this.#d?(this.#l??=ks(this.#r)).test(t):t===this.#r;let s=this.#m,i=this.#c;if(e===void 0){let c=t.length,u=c+1>>1;if(c<s||u>i)return !1;(u<s||c>i)&&(e=Lt(t));}if(e!==void 0&&(e.length<s||e.length>i))return !1;let n=this.#h.length;if(this.#y)if(this.#b!==void 0&&this.#E!==void 0){if(!t.startsWith(this.#b)||!t.endsWith(this.#E))return !1}else {e??=Lt(t);let c=e.length-this.#i.length;if(!Cs(this.#h,e,0)||!Cs(this.#i,e,c))return !1}let o=!this.options.dot&&t.startsWith(".");if(this.#f){if(t==="."||t===".."||o&&!n)return !1;if(this.#o)return !0;e??=Lt(t);let c=e.length-this.#i.length;return nn(this.#f,e,n,c)}if(e??=Lt(t),t==="."||t===".."){this.#e??=xs(this.#n);let c=this.#a??=new dt(!0,!1,this.#e),u=c.state();c.add(u,this.#t,0,!0);let f=c.done(u);for(let p=0;p<e.length;p++)f=c.step(f,e[p],p,!0);return f.match}this.#e??=xs(this.#n);let h=this.#g??=new Pe(this.#t,this.#e),a=h.start(o),l=e===t;for(let c=0;c<e.length;c++){if(a.dead)return !1;let u=l?t.charCodeAt(c):e[c].charCodeAt(0);a=a.ascii?.[u]??h.next(a,e[c]);}return a.match}toString(){return tn(this.#t)}};Wt.Matcher=Te;});var Ds=C(zt=>{"use strict";Object.defineProperty(zt,"__esModule",{value:!0});zt.assertValidPattern=void 0;var an=1024*64,ln=r=>{if(typeof r!="string")throw new TypeError("invalid pattern");if(r.length>an)throw new TypeError("pattern is too long")};zt.assertValidPattern=ln;});var je=C(Bt=>{"use strict";Object.defineProperty(Bt,"__esModule",{value:!0});Bt.escape=void 0;var cn=(r,{windowsPathsNoEscape:t=!1,magicalBraces:e=!1}={})=>e?t?r.replace(/[?*()[\]{}]/g,"[$&]"):r.replace(/[?*()[\]\\{}]/g,"\\$&"):t?r.replace(/[?*()[\]]/g,"[$&]"):r.replace(/[?*()[\]\\]/g,"\\$&");Bt.escape=cn;});var Ne=C(Gt=>{"use strict";Object.defineProperty(Gt,"__esModule",{value:!0});Gt.unescape=void 0;var un=(r,{windowsPathsNoEscape:t=!1,magicalBraces:e=!0}={})=>e?t?r.replace(/\[([^/\\])\]/g,"$1"):r.replace(/((?!\\).|^)\[([^/\\])\]/g,"$1$2").replace(/\\([^/])/g,"$1"):t?r.replace(/\[([^/\\{}])\]/g,"$1"):r.replace(/((?!\\).|^)\[([^/\\{}])\]/g,"$1$2").replace(/\\([^/{}])/g,"$1");Gt.unescape=un;});var Y=C(w=>{"use strict";Object.defineProperty(w,"__esModule",{value:!0});w.unescape=w.escape=w.Minimatch=w.match=w.braceExpand=w.defaults=w.filter=w.GLOBSTAR=w.sep=w.minimatch=void 0;var fn=vs(),Ls=Ns(),Ut=Ds(),dn=je(),pn=Ne(),mn=(r,t,e={})=>((0,Ut.assertValidPattern)(t),!e.nocomment&&t.charAt(0)==="#"?!1:wn(t,e).match(r));w.minimatch=mn;var ot=new Map,gn=256,wn=(r,t)=>{let e=r+"\0"+JSON.stringify(t),s=ot.get(e);return s?ot.delete(e):(s=new ht(r,{...t}),ot.size>=gn&&ot.delete(ot.keys().next().value)),ot.set(e,s),s},$s=typeof process=="object"&&process?process.env?.__MINIMATCH_TESTING_PLATFORM__||process.platform:"posix",Ws={win32:{sep:"\\"},posix:{sep:"/"}};w.sep=$s==="win32"?Ws.win32.sep:Ws.posix.sep;w.minimatch.sep=w.sep;w.GLOBSTAR=Symbol("globstar **");w.minimatch.GLOBSTAR=w.GLOBSTAR;var bn=(r,t={})=>e=>(0,w.minimatch)(e,r,t);w.filter=bn;w.minimatch.filter=w.filter;var q=(r,t={})=>Object.assign({},r,t),yn=r=>{if(!r||typeof r!="object"||!Object.keys(r).length)return w.minimatch;let t=w.minimatch;return Object.assign((s,i,n={})=>t(s,i,q(r,n)),{Minimatch:class extends t.Minimatch{constructor(i,n={}){super(i,q(r,n));}static defaults(i){return t.defaults(q(r,i)).Minimatch}},unescape:(s,i={})=>t.unescape(s,q(r,i)),escape:(s,i={})=>t.escape(s,q(r,i)),filter:(s,i={})=>t.filter(s,q(r,i)),defaults:s=>t.defaults(q(r,s)),braceExpand:(s,i={})=>t.braceExpand(s,q(r,i)),match:(s,i,n={})=>t.match(s,i,q(r,n)),sep:t.sep,GLOBSTAR:w.GLOBSTAR})};w.defaults=yn;w.minimatch.defaults=w.defaults;var Sn=(r,t={})=>((0,Ut.assertValidPattern)(r),t.nobrace||!/\{(?:(?!\{).)*\}/.test(r)?[r]:(0,fn.expand)(r,{max:t.braceExpandMax}));w.braceExpand=Sn;w.minimatch.braceExpand=w.braceExpand;var vn=100,_n=/(?<![\\$])\{(-?\d+)\.\.(-?\d+)\}/g,En=(r,t,e={})=>{let s=new ht(t,e);return r=r.filter(i=>s.match(i)),s.options.nonull&&!r.length&&r.push(t),r};w.match=En;w.minimatch.match=w.match;var zs=/[?*]|[+@!]\(.*?\)|\[|\]/,Us=(r,t)=>{let e=t+1;(r.charAt(e)==="!"||r.charAt(e)==="^")&&e++;let s=!1;for(;e<r.length;e++){let i=r.charAt(e);if(i==="]"&&s)return e;s=!0,i==="\\"&&e++;}return -1},On=(r,t)=>{if(!t&&(r==="+()"||r==="@()"))return r;let e="";for(let s=0;s<r.length;s++){let i=r.charAt(s);if(i==="\\")e+=r.charAt(++s)||i;else {if(i==="*"||i==="?")return;if(i==="["){let n=Us(r,s);if(n===-1){e+=i;continue}let o=r.slice(s+1,n);if(o.startsWith("\\")&&(o=o.slice(1)),[...o].length!==1||"!^".includes(r.charAt(s+1)))return;e+=o,s=n;}else {if(!t&&"+@!".includes(i)&&r.charAt(s+1)==="("&&r.includes(")",s+2))return;e+=i;}}}return e},xn=r=>{if(/^[?*+@]\(\)$/.test(r)||r.includes("[:"))return !1;let t=0;for(let e=0;e<r.length;e++){let s=r.charAt(e);if(s==="\\"){if(++e===r.length)return !1}else if(s==="["){let i=Us(r,e);i!==-1&&(e=i);}else if("+@!?*".includes(s)&&r.charAt(e+1)==="(")t++,e++;else if(s===")"){if(!t--)return !1}else if(s==="|"&&!t)return !1}return !t},De,Bs,V=(r,t)=>typeof r=="string"?t===r:t!==""&&r.testUnchecked(t),Gs=(r,t,e,s,i)=>V(r,t)?e:s!==void 0&&V(r,s)?i:-1,Be=r=>r==="."||r==="..",Le=r=>typeof r=="string"&&/^[a-z]:$/i.test(r),$t=r=>typeof r=="string"&&/^unc$/i.test(r),We=r=>{if(r[0]!==""||r[1]!=="")return -1;let t=r[2]!=="?"?2:$t(r[3])?4:-1,e=r[t],s=r[t+1];return t!==-1&&e!==void 0&&e!==""&&e!==w.GLOBSTAR&&s!==void 0&&s!==""&&s!==w.GLOBSTAR?t:-1},It=(r,t)=>!Be(r)&&(t||!r.startsWith(".")),pt=(r,t,e,s,i)=>{for(let n=t;n<e;){if(r.charCodeAt(n)===46){if(!s)return !0;let h=r.charCodeAt(n+1)===46?n+2:n+1;if(h>=e||qt(r.charCodeAt(h),i))return !0}let o=Ge(r,n,i);if(o===-1)return !1;for(n=o+1;n<e&&qt(r.charCodeAt(n),i);)n++;}return !1},qt=(r,t)=>t==="/"?r===47:t==="\\"?r===92:r===47||r===92,Ge=(r,t,e)=>{if(e!=="both")return r.indexOf(e,t);let s=r.indexOf("/",t),i=r.indexOf("\\",t);return s===-1?i:i===-1?s:Math.min(s,i)},Is=(r,t,e)=>e!=="both"?r.lastIndexOf(e,t):Math.max(r.lastIndexOf("/",t),r.lastIndexOf("\\",t)),ze={},ht=class{options;set;pattern;windowsPathsNoEscape;nonegate;negate;comment;empty;preserveMultipleSlashes;partial;globSet;globParts;nocase;isWindows;platform;windowsNoMagicRoot;maxGlobstarRecursion;#t;#n;#e;#a;#r=[];#d=[];#l=[];#f=new Map;#o=!1;#m;#c=new WeakMap;constructor(t,e={}){(0,Ut.assertValidPattern)(t),e=e||{},this.options=e,this.maxGlobstarRecursion=e.maxGlobstarRecursion??200,this.pattern=t,this.platform=e.platform||$s,this.isWindows=this.platform==="win32";let s="allowWindowsEscape";this.windowsPathsNoEscape=!!e.windowsPathsNoEscape||e[s]===!1,this.windowsPathsNoEscape&&(this.pattern=this.pattern.replace(/\\/g,"/")),this.preserveMultipleSlashes=!!e.preserveMultipleSlashes,this.negate=!1,this.nonegate=!!e.nonegate,this.comment=!1,this.empty=!1,this.partial=!!e.partial,this.nocase=!!this.options.nocase,this.windowsNoMagicRoot=e.windowsNoMagicRoot!==void 0?e.windowsNoMagicRoot:!!(this.isWindows&&this.nocase),this.globSet=[],this.globParts=[],this.set=[],this.#t=!this.preserveMultipleSlashes,this.#e=(e.optimizationLevel??1)>=2;let i=e.normalize;this.#a=i===!0?"NFC":i||void 0,this.make();let n=this.set.map(o=>this.#i(o));this.#l=this.set.map((o,h)=>this.#t&&o.length-1>n[h]),this.#r=this.set.map((o,h)=>{let a=this.#l[h]?o.length-1:o.length,l=o.slice(n[h]+1,a).filter(c=>typeof c=="string"&&!!c);return [...new Set(l)]}),this.#n=this.#r.some(o=>o.length),this.#d=this.set.map((o,h)=>{let[a,l,c]=o;if(this.#l[h]&&o.length===2&&a===w.GLOBSTAR&&l!==w.GLOBSTAR)return "tail";if(this.#l[h]&&e.matchBase&&o.length===1&&a!==w.GLOBSTAR&&a!=="")return "base";if(!(!this.#t||n[h]!==-1)){if(o.length===3&&a===w.GLOBSTAR&&c===w.GLOBSTAR&&l!==w.GLOBSTAR&&l!==""&&this.maxGlobstarRecursion>0)return "mid";if(o.length===2&&l===w.GLOBSTAR&&a!==w.GLOBSTAR&&a!=="")return "head"}});}#h(t){return this.#a?t.normalize(this.#a):t}#i(t){if(!this.isWindows)return -1;if(Le(t[0]))return 0;if(t[0]===""&&t[1]===""&&t[2]==="?"&&Le(t[3]))return 3;let s=We(t);return s===-1?-1:s+1}hasMagic(){if(this.options.magicalBraces&&this.set.length>1)return !0;for(let t of this.set)for(let e of t)if(typeof e!="string")return !0;return !1}make(){let t=this.pattern,e=this.options;if(!e.nocomment&&t.charAt(0)==="#"){this.comment=!0;return}if(!t){this.empty=!0;return}this.parseNegate(),this.globSet=[...new Set(this.#M())];let s=this.globSet.map(n=>this.#s(n));this.globParts=this.preprocess(s),this.#o=!0;let i=this.globParts.map((n,o,h)=>{if(this.isWindows&&this.windowsNoMagicRoot){let a=n[2]==="?"&&$t(n[3])?6:4,l=n[0]===""&&n[1]===""&&(n[2]==="?"||!zs.test(n[2]))&&n.slice(3,a).every(u=>!zs.test(u)),c=/^[a-z]:/i.test(n[0]);if(l)return [...n.slice(0,a).map(u=>this.#h(u)),...n.slice(a).map(u=>this.parse(u))];if(c)return [this.#h(n[0]),...n.slice(1).map(u=>this.parse(u))]}return n.map(a=>this.parse(a))});if(this.set=i.filter(n=>n.indexOf(!1)===-1),this.isWindows)for(let n=0;n<this.set.length;n++){let o=this.set[n];o[0]===""&&o[1]===""&&this.globParts[n][2]==="?"&&(Le(o[3])||$t(this.globParts[n][3]))&&($t(this.globParts[n][3])&&(o[3]="UNC"),o[2]="?");}e.noext||this.mergeRows(),this.#o=!1,this.set.forEach((n,o)=>{for(let h=0;h<n.length;h++)n[h]===ze&&(n[h]=this.parse(this.globParts[o][h]));});}mergeRows(){let t=!0;for(;t;){t=!1;let e=Math.max(0,...this.set.map(s=>s.length));for(let s=0;s<e;s++){let i=new Map;this.set.forEach((o,h)=>{if(!(o[s]instanceof Ls.Matcher||o[s]===ze)||!xn(this.globParts[h][s]))return;let a=[...this.globParts[h]];a[s]="";let l=`${o.length}/${a.join("/")}`,c=i.get(l);c?c.push(h):i.set(l,[h]);});let n=new Set;for(let o of i.values()){if(o.length<2)continue;let[h,...a]=o,c=`@(${o.map(u=>this.globParts[u][s]).join("|")})`;this.globParts[h][s]=c,this.set[h][s]=this.parse(c);for(let u of a)n.add(u);}n.size&&(t=!0,this.set=this.set.filter((o,h)=>!n.has(h)),this.globParts=this.globParts.filter((o,h)=>!n.has(h)));}}}preprocess(t){if(this.options.noglobstar)for(let s of t)for(let i=0;i<s.length;i++)s[i]==="**"&&(s[i]="*");let{optimizationLevel:e=1}=this.options;return e>=2?(t=this.firstPhasePreProcess(t),t=this.secondPhasePreProcess(t)):e>=1?t=this.levelOneOptimize(t):t=this.adjascentGlobstarOptimize(t),t}adjascentGlobstarOptimize(t){return t.map(e=>{let s=-1;for(;(s=e.indexOf("**",s+1))!==-1;){let i=s;for(;e[i+1]==="**";)i++;i!==s&&e.splice(s,i-s);}return e})}levelOneOptimize(t){return t.map(e=>{let s=this.#i(e)+1;return e=e.reduce((i,n)=>{let o=i[i.length-1];return n==="**"&&o==="**"?i:n===".."&&i.length>s&&o&&o!==".."&&o!=="."&&o!=="**"?(i.pop(),i):(i.push(n),i)},[]),e.length===0?[""]:e})}#b(t){let e=!this.isWindows||!t.includes("\\")?"/":t.includes("/")?"both":"\\",s=this.#t?0:-1,i="",n=0,o,h=0,a=!!this.options.dot;t:for(let l=0;l<this.set.length;l++){let c=this.set[l],u=c[c.length-1],f=s!==-1&&this.#l[l]&&u!==w.GLOBSTAR;if(f&&s===0){let d=Is(t,t.length,e);if(n=d+1,i=t.slice(n),i===""&&d>=0){let m=d;for(;m>0&&qt(t.charCodeAt(m-1),e);)m--;h=m===0?0:Is(t,m-1,e)+1,o=t.slice(h,m);}let b=this.#e&&(Be(i)||i===""&&o!==void 0&&Be(o));s=b?-1:1,f=!b;}let p=-1;if(f&&typeof u=="string"&&(p=Gs(u,i,n,o,h),p===-1))continue;if(this.#n){for(let d of this.#r[l])if(!t.includes(d))continue t}if(f&&typeof u=="object"&&(p=Gs(u,i,n,o,h),p===-1))continue;let g=this.#d[l];if(g==="base"&&f)return "yes";if(g==="tail"&&f){if(this.#e&&pt(t,0,p,!0,e))return "maybe";if(!pt(t,0,p,a,e))return "yes";continue}if(g==="mid"||g==="head"){let d=this.#y(t,c,g==="head",a,e);if(d!=="no")return d;continue}return "maybe"}return "no"}#E(t,e,s){let i=!!this.options.dot,n=t.length;if(s==="head"){if(n<2||!V(e[0],t[0]))return !1;for(let h=1;h<n;h++)if(!It(t[h],i))return !1;return !0}let o=e[1];if(s==="tail"){let h=n-1;if(!V(o,t[h])&&(t[h]!==""||n===1||!V(o,t[--h])))return !1;for(let a=0;a<h;a++)if(!It(t[a],i))return !1;return !0}for(let h=0;h<n;h++){if(V(o,t[h])&&h+1<n){let a=h+1;for(;a<n&&It(t[a],i);)a++;if(a===n)return !0}if(!It(t[h],i))return !1}return !1}#y(t,e,s,i,n){if(this.#e&&pt(t,0,t.length,!0,n))return "maybe";let o=e[s?0:1],h=0;for(let a=Ge(t,h,n);a!==-1;a=Ge(t,h,n)){let l=a+1;for(;l<t.length&&qt(t.charCodeAt(l),n);)l++;if((typeof o=="string"?a-h===o.length&&t.startsWith(o,h):a>h&&o.testUnchecked(t.slice(h,a)))&&!pt(t,l,t.length,i,n))return "yes";if(s||pt(t,h,l,i,n))return "no";h=l;}return "no"}#g(t){let e=De;return e?.f===t&&e.isWindows===this.isWindows&&e.preserveMultipleSlashes===this.preserveMultipleSlashes&&e.normalize===this.#a?e:void 0}#w(t){let{isWindows:e,preserveMultipleSlashes:s}=this,i=this.#s(e?t.split("\\").join("/"):t),n=this.#a;return n&&(i=i.map(o=>o.normalize(n))),De={f:t,isWindows:e,preserveMultipleSlashes:s,normalize:n,parts:i},De}#p(t){let e=[...t],s=!1;do{if(s=!1,!this.preserveMultipleSlashes){for(let o=1;o<e.length-1;o++){let h=e[o];o===1&&h===""&&e[0]===""||(h==="."||h==="")&&(s=!0,e.splice(o,1),o--);}e[0]==="."&&e.length===2&&(e[1]==="."||e[1]==="")&&(s=!0,e.pop());}let i=this.#i(e)+1,n=i;for(;(n=e.indexOf("..",n+1))!==-1;){let o=e[n-1];o&&o!=="."&&o!==".."&&o!=="**"&&(s=!0,e.splice(n-1,2),n=Math.max(n-2,i));}}while(s);return e.length===0?[""]:e}firstPhasePreProcess(t){let{braceExpandMax:e=1e5}=this.options,s=0,i=1e6,n=!1;do{n=!1;for(let o of t){let h=-1;for(;(h=o.indexOf("**",h+1))!==-1;){let c=h;for(;o[c+1]==="**";)c++;c>h&&o.splice(h+1,c-h);let u=o[h+1],f=o[h+2],p=o[h+3];if(u!==".."||!f||f==="."||f===".."||!p||p==="."||p==="..")continue;let g=o.length-1;if(t.length>=e||s+g>i)throw new RangeError("optimizationLevel 2: too many patterns from '**/..'");n=!0,o.splice(h,1);let d=o.slice(0);d[h]="**",s+=g,t.push(d),h--;}if(!this.preserveMultipleSlashes){for(let c=1;c<o.length-1;c++){let u=o[c];c===1&&u===""&&o[0]===""||(u==="."||u==="")&&(n=!0,o.splice(c,1),c--);}o[0]==="."&&o.length===2&&(o[1]==="."||o[1]==="")&&(n=!0,o.pop());}let a=this.#i(o)+1,l=a;for(;(l=o.indexOf("..",l+1))!==-1;){let c=o[l-1];if(c&&c!=="."&&c!==".."&&c!=="**"){n=!0;let f=l===1&&o[l+1]==="**"?["."]:[];o.splice(l-1,2,...f),o.length===0&&o.push(""),l=Math.max(l-2,a);}}}}while(n);return t}secondPhasePreProcess(t){let e=new Set,s=t.filter(o=>{let h=o.join("/");return e.has(h)?!1:(e.add(h),!0)}),i=new Map;for(let o of s){let h=[];for(let a=0;a<o.length;a++)o[a]==="*"&&h.push(a);h.length&&i.set(h.join(","),h);}if(!i.size||s.length*i.size>1e5)return s;let{dot:n}=this.options;return s.filter(o=>{for(let h of i.values()){if(h[h.length-1]>=o.length)continue;let a=[...o],l=!0,c=!1;for(let u of h){let f=o[u];if(f!=="*"){if(!f||f==="**"||!n&&f.startsWith(".")){l=!1;break}a[u]="*",c=!0;}}if(l&&c&&e.has(a.join("/")))return !1}return !0})}parseNegate(){if(this.nonegate)return;let t=this.pattern,e=!1,s=0;for(let i=0;i<t.length&&t.charAt(i)==="!";i++)e=!e,s++;s&&(this.pattern=t.slice(s)),this.negate=e;}#O(t,e,s,i){let n=0,o=0,h=this.isWindows?We(e):-1,a=h===-1?-1:We(s);if(a!==-1){let l=s[a],c=s[a+1];typeof l!="string"||typeof c!="string"?(n=h,o=a):e[h].toLowerCase()===l.toLowerCase()&&e[h+1].toLowerCase()===c.toLowerCase()&&(n=h+2,o=a+2);}else if(this.isWindows){let l=typeof t[0]=="string"&&/^[a-z]:$/i.test(t[0]),c=!l&&t[0]===""&&t[1]===""&&t[2]==="?"&&/^[a-z]:$/i.test(t[3]),u=typeof s[0]=="string"&&/^[a-z]:$/i.test(s[0]),f=!u&&s[0]===""&&s[1]===""&&s[2]==="?"&&typeof s[3]=="string"&&/^[a-z]:$/i.test(s[3]),p=c?3:l?0:void 0,g=f?3:u?0:void 0;if(typeof p=="number"&&typeof g=="number"){let[d,b]=[t[p],s[g]];d.toLowerCase()===b.toLowerCase()&&(o=g+1,n=p+1);}}return t=e,s.includes(w.GLOBSTAR)?this.#x(t,s,i,n,o):this.#S(t,s,i,n,o)}#x(t,e,s,i,n){let{head:o,body:h,tail:a,segments:l}=this.#v(e,s,n);if(o.length){let u=i+o.length;if(!this.#S(t,o,s,i,0,u))return !1;i+=o.length,n+=o.length;}let c=0;if(a.length){if(a.length+i>t.length)return !1;let u=t.length-a.length;if(this.#S(t,a,s,u,0))c=a.length;else {if(t[t.length-1]!==""||i+a.length===t.length||(u--,!this.#S(t,a,s,u,0)))return !1;c=a.length+1;}}if(!h.length){let u=!!c;for(let f=i;f<t.length-c;f++){let p=String(t[f]);if(u=!0,p==="."||p===".."||!this.options.dot&&p.startsWith("."))return !1}return s||u}return !!this.#_(t,l,t.length-c,i,0,s,0,!!c,new Set)}#v(t,e,s){let i=this.#c.get(t);i||(i=[],this.#c.set(t,i));let n=s*2+(e?1:0),o=i[n];if(o)return o;let h=t.indexOf(w.GLOBSTAR,s),a=t.lastIndexOf(w.GLOBSTAR),l=t.slice(s,h),c=t.slice(h+1,e?void 0:a),u=e?[]:t.slice(a+1),f=[[[],0]],p=f[0],g=0,d=[0];for(let m of c)m===w.GLOBSTAR?(d.push(g),p=[[],0],f.push(p)):(p[0].push(m),g++);f.forEach((m,y)=>{m[1]=g-d[y];});let b={head:l,body:c,tail:u,segments:f};return i[n]=b,b}#_(t,e,s,i,n,o,h,a,l){let c=e[n];if(!c){if(o)return i>=s||i===s-1&&t[i]==="";for(let g=i;g<s;g++){a=!0;let d=t[g];if(d==="."||d===".."||!this.options.dot&&d.startsWith("."))return !1}return a}let[u,f]=c,p=o?s:s-f;for(;i<=p;){let g=n*(t.length+1)+i;if(l.has(g))return !1;if(l.add(g),this.#S(t,u,o,i,0,i+u.length)&&h<this.maxGlobstarRecursion){let m=this.#_(t,e,s,i+u.length,n+1,o,h+1,a,l);if(m!==!1)return m}if(i===p)break;let b=t[i];if(b==="."||b===".."||!this.options.dot&&b.startsWith("."))return !1;i++;}return o||null}#S(t,e,s,i,n,o=t.length){let h,a,l,c;for(h=i,a=n,c=Math.min(o,t.length),l=e.length;h<c&&a<l;h++,a++){let u=e[a],f=t[h];if(u===!1||u===w.GLOBSTAR||!V(u,f))return !1}if(h===c&&a===l)return !0;if(h===c)return s;if(a===l)return h===c-1&&t[h]==="";throw new Error("wtf?")}braceExpand(){return (0,w.braceExpand)(this.pattern,this.options)}#M(){let{pattern:t}=this;if(this.options.nobrace)return this.braceExpand();let e=57344;for(;t.includes(String.fromCharCode(e));)if(++e>63743)return this.braceExpand();let s=String.fromCharCode(e),i=!1,n=t.replace(_n,(h,a,l)=>{let c=Number(a),u=Number(l);return !Number.isSafeInteger(c)||!Number.isSafeInteger(u)||Math.abs(c-u)+1<vn?h:(i=!0,`${s}${a}..${l}${s}`)});if(!i)return this.braceExpand();let o=(0,w.braceExpand)(n,this.options);for(let h of o)for(let a of h.split("/")){let l=a.indexOf("[");if(l!==-1&&l<a.lastIndexOf(s))return this.braceExpand()}return this.#m=s,o}parse(t){(0,Ut.assertValidPattern)(t);let e=this.options;if(t==="**")return w.GLOBSTAR;if(t==="")return "";let{nocase:s,nocaseMagicOnly:i,noext:n=!1,dot:o,normalize:h}=e,a=this.#m,l=a&&t.includes(a)?void 0:On(t,n);if(l!==void 0&&!(s&&!i&&t.toUpperCase()!==t.toLowerCase()))return this.#h(l);if(this.#o)return ze;let c=this.#f.get(t);return c||(c=new Ls.Matcher(t,{nocase:s,noext:n,dot:o,normalize:h,...a&&{rangeMark:a}}),this.#f.set(t,c)),c}#s(t){return this.preserveMultipleSlashes?t.split("/"):this.isWindows&&/^\/\/[^/]+/.test(t)?["",...t.split(/\/+/)]:t.split(/\/+/)}match(t,e=this.partial){if(this.comment)return !1;if(this.empty)return t==="";if(t==="/"&&e)return !0;let s=this.options,i=this.#g(t);if(!i){if(!e&&!this.#a&&(this.#t||this.#n)&&Bs!==t){Bs=t;let l=this.#b(t);if(l==="no")return s.flipNegate?!1:this.negate;if(l==="yes")return s.flipNegate?!0:!this.negate}i=this.#w(t);}let n=i.parts,o=this.#e?i.resolved??=this.#p(n):n,h=this.set,a=n[n.length-1];if(!a)for(let l=n.length-2;!a&&l>=0;l--)a=n[l];for(let l=0;l<h.length;l++){let c=h[l],u=e?void 0:this.#d[l];if(u==="base"?V(c[0],a):u?this.#E(o,c,u):s.matchBase&&c.length===1?this.#O([a],[a],c,e):this.#O(n,o,c,e))return s.flipNegate?!0:!this.negate}return s.flipNegate?!1:this.negate}static defaults(t){return w.minimatch.defaults(t).Minimatch}};w.Minimatch=ht;var Cn=je();Object.defineProperty(w,"escape",{enumerable:!0,get:function(){return Cn.escape}});var Mn=Ne();Object.defineProperty(w,"unescape",{enumerable:!0,get:function(){return Mn.unescape}});w.minimatch.Minimatch=ht;w.minimatch.escape=dn.escape;w.minimatch.unescape=pn.unescape;});var Ys=C(Xt=>{"use strict";var Hs=(r,t)=>()=>(t||r((t={exports:{}}).exports,t),t.exports),kn=Hs(r=>{"use strict";Object.defineProperty(r,"__esModule",{value:!0}),r.tracing=r.metrics=void 0;var t=require$$0$d;r.metrics=(0,t.channel)("lru-cache:metrics"),r.tracing=(0,t.tracingChannel)("lru-cache");}),An=Hs(r=>{"use strict";Object.defineProperty(r,"__esModule",{value:!0}),r.defaultPerf=void 0,r.defaultPerf=typeof performance=="object"&&performance&&typeof performance.now=="function"?performance:Date;});Object.defineProperty(Xt,"__esModule",{value:!0});Xt.LRUCache=void 0;var O=kn(),Rn=An(),Ie=()=>O.metrics.hasSubscribers||O.tracing.hasSubscribers,Xs=new Set,qs=typeof process=="object"&&process?process:{},Pn=(r,t,e,s)=>{typeof qs.emitWarning=="function"?qs.emitWarning(r,t,e,s):console.error(`[${e}] ${t}: ${r}`);},Tn=r=>!Xs.has(r),J=r=>!!r&&r===Math.floor(r)&&r>0&&isFinite(r),Ks=r=>J(r)?r<=Math.pow(2,8)?Uint8Array:r<=Math.pow(2,16)?Uint16Array:r<=Math.pow(2,32)?Uint32Array:r<=Number.MAX_SAFE_INTEGER?Ht:null:null,Ht=class extends Array{constructor(r){super(r),this.fill(0);}},Fn=class mt{heap;length;static#t=!1;static create(t){let e=Ks(t);if(!e)return [];mt.#t=!0;let s=new mt(t,e);return mt.#t=!1,s}constructor(t,e){if(!mt.#t)throw new TypeError("instantiate Stack using Stack.create(n)");this.heap=new e(t),this.length=0;}push(t){this.heap[this.length++]=t;}pop(){return this.heap[--this.length]}},jn=class Vs{#t;#n;#e;#a;#r;#d;#l;#f;get perf(){return this.#f}ttl;ttlResolution;ttlAutopurge;updateAgeOnGet;updateAgeOnHas;allowStale;noDisposeOnSet;noUpdateTTL;maxEntrySize;sizeCalculation;noDeleteOnFetchRejection;noDeleteOnStaleGet;allowStaleOnFetchAbort;allowStaleOnFetchRejection;ignoreFetchAbort;backgroundFetchSize;#o;#m;#c;#h;#i;#b;#E;#y;#g;#w;#p;#O;#x;#v;#_;#S;#M;#s;#P;static unsafeExposeInternals(t){return {starts:t.#x,ttls:t.#v,autopurgeTimers:t.#_,sizes:t.#O,keyMap:t.#c,keyList:t.#h,valList:t.#i,next:t.#b,prev:t.#E,get head(){return t.#y},get tail(){return t.#g},free:t.#w,isBackgroundFetch:e=>t.#u(e),backgroundFetch:(e,s,i,n)=>t.#L(e,s,i,n),moveToTail:e=>t.#K(e),indexes:e=>t.#A(e),rindexes:e=>t.#R(e),isStale:e=>t.#C(e)}}get max(){return this.#t}get maxSize(){return this.#n}get calculatedSize(){return this.#m}get size(){return this.#o}get fetchMethod(){return this.#d}get memoMethod(){return this.#l}get dispose(){return this.#e}get onInsert(){return this.#a}get disposeAfter(){return this.#r}constructor(t){let{max:e=0,ttl:s,ttlResolution:i=1,ttlAutopurge:n,updateAgeOnGet:o,updateAgeOnHas:h,allowStale:a,dispose:l,onInsert:c,disposeAfter:u,noDisposeOnSet:f,noUpdateTTL:p,maxSize:g=0,maxEntrySize:d=0,sizeCalculation:b,fetchMethod:m,memoMethod:y,noDeleteOnFetchRejection:_,noDeleteOnStaleGet:v,allowStaleOnFetchRejection:S,allowStaleOnFetchAbort:K,ignoreFetchAbort:B,backgroundFetchSize:U=1,perf:rt}=t;if(this.backgroundFetchSize=U,rt!==void 0&&typeof rt?.now!="function")throw new TypeError("perf option must have a now() method if specified");if(this.#f=rt??Rn.defaultPerf,e!==0&&!J(e))throw new TypeError("max option must be a nonnegative integer");let Se=e?Ks(e):Array;if(!Se)throw new Error("invalid max value: "+e);if(this.#t=e,this.#n=g,this.maxEntrySize=d||this.#n,this.sizeCalculation=b,this.sizeCalculation){if(!this.#n&&!this.maxEntrySize)throw new TypeError("cannot set sizeCalculation without setting maxSize or maxEntrySize");if(typeof this.sizeCalculation!="function")throw new TypeError("sizeCalculation set to non-function")}if(y!==void 0&&typeof y!="function")throw new TypeError("memoMethod must be a function if defined");if(this.#l=y,m!==void 0&&typeof m!="function")throw new TypeError("fetchMethod must be a function if specified");if(this.#d=m,this.#M=!!m,this.#c=new Map,this.#h=Array.from({length:e}).fill(void 0),this.#i=Array.from({length:e}).fill(void 0),this.#b=new Se(e),this.#E=new Se(e),this.#y=0,this.#g=0,this.#w=Fn.create(e),this.#o=0,this.#m=0,typeof l=="function"&&(this.#e=l),typeof c=="function"&&(this.#a=c),typeof u=="function"?(this.#r=u,this.#p=[]):(this.#r=void 0,this.#p=void 0),this.#S=!!this.#e,this.#P=!!this.#a,this.#s=!!this.#r,this.noDisposeOnSet=!!f,this.noUpdateTTL=!!p,this.noDeleteOnFetchRejection=!!_,this.allowStaleOnFetchRejection=!!S,this.allowStaleOnFetchAbort=!!K,this.ignoreFetchAbort=!!B,this.maxEntrySize!==0){if(this.#n!==0&&!J(this.#n))throw new TypeError("maxSize must be a positive integer if specified");if(!J(this.maxEntrySize))throw new TypeError("maxEntrySize must be a positive integer if specified");this.#U();}if(this.allowStale=!!a,this.noDeleteOnStaleGet=!!v,this.updateAgeOnGet=!!o,this.updateAgeOnHas=!!h,this.ttlResolution=J(i)||i===0?i:1,this.ttlAutopurge=!!n,this.ttl=s||0,this.ttl){if(!J(this.ttl))throw new TypeError("ttl must be a positive integer if specified");this.#T();}if(this.#t===0&&this.ttl===0&&this.#n===0)throw new TypeError("At least one of max, maxSize, or ttl is required");if(!this.ttlAutopurge&&!this.#t&&!this.#n){let ve="LRU_CACHE_UNBOUNDED";Tn(ve)&&(Xs.add(ve),Pn("TTL caching without ttlAutopurge, max, or maxSize can result in unbounded memory consumption.","UnboundedCacheWarning",ve,Vs));}}getRemainingTTL(t){return this.#c.has(t)?1/0:0}#T(){let t=new Ht(this.#t),e=new Ht(this.#t);this.#v=t,this.#x=e;let s=this.ttlAutopurge?Array.from({length:this.#t}):void 0;this.#_=s,this.#z=(a,l,c=this.#f.now())=>{e[a]=l!==0?c:0,t[a]=l,i(a,l);},this.#k=a=>{e[a]=t[a]!==0?this.#f.now():0,i(a,t[a]);};let i=this.ttlAutopurge?(a,l)=>{if(s?.[a]&&(clearTimeout(s[a]),s[a]=void 0),l&&l!==0&&s){let c=setTimeout(()=>{this.#C(a)?(this.#W(this.#h[a],"expire"),s[a]=void 0):i(a,h(a));},l+1);c.unref&&c.unref(),s[a]=c;}}:()=>{};this.#F=(a,l)=>{if(t[l]){let c=t[l],u=e[l];if(!c||!u)return;a.ttl=c,a.start=u,a.now=n||o();let f=a.now-u;a.remainingTTL=c-f;}};let n=0,o=()=>{let a=this.#f.now();if(this.ttlResolution>0){n=a;let l=setTimeout(()=>n=0,this.ttlResolution);l.unref&&l.unref();}return a};this.getRemainingTTL=a=>{let l=this.#c.get(a);return l===void 0?0:h(l)};let h=a=>{let l=t[a],c=e[a];if(!l||!c)return 1/0;let u=(n||o())-c;return l-u};this.#C=a=>{let l=e[a],c=t[a];return !!c&&!!l&&(n||o())-l>c};}#k=()=>{};#F=()=>{};#z=()=>{};#C=()=>!1;#U(){let t=new Ht(this.#t);this.#m=0,this.#O=t,this.#N=e=>{this.#m-=t[e],t[e]=0;},this.#B=(e,s,i,n)=>{if(!J(i)){if(this.#u(s))return this.backgroundFetchSize;if(n){if(typeof n!="function")throw new TypeError("sizeCalculation must be a function");if(i=n(s,e),!J(i))throw new TypeError("sizeCalculation return invalid (expect positive integer)")}else throw new TypeError("invalid size value (must be positive integer). When maxSize or maxEntrySize is used, sizeCalculation or size must be set.")}return i},this.#j=(e,s,i)=>{if(t[e]=s,this.#n){let n=this.#n-t[e];for(;this.#m>n;)this.#$(!0);}this.#m+=t[e],i&&(i.entrySize=s,i.totalCalculatedSize=this.#m);};}#N=t=>{};#j=(t,e,s)=>{};#B=(t,e,s,i)=>{if(s||i)throw new TypeError("cannot set size without setting maxSize or maxEntrySize on cache");return 0};*#A({allowStale:t=this.allowStale}={}){if(this.#o)for(let e=this.#g;this.#G(e)&&((t||!this.#C(e))&&(yield e),e!==this.#y);)e=this.#E[e];}*#R({allowStale:t=this.allowStale}={}){if(this.#o)for(let e=this.#y;this.#G(e)&&((t||!this.#C(e))&&(yield e),e!==this.#g);)e=this.#b[e];}#G(t){return t!==void 0&&this.#c.get(this.#h[t])===t}*entries(){for(let t of this.#A())this.#i[t]!==void 0&&this.#h[t]!==void 0&&!this.#u(this.#i[t])&&(yield [this.#h[t],this.#i[t]]);}*rentries(){for(let t of this.#R())this.#i[t]!==void 0&&this.#h[t]!==void 0&&!this.#u(this.#i[t])&&(yield [this.#h[t],this.#i[t]]);}*keys(){for(let t of this.#A()){let e=this.#h[t];e!==void 0&&!this.#u(this.#i[t])&&(yield e);}}*rkeys(){for(let t of this.#R()){let e=this.#h[t];e!==void 0&&!this.#u(this.#i[t])&&(yield e);}}*values(){for(let t of this.#A())this.#i[t]!==void 0&&!this.#u(this.#i[t])&&(yield this.#i[t]);}*rvalues(){for(let t of this.#R())this.#i[t]!==void 0&&!this.#u(this.#i[t])&&(yield this.#i[t]);}[Symbol.iterator](){return this.entries()}[Symbol.toStringTag]="LRUCache";find(t,e={}){for(let s of this.#A()){let i=this.#i[s],n=this.#u(i)?i.__staleWhileFetching:i;if(n!==void 0&&t(n,this.#h[s],this))return this.#X(this.#h[s],e)}}forEach(t,e=this){for(let s of this.#A()){let i=this.#i[s],n=this.#u(i)?i.__staleWhileFetching:i;n!==void 0&&t.call(e,n,this.#h[s],this);}}rforEach(t,e=this){for(let s of this.#R()){let i=this.#i[s],n=this.#u(i)?i.__staleWhileFetching:i;n!==void 0&&t.call(e,n,this.#h[s],this);}}purgeStale(){let t=!1;for(let e of this.#R({allowStale:!0}))this.#C(e)&&(this.#W(this.#h[e],"expire"),t=!0);return t}info(t){let e=this.#c.get(t);if(e===void 0)return;let s=this.#i[e],i=this.#u(s)?s.__staleWhileFetching:s;if(i===void 0)return;let n={value:i};if(this.#v&&this.#x){let o=this.#v[e],h=this.#x[e];if(o&&h){let a=o-(this.#f.now()-h);n.ttl=a,n.start=Date.now();}}return this.#O&&(n.size=this.#O[e]),n}dump(){let t=[];for(let e of this.#A({allowStale:!0})){let s=this.#h[e],i=this.#i[e],n=this.#u(i)?i.__staleWhileFetching:i;if(n===void 0||s===void 0)continue;let o={value:n};if(this.#v&&this.#x){o.ttl=this.#v[e];let h=this.#f.now()-this.#x[e];o.start=Math.floor(Date.now()-h);}this.#O&&(o.size=this.#O[e]),t.unshift([s,o]);}return t}load(t){this.clear();for(let[e,s]of t){if(s.start){let i=Date.now()-s.start;s.start=this.#f.now()-i;}this.#D(e,s.value,s);}}set(t,e,s={}){let{status:i=O.metrics.hasSubscribers?{}:void 0}=s;s.status=i,i&&(i.op="set",i.key=t,e!==void 0&&(i.value=e),i.cache=this);let n=this.#D(t,e,s);return i&&O.metrics.hasSubscribers&&O.metrics.publish(i),n}#D(t,e,s,i){let{ttl:n=this.ttl,start:o,noDisposeOnSet:h=this.noDisposeOnSet,sizeCalculation:a=this.sizeCalculation,status:l}=s,c=this.#u(e);if(e===void 0)return l&&(l.set="deleted"),this.delete(t),this;let{noUpdateTTL:u=this.noUpdateTTL}=s;l&&!c&&(l.value=e);let f=this.#B(t,e,s.size||0,a,l);if(this.maxEntrySize&&f>this.maxEntrySize)return this.#W(t,"set"),l&&(l.set="miss",l.maxEntrySizeExceeded=!0),this;let p=this.#o===0?void 0:this.#c.get(t);if(p===void 0)p=this.#o===0?this.#g:this.#w.length!==0?this.#w.pop():this.#o===this.#t?this.#$(!1):this.#o,this.#h[p]=t,this.#i[p]=e,this.#c.set(t,p),this.#b[this.#g]=p,this.#E[p]=this.#g,this.#g=p,this.#o++,this.#j(p,f,l),l&&(l.set="add"),u=!1,this.#P&&!c&&this.#a?.(e,t,"add");else {this.#K(p);let g=this.#i[p];if(e!==g){if(!h)if(this.#u(g)){g!==i&&g.__abortController.abort(new Error("replaced"));let{__staleWhileFetching:d}=g;d!==void 0&&d!==e&&(this.#S&&this.#e?.(d,t,"set"),this.#s&&this.#p?.push([d,t,"set"]));}else this.#S&&this.#e?.(g,t,"set"),this.#s&&this.#p?.push([g,t,"set"]);if(this.#N(p),this.#j(p,f,l),this.#i[p]=e,!c){let d=g&&this.#u(g)?g.__staleWhileFetching:g,b=d===void 0?"add":e!==d?"replace":"update";l&&(l.set=b,d!==void 0&&(l.oldValue=d)),this.#P&&this.onInsert?.(e,t,b);}}else c||(l&&(l.set="update"),this.#P&&this.onInsert?.(e,t,"update"));}if(n!==0&&!this.#v&&this.#T(),this.#v&&(u||this.#z(p,n,o),l&&this.#F(l,p)),!h&&this.#s&&this.#p){let g=this.#p,d;for(;d=g?.shift();)this.#r?.(...d);}return this}pop(){try{for(;this.#o;){let t=this.#i[this.#y];if(this.#$(!0),this.#u(t)){if(t.__staleWhileFetching)return t.__staleWhileFetching}else if(t!==void 0)return t}}finally{if(this.#s&&this.#p){let t=this.#p,e;for(;e=t?.shift();)this.#r?.(...e);}}}#$(t){let e=this.#y,s=this.#h[e],i=this.#i[e],n=this.#u(i);n&&i.__abortController.abort(new Error("evicted"));let o=n?i.__staleWhileFetching:i;return (this.#S||this.#s)&&o!==void 0&&(this.#S&&this.#e?.(o,s,"evict"),this.#s&&this.#p?.push([o,s,"evict"])),this.#N(e),this.#_?.[e]&&(clearTimeout(this.#_[e]),this.#_[e]=void 0),t&&(this.#h[e]=void 0,this.#i[e]=void 0,this.#w.push(e)),this.#o===1?(this.#y=this.#g=0,this.#w.length=0):this.#y=this.#b[e],this.#c.delete(s),this.#o--,e}has(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="has",s.key=t,s.cache=this);let i=this.#V(t,e);return O.metrics.hasSubscribers&&O.metrics.publish(s),i}#V(t,e={}){let{updateAgeOnHas:s=this.updateAgeOnHas,status:i}=e,n=this.#c.get(t);if(n!==void 0){let o=this.#i[n];if(this.#u(o)&&o.__staleWhileFetching===void 0)return !1;if(this.#C(n))i&&(i.has="stale",this.#F(i,n));else return s&&this.#k(n),i&&(i.has="hit",this.#F(i,n)),!0}else i&&(i.has="miss");return !1}peek(t,e={}){let{status:s=Ie()?{}:void 0}=e;s&&(s.op="peek",s.key=t,s.cache=this),e.status=s;let i=this.#q(t,e);return O.metrics.hasSubscribers&&O.metrics.publish(s),i}#q(t,e){let{status:s,allowStale:i=this.allowStale}=e,n=this.#c.get(t);if(n===void 0||!i&&this.#C(n)){s&&(s.peek=n===void 0?"miss":"stale");return}let o=this.#i[n],h=this.#u(o)?o.__staleWhileFetching:o;return s&&(h!==void 0?(s.peek="hit",s.value=h):s.peek="miss"),h}#L(t,e,s,i){let n=e===void 0?void 0:this.#i[e];if(this.#u(n))return n;let o=new AbortController,{signal:h}=s;h?.addEventListener("abort",()=>o.abort(h.reason),{signal:o.signal});let a={signal:o.signal,options:s,context:i},l=(d,b=!1)=>{let{aborted:m}=o.signal,y=s.ignoreFetchAbort&&d!==void 0,_=s.ignoreFetchAbort||!!(s.allowStaleOnFetchAbort&&d!==void 0);if(s.status&&(m&&!b?(s.status.fetchAborted=!0,s.status.fetchError=o.signal.reason,y&&(s.status.fetchAbortIgnored=!0)):s.status.fetchResolved=!0),m&&!y&&!b)return u(o.signal.reason,_);let v=p,S=this.#i[e];return (S===p||S===void 0&&y&&b)&&(d===void 0?v.__staleWhileFetching!==void 0?this.#i[e]=v.__staleWhileFetching:this.#W(t,"fetch"):(s.status&&(s.status.fetchUpdated=!0),this.#D(t,d,a.options,v))),d},c=d=>(s.status&&(s.status.fetchRejected=!0,s.status.fetchError=d),u(d,!1)),u=(d,b)=>{let{aborted:m}=o.signal,y=m&&s.allowStaleOnFetchAbort,_=y||s.allowStaleOnFetchRejection,v=_||s.noDeleteOnFetchRejection,S=p;if(this.#i[e]===p&&(!v||!b&&S.__staleWhileFetching===void 0?this.#W(t,"fetch"):y||(this.#i[e]=S.__staleWhileFetching)),_)return s.status&&S.__staleWhileFetching!==void 0&&(s.status.returnedStale=!0),S.__staleWhileFetching;if(S.__returned===S)throw d},f=(d,b)=>{let m=this.#d?.(t,n,a);o.signal.addEventListener("abort",()=>{(!s.ignoreFetchAbort||s.allowStaleOnFetchAbort)&&(d(void 0),s.allowStaleOnFetchAbort&&(d=y=>l(y,!0)));}),m&&m instanceof Promise?m.then(y=>d(y===void 0?void 0:y),b):m!==void 0&&d(m);};s.status&&(s.status.fetchDispatched=!0);let p=new Promise(f).then(l,c),g=Object.assign(p,{__abortController:o,__staleWhileFetching:n,__returned:void 0});return e===void 0?(this.#D(t,g,{...a.options,status:void 0}),e=this.#c.get(t)):this.#i[e]=g,g}#u(t){if(!this.#M)return !1;let e=t;return !!e&&e instanceof Promise&&e.hasOwnProperty("__staleWhileFetching")&&e.__abortController instanceof AbortController}fetch(t,e={}){let s=O.tracing.hasSubscribers,{status:i=Ie()?{}:void 0}=e;e.status=i,i&&e.context&&(i.context=e.context);let n=this.#H(t,e);return i&&s&&(i.trace=!0,O.tracing.tracePromise(()=>n,i).catch(()=>{})),n}async#H(t,e={}){let{allowStale:s=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:n=this.noDeleteOnStaleGet,ttl:o=this.ttl,noDisposeOnSet:h=this.noDisposeOnSet,size:a=0,sizeCalculation:l=this.sizeCalculation,noUpdateTTL:c=this.noUpdateTTL,noDeleteOnFetchRejection:u=this.noDeleteOnFetchRejection,allowStaleOnFetchRejection:f=this.allowStaleOnFetchRejection,ignoreFetchAbort:p=this.ignoreFetchAbort,allowStaleOnFetchAbort:g=this.allowStaleOnFetchAbort,context:d,forceRefresh:b=!1,status:m,signal:y}=e;if(m&&(m.op="fetch",m.key=t,b&&(m.forceRefresh=!0),m.cache=this),!this.#M)return m&&(m.fetch="get"),this.#X(t,{allowStale:s,updateAgeOnGet:i,noDeleteOnStaleGet:n,status:m});let _={allowStale:s,updateAgeOnGet:i,noDeleteOnStaleGet:n,ttl:o,noDisposeOnSet:h,size:a,sizeCalculation:l,noUpdateTTL:c,noDeleteOnFetchRejection:u,allowStaleOnFetchRejection:f,allowStaleOnFetchAbort:g,ignoreFetchAbort:p,status:m,signal:y},v=this.#c.get(t);if(v===void 0){m&&(m.fetch="miss");let S=this.#L(t,v,_,d);return S.__returned=S}else {let S=this.#i[v];if(this.#u(S)){let rt=s&&S.__staleWhileFetching!==void 0;return m&&(m.fetch="inflight",rt&&(m.returnedStale=!0)),rt?S.__staleWhileFetching:S.__returned=S}let K=this.#C(v);if(!b&&!K)return m&&(m.fetch="hit"),this.#K(v),i&&this.#k(v),m&&this.#F(m,v),S;let B=this.#L(t,v,_,d),U=B.__staleWhileFetching!==void 0&&s;return m&&(m.fetch=K?"stale":"refresh",U&&K&&(m.returnedStale=!0)),U?B.__staleWhileFetching:B.__returned=B}}forceFetch(t,e={}){let s=O.tracing.hasSubscribers,{status:i=Ie()?{}:void 0}=e;e.status=i,i&&e.context&&(i.context=e.context);let n=this.#I(t,e);return i&&s&&(i.trace=!0,O.tracing.tracePromise(()=>n,i).catch(()=>{})),n}async#I(t,e={}){let s=await this.#H(t,e);if(s===void 0)throw new Error("fetch() returned undefined");return s}memo(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="memo",s.key=t,e.context&&(s.context=e.context),s.cache=this);let i=this.#Z(t,e);return s&&(s.value=i),O.metrics.hasSubscribers&&O.metrics.publish(s),i}#Z(t,e={}){let s=this.#l;if(!s)throw new Error("no memoMethod provided to constructor");let{context:i,status:n,forceRefresh:o,...h}=e;n&&o&&(n.forceRefresh=!0);let a=this.#X(t,h),l=o||a===void 0;if(n&&(n.memo=l?"miss":"hit",l||(n.value=a)),!l)return a;let c=s(t,a,{options:h,context:i});return n&&(n.value=c),this.#D(t,c,h),c}get(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="get",s.key=t,s.cache=this);let i=this.#X(t,e);return s&&(i!==void 0&&(s.value=i),O.metrics.hasSubscribers&&O.metrics.publish(s)),i}#X(t,e={}){let{allowStale:s=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:n=this.noDeleteOnStaleGet,status:o}=e,h=this.#c.get(t);if(h===void 0){o&&(o.get="miss");return}let a=this.#i[h],l=this.#u(a);return o&&this.#F(o,h),this.#C(h)?l?(o&&(o.get="stale-fetching"),s&&a.__staleWhileFetching!==void 0?(o&&(o.returnedStale=!0),a.__staleWhileFetching):void 0):(n||this.#W(t,"expire"),o&&(o.get="stale"),s?(o&&(o.returnedStale=!0),a):void 0):(o&&(o.get=l?"fetching":"hit"),this.#K(h),i&&this.#k(h),l?a.__staleWhileFetching:a)}#Y(t,e){this.#E[e]=t,this.#b[t]=e;}#K(t){t!==this.#g&&(t===this.#y?this.#y=this.#b[t]:this.#Y(this.#E[t],this.#b[t]),this.#Y(this.#g,t),this.#g=t);}delete(t){return this.#W(t,"delete")}#W(t,e){O.metrics.hasSubscribers&&O.metrics.publish({op:"delete",delete:e,key:t,cache:this});let s=!1;if(this.#o!==0){let i=this.#c.get(t);if(i!==void 0)if(this.#_?.[i]&&(clearTimeout(this.#_[i]),this.#_[i]=void 0),s=!0,this.#o===1)this.#J(e);else {this.#N(i);let n=this.#i[i];if(this.#u(n)?n.__abortController.abort(new Error("deleted")):(this.#S||this.#s)&&(this.#S&&this.#e?.(n,t,e),this.#s&&this.#p?.push([n,t,e])),this.#c.delete(t),this.#h[i]=void 0,this.#i[i]=void 0,i===this.#g)this.#g=this.#E[i];else if(i===this.#y)this.#y=this.#b[i];else {let o=this.#E[i];this.#b[o]=this.#b[i];let h=this.#b[i];this.#E[h]=this.#E[i];}this.#o--,this.#w.push(i);}}if(this.#s&&this.#p?.length){let i=this.#p,n;for(;n=i?.shift();)this.#r?.(...n);}return s}clear(){return this.#J("delete")}#J(t){for(let e of this.#R({allowStale:!0})){let s=this.#i[e];if(this.#u(s))s.__abortController.abort(new Error("deleted"));else {let i=this.#h[e];this.#S&&this.#e?.(s,i,t),this.#s&&this.#p?.push([s,i,t]);}}if(this.#c.clear(),this.#i.fill(void 0),this.#h.fill(void 0),this.#v&&this.#x){this.#v.fill(0),this.#x.fill(0);for(let e of this.#_??[])e!==void 0&&clearTimeout(e);this.#_?.fill(void 0);}if(this.#O&&this.#O.fill(0),this.#y=0,this.#g=0,this.#w.length=0,this.#m=0,this.#o=0,this.#s&&this.#p){let e=this.#p,s;for(;s=e?.shift();)this.#r?.(...s);}}};Xt.LRUCache=jn;});var Ye=C(j=>{"use strict";var Nn=j&&j.__importDefault||function(r){return r&&r.__esModule?r:{default:r}};Object.defineProperty(j,"__esModule",{value:!0});j.Minipass=j.isWritable=j.isReadable=j.isStream=void 0;var Js=typeof process=="object"&&process?process:{stdout:null,stderr:null},Ve=require$$0$8,ei=Nn(require$$0$a),Dn=require$$2$3,Ln=r=>!!r&&typeof r=="object"&&(r instanceof te||r instanceof ei.default||(0,j.isReadable)(r)||(0,j.isWritable)(r));j.isStream=Ln;var Wn=r=>!!r&&typeof r=="object"&&r instanceof Ve.EventEmitter&&typeof r.pipe=="function"&&r.pipe!==ei.default.Writable.prototype.pipe;j.isReadable=Wn;var zn=r=>!!r&&typeof r=="object"&&r instanceof Ve.EventEmitter&&typeof r.write=="function"&&typeof r.end=="function";j.isWritable=zn;var H=Symbol("EOF"),X=Symbol("maybeEmitEnd"),Z=Symbol("emittedEnd"),Kt=Symbol("emittingEnd"),gt=Symbol("emittedError"),Vt=Symbol("closed"),Zs=Symbol("read"),Yt=Symbol("flush"),Qs=Symbol("flushChunk"),W=Symbol("encoding"),at=Symbol("decoder"),M=Symbol("flowing"),wt=Symbol("paused"),lt=Symbol("resume"),k=Symbol("buffer"),F=Symbol("pipes"),A=Symbol("bufferLength"),$e=Symbol("bufferPush"),Jt=Symbol("bufferShift"),P=Symbol("objectMode"),x=Symbol("destroyed"),Ue=Symbol("error"),qe=Symbol("emitData"),ti=Symbol("emitEnd"),He=Symbol("emitEnd2"),G=Symbol("async"),Xe=Symbol("abort"),Zt=Symbol("aborted"),bt=Symbol("signal"),st=Symbol("dataListeners"),N=Symbol("discarded"),yt=r=>Promise.resolve().then(r),Bn=r=>r(),Gn=r=>r==="end"||r==="finish"||r==="prefinish",In=r=>r instanceof ArrayBuffer||!!r&&typeof r=="object"&&r.constructor&&r.constructor.name==="ArrayBuffer"&&r.byteLength>=0,$n=r=>!Buffer.isBuffer(r)&&ArrayBuffer.isView(r),Qt=class{src;dest;opts;ondrain;constructor(t,e,s){this.src=t,this.dest=e,this.opts=s,this.ondrain=()=>t[lt](),this.dest.on("drain",this.ondrain);}unpipe(){this.dest.removeListener("drain",this.ondrain);}proxyErrors(t){}end(){this.unpipe(),this.opts.end&&this.dest.end();}},Ke=class extends Qt{unpipe(){this.src.removeListener("error",this.proxyErrors),super.unpipe();}constructor(t,e,s){super(t,e,s),this.proxyErrors=i=>this.dest.emit("error",i),t.on("error",this.proxyErrors);}},Un=r=>!!r.objectMode,qn=r=>!r.objectMode&&!!r.encoding&&r.encoding!=="buffer",te=class extends Ve.EventEmitter{[M]=!1;[wt]=!1;[F]=[];[k]=[];[P];[W];[G];[at];[H]=!1;[Z]=!1;[Kt]=!1;[Vt]=!1;[gt]=null;[A]=0;[x]=!1;[bt];[Zt]=!1;[st]=0;[N]=!1;writable=!0;readable=!0;constructor(...t){let e=t[0]||{};if(super(),e.objectMode&&typeof e.encoding=="string")throw new TypeError("Encoding and objectMode may not be used together");Un(e)?(this[P]=!0,this[W]=null):qn(e)?(this[W]=e.encoding,this[P]=!1):(this[P]=!1,this[W]=null),this[G]=!!e.async,this[at]=this[W]?new Dn.StringDecoder(this[W]):null,e&&e.debugExposeBuffer===!0&&Object.defineProperty(this,"buffer",{get:()=>this[k]}),e&&e.debugExposePipes===!0&&Object.defineProperty(this,"pipes",{get:()=>this[F]});let{signal:s}=e;s&&(this[bt]=s,s.aborted?this[Xe]():s.addEventListener("abort",()=>this[Xe]()));}get bufferLength(){return this[A]}get encoding(){return this[W]}set encoding(t){throw new Error("Encoding must be set at instantiation time")}setEncoding(t){throw new Error("Encoding must be set at instantiation time")}get objectMode(){return this[P]}set objectMode(t){throw new Error("objectMode must be set at instantiation time")}get async(){return this[G]}set async(t){this[G]=this[G]||!!t;}[Xe](){this[Zt]=!0,this.emit("abort",this[bt]?.reason),this.destroy(this[bt]?.reason);}get aborted(){return this[Zt]}set aborted(t){}write(t,e,s){if(this[Zt])return !1;if(this[H])throw new Error("write after end");if(this[x])return this.emit("error",Object.assign(new Error("Cannot call write after a stream was destroyed"),{code:"ERR_STREAM_DESTROYED"})),!0;typeof e=="function"&&(s=e,e="utf8"),e||(e="utf8");let i=this[G]?yt:Bn;if(!this[P]&&!Buffer.isBuffer(t)){if($n(t))t=Buffer.from(t.buffer,t.byteOffset,t.byteLength);else if(In(t))t=Buffer.from(t);else if(typeof t!="string")throw new Error("Non-contiguous data written to non-objectMode stream")}return this[P]?(this[M]&&this[A]!==0&&this[Yt](!0),this[M]?this.emit("data",t):this[$e](t),this[A]!==0&&this.emit("readable"),s&&i(s),this[M]):t.length?(typeof t=="string"&&!(e===this[W]&&!this[at]?.lastNeed)&&(t=Buffer.from(t,e)),Buffer.isBuffer(t)&&this[W]&&(t=this[at].write(t)),this[M]&&this[A]!==0&&this[Yt](!0),this[M]?this.emit("data",t):this[$e](t),this[A]!==0&&this.emit("readable"),s&&i(s),this[M]):(this[A]!==0&&this.emit("readable"),s&&i(s),this[M])}read(t){if(this[x])return null;if(this[N]=!1,this[A]===0||t===0||t&&t>this[A])return this[X](),null;this[P]&&(t=null),this[k].length>1&&!this[P]&&(this[k]=[this[W]?this[k].join(""):Buffer.concat(this[k],this[A])]);let e=this[Zs](t||null,this[k][0]);return this[X](),e}[Zs](t,e){if(this[P])this[Jt]();else {let s=e;t===s.length||t===null?this[Jt]():typeof s=="string"?(this[k][0]=s.slice(t),e=s.slice(0,t),this[A]-=t):(this[k][0]=s.subarray(t),e=s.subarray(0,t),this[A]-=t);}return this.emit("data",e),!this[k].length&&!this[H]&&this.emit("drain"),e}end(t,e,s){return typeof t=="function"&&(s=t,t=void 0),typeof e=="function"&&(s=e,e="utf8"),t!==void 0&&this.write(t,e),s&&this.once("end",s),this[H]=!0,this.writable=!1,(this[M]||!this[wt])&&this[X](),this}[lt](){this[x]||(!this[st]&&!this[F].length&&(this[N]=!0),this[wt]=!1,this[M]=!0,this.emit("resume"),this[k].length?this[Yt]():this[H]?this[X]():this.emit("drain"));}resume(){return this[lt]()}pause(){this[M]=!1,this[wt]=!0,this[N]=!1;}get destroyed(){return this[x]}get flowing(){return this[M]}get paused(){return this[wt]}[$e](t){this[P]?this[A]+=1:this[A]+=t.length,this[k].push(t);}[Jt](){return this[P]?this[A]-=1:this[A]-=this[k][0].length,this[k].shift()}[Yt](t=!1){do;while(this[Qs](this[Jt]())&&this[k].length);!t&&!this[k].length&&!this[H]&&this.emit("drain");}[Qs](t){return this.emit("data",t),this[M]}pipe(t,e){if(this[x])return t;this[N]=!1;let s=this[Z];return e=e||{},t===Js.stdout||t===Js.stderr?e.end=!1:e.end=e.end!==!1,e.proxyErrors=!!e.proxyErrors,s?e.end&&t.end():(this[F].push(e.proxyErrors?new Ke(this,t,e):new Qt(this,t,e)),this[G]?yt(()=>this[lt]()):this[lt]()),t}unpipe(t){let e=this[F].find(s=>s.dest===t);e&&(this[F].length===1?(this[M]&&this[st]===0&&(this[M]=!1),this[F]=[]):this[F].splice(this[F].indexOf(e),1),e.unpipe());}addListener(t,e){return this.on(t,e)}on(t,e){let s=super.on(t,e);if(t==="data")this[N]=!1,this[st]++,!this[F].length&&!this[M]&&this[lt]();else if(t==="readable"&&this[A]!==0)super.emit("readable");else if(Gn(t)&&this[Z])super.emit(t),this.removeAllListeners(t);else if(t==="error"&&this[gt]){let i=e;this[G]?yt(()=>i.call(this,this[gt])):i.call(this,this[gt]);}return s}removeListener(t,e){return this.off(t,e)}off(t,e){let s=super.off(t,e);return t==="data"&&(this[st]=this.listeners("data").length,this[st]===0&&!this[N]&&!this[F].length&&(this[M]=!1)),s}removeAllListeners(t){let e=super.removeAllListeners(t);return (t==="data"||t===void 0)&&(this[st]=0,!this[N]&&!this[F].length&&(this[M]=!1)),e}get emittedEnd(){return this[Z]}[X](){!this[Kt]&&!this[Z]&&!this[x]&&this[k].length===0&&this[H]&&(this[Kt]=!0,this.emit("end"),this.emit("prefinish"),this.emit("finish"),this[Vt]&&this.emit("close"),this[Kt]=!1);}emit(t,...e){let s=e[0];if(t!=="error"&&t!=="close"&&t!==x&&this[x])return !1;if(t==="data")return !this[P]&&!s?!1:this[G]?(yt(()=>this[qe](s)),!0):this[qe](s);if(t==="end")return this[ti]();if(t==="close"){if(this[Vt]=!0,!this[Z]&&!this[x])return !1;let n=super.emit("close");return this.removeAllListeners("close"),n}else if(t==="error"){this[gt]=s,super.emit(Ue,s);let n=!this[bt]||this.listeners("error").length?super.emit("error",s):!1;return this[X](),n}else if(t==="resume"){let n=super.emit("resume");return this[X](),n}else if(t==="finish"||t==="prefinish"){let n=super.emit(t);return this.removeAllListeners(t),n}let i=super.emit(t,...e);return this[X](),i}[qe](t){for(let s of this[F])s.dest.write(t)===!1&&this.pause();let e=this[N]?!1:super.emit("data",t);return this[X](),e}[ti](){return this[Z]?!1:(this[Z]=!0,this.readable=!1,this[G]?(yt(()=>this[He]()),!0):this[He]())}[He](){if(this[at]){let e=this[at].end();if(e){for(let s of this[F])s.dest.write(e);this[N]||super.emit("data",e);}}for(let e of this[F])e.end();let t=super.emit("end");return this.removeAllListeners("end"),t}async collect(){let t=Object.assign([],{dataLength:0});this[P]||(t.dataLength=0);let e=this.promise();return this.on("data",s=>{t.push(s),this[P]||(t.dataLength+=s.length);}),await e,t}async concat(){if(this[P])throw new Error("cannot concat in objectMode");let t=await this.collect();return this[W]?t.join(""):Buffer.concat(t,t.dataLength)}async promise(){return new Promise((t,e)=>{this.on(x,()=>e(new Error("stream destroyed"))),this.on("error",s=>e(s)),this.on("end",()=>t());})}[Symbol.asyncIterator](){this[N]=!1;let t=!1,e=async()=>(this.pause(),t=!0,{value:void 0,done:!0});return {next:()=>{if(t)return e();let i=this.read();if(i!==null)return Promise.resolve({done:!1,value:i});if(this[H])return e();let n,o,h=u=>{this.off("data",a),this.off("end",l),this.off(x,c),e(),o(u);},a=u=>{this.off("error",h),this.off("end",l),this.off(x,c),this.pause(),n({value:u,done:!!this[H]});},l=()=>{this.off("error",h),this.off("data",a),this.off(x,c),e(),n({done:!0,value:void 0});},c=()=>h(new Error("stream destroyed"));return new Promise((u,f)=>{o=f,n=u,this.once(x,c),this.once("error",h),this.once("end",l),this.once("data",a);})},throw:e,return:e,[Symbol.asyncIterator](){return this},[Symbol.asyncDispose]:async()=>{}}}[Symbol.iterator](){this[N]=!1;let t=!1,e=()=>(this.pause(),this.off(Ue,e),this.off(x,e),this.off("end",e),t=!0,{done:!0,value:void 0}),s=()=>{if(t)return e();let i=this.read();return i===null?e():{done:!1,value:i}};return this.once("end",e),this.once(Ue,e),this.once(x,e),{next:s,throw:e,return:e,[Symbol.iterator](){return this},[Symbol.dispose]:()=>{}}}destroy(t){if(this[x])return t?this.emit("error",t):this.emit(x),this;this[x]=!0,this[N]=!0,this[k].length=0,this[A]=0;let e=this;return typeof e.close=="function"&&!this[Vt]&&e.close(),t?this.emit("error",t):this.emit(x),this}static get isStream(){return j.isStream}};j.Minipass=te;});var mi=C(E=>{"use strict";var Hn=E&&E.__createBinding||(Object.create?(function(r,t,e,s){s===void 0&&(s=e);var i=Object.getOwnPropertyDescriptor(t,e);(!i||("get"in i?!t.__esModule:i.writable||i.configurable))&&(i={enumerable:!0,get:function(){return t[e]}}),Object.defineProperty(r,s,i);}):(function(r,t,e,s){s===void 0&&(s=e),r[s]=t[e];})),Xn=E&&E.__setModuleDefault||(Object.create?(function(r,t){Object.defineProperty(r,"default",{enumerable:!0,value:t});}):function(r,t){r.default=t;}),Kn=E&&E.__importStar||(function(){var r=function(t){return r=Object.getOwnPropertyNames||function(e){var s=[];for(var i in e)Object.prototype.hasOwnProperty.call(e,i)&&(s[s.length]=i);return s},r(t)};return function(t){if(t&&t.__esModule)return t;var e={};if(t!=null)for(var s=r(t),i=0;i<s.length;i++)s[i]!=="default"&&Hn(e,t,s[i]);return Xn(e,t),e}})();Object.defineProperty(E,"__esModule",{value:!0});E.PathScurry=E.Path=E.PathScurryDarwin=E.PathScurryPosix=E.PathScurryWin32=E.PathScurryBase=E.PathPosix=E.PathWin32=E.PathBase=E.ChildrenCache=E.ResolveCache=void 0;var ae=Ys(),re=path__default,Vn=require$$5$3,vt=fs__default$1,Yn=Kn(fs__default),Jn=vt.realpathSync.native,ee=require$$8$2,si=Ye(),_t={lstatSync:vt.lstatSync,readdir:vt.readdir,readdirSync:vt.readdirSync,readlinkSync:vt.readlinkSync,realpathSync:Jn,promises:{lstat:ee.lstat,readdir:ee.readdir,readlink:ee.readlink,realpath:ee.realpath}},ai=r=>!r||r===_t||r===Yn?_t:{..._t,...r,promises:{..._t.promises,...r.promises}},Zn=/^\\\\\?\\([a-z]:)\\?$/i,Qn=/^\\\\\?\\UNC\\([^\\]+\\[^\\]+)\\?$/i,tr=/^\\\\[^\\?]+\\[^\\]+$/,ii=r=>r.replace(/\//g,"\\").replace(Zn,"$1\\").replace(Qn,"\\\\$1\\").replace(tr,"$&\\"),er=/^[\\/]{2}\?[\\/]unc[\\/][^\\/]+[\\/][^\\/]+(?:[\\/]|$)/i,sr=/^[\\/]{2}\?[\\/](?=[a-z]:)/i,ir=/^[\\/]{2}\?[\\/]unc(?=[\\/][^\\/]+[\\/][^\\/])/i,nr=/[\\/]/,L=0,li=1,ci=2,I=4,ui=6,fi=8,it=10,di=12,D=15,St=~D,Je=16,ni=32,Et=64,z=128,se=256,ne=512,ri=Et|z|ne,rr=1023,Ze=r=>r.isFile()?fi:r.isDirectory()?I:r.isSymbolicLink()?it:r.isCharacterDevice()?ci:r.isBlockDevice()?ui:r.isSocket()?di:r.isFIFO()?li:L,oi=new ae.LRUCache({max:2**12}),Ot=r=>{let t=oi.get(r);if(t)return t;let e=r.normalize("NFKD");return oi.set(r,e),e},hi=new ae.LRUCache({max:2**12}),ie=r=>{let t=hi.get(r);if(t)return t;let e=Ot(r.toLowerCase());return hi.set(r,e),e},xt=class extends ae.LRUCache{constructor(){super({max:256});}};E.ResolveCache=xt;var oe=class extends ae.LRUCache{constructor(t=16*1024){super({maxSize:t,sizeCalculation:e=>e.length+1});}};E.ChildrenCache=oe;var pi=Symbol("PathScurry setAsCwd"),R=class{name;root;roots;parent;nocase;isCWD=!1;#t;#n;get dev(){return this.#n}#e;get mode(){return this.#e}#a;get nlink(){return this.#a}#r;get uid(){return this.#r}#d;get gid(){return this.#d}#l;get rdev(){return this.#l}#f;get blksize(){return this.#f}#o;get ino(){return this.#o}#m;get size(){return this.#m}#c;get blocks(){return this.#c}#h;get atimeMs(){return this.#h}#i;get mtimeMs(){return this.#i}#b;get ctimeMs(){return this.#b}#E;get birthtimeMs(){return this.#E}#y;get atime(){return this.#y}#g;get mtime(){return this.#g}#w;get ctime(){return this.#w}#p;get birthtime(){return this.#p}#O;#x;#v;#_;#S;#M;#s;#P;#T;#k;get parentPath(){return (this.parent||this).fullpath()}get path(){return this.parentPath}constructor(t,e=L,s,i,n,o,h){this.name=t,this.#O=n?ie(t):Ot(t),this.#s=e&rr,this.nocase=n,this.roots=i,this.root=s||this,this.#P=o,this.#v=h.fullpath,this.#S=h.relative,this.#M=h.relativePosix,this.parent=h.parent,this.parent?this.#t=this.parent.#t:this.#t=ai(h.fs);}get fs(){return this.#t}depth(){return this.#x!==void 0?this.#x:this.parent?this.#x=this.parent.depth()+1:this.#x=0}childrenCache(){return this.#P}resolve(t){if(!t)return this;let e=this.getRootString(t),i=t.substring(e.length).split(this.splitSep);return e?this.getRoot(e).#F(i):this.#F(i)}#F(t){let e=this;for(let s of t)e=e.child(s);return e}children(){let t=this.#P.get(this);if(t)return t;let e=Object.assign([],{provisional:0});return this.#P.set(this,e),this.#s&=~Je,e}child(t,e){if(t===""||t===".")return this;if(t==="..")return this.parent||this;let s=this.children(),i=this.nocase?ie(t):Ot(t);for(let a of s)if(a.#O===i)return a;let n=this.parent?this.sep:"",o=this.#v?this.#v+n+t:void 0,h=this.newChild(t,L,{...e,parent:this,fullpath:o});return this.canReaddir()||(h.#s|=z),s.push(h),h}relative(){if(this.isCWD)return "";if(this.#S!==void 0)return this.#S;let t=this.name,e=this.parent;if(!e)return this.#S=this.name;let s=e.relative();return s+(!s||!e.parent?"":this.sep)+t}relativePosix(){if(this.sep==="/")return this.relative();if(this.isCWD)return "";if(this.#M!==void 0)return this.#M;let t=this.name,e=this.parent;if(!e)return this.#M=this.fullpathPosix();let s=e.relativePosix();return s+(!s||!e.parent?"":"/")+t}fullpath(){if(this.#v!==void 0)return this.#v;let t=this.name,e=this.parent;if(!e)return this.#v=this.name;let i=e.fullpath()+(e.parent?this.sep:"")+t;return this.#v=i}fullpathPosix(){if(this.#_!==void 0)return this.#_;if(this.sep==="/")return this.#_=this.fullpath();if(!this.parent){let i=this.fullpath().replace(/\\/g,"/");return /^[a-z]:\//i.test(i)?this.#_=`//?/${i}`:this.#_=i}let t=this.parent,e=t.fullpathPosix(),s=e+(!e||!t.parent?"":"/")+this.name;return this.#_=s}isUnknown(){return (this.#s&D)===L}isType(t){return this[`is${t}`]()}getType(){return this.isUnknown()?"Unknown":this.isDirectory()?"Directory":this.isFile()?"File":this.isSymbolicLink()?"SymbolicLink":this.isFIFO()?"FIFO":this.isCharacterDevice()?"CharacterDevice":this.isBlockDevice()?"BlockDevice":this.isSocket()?"Socket":"Unknown"}isFile(){return (this.#s&D)===fi}isDirectory(){return (this.#s&D)===I}isCharacterDevice(){return (this.#s&D)===ci}isBlockDevice(){return (this.#s&D)===ui}isFIFO(){return (this.#s&D)===li}isSocket(){return (this.#s&D)===di}isSymbolicLink(){return (this.#s&it)===it}lstatCached(){return this.#s&ni?this:void 0}readlinkCached(){return this.#T}realpathCached(){return this.#k}readdirCached(){let t=this.children();return t.slice(0,t.provisional)}canReadlink(){if(this.#T)return !0;if(!this.parent)return !1;let t=this.#s&D;return !(t!==L&&t!==it||this.#s&se||this.#s&z)}calledReaddir(){return !!(this.#s&Je)}isENOENT(){return !!(this.#s&z)}isNamed(t){return this.nocase?this.#O===ie(t):this.#O===Ot(t)}async readlink(){let t=this.#T;if(t)return t;if(this.canReadlink()&&this.parent)try{let e=await this.#t.promises.readlink(this.fullpath()),s=(await this.parent.realpath())?.resolve(e);if(s)return this.#T=s}catch(e){this.#R(e.code);return}}readlinkSync(){let t=this.#T;if(t)return t;if(this.canReadlink()&&this.parent)try{let e=this.#t.readlinkSync(this.fullpath()),s=this.parent.realpathSync()?.resolve(e);if(s)return this.#T=s}catch(e){this.#R(e.code);return}}#z(t){this.#s|=Je;for(let e=t.provisional;e<t.length;e++){let s=t[e];s&&s.#C();}}#C(){this.#s&z||(this.#s=(this.#s|z)&St,this.#U());}#U(){let t=this.children();t.provisional=0;for(let e of t)e.#C();}#N(){this.#s|=ne,this.#j();}#j(){if(this.#s&Et)return;let t=this.#s;(t&D)===I&&(t&=St),this.#s=t|Et,this.#U();}#B(t=""){t==="ENOTDIR"||t==="EPERM"?this.#j():t==="ENOENT"?this.#C():this.children().provisional=0;}#A(t=""){t==="ENOTDIR"?this.parent.#j():t==="ENOENT"&&this.#C();}#R(t=""){let e=this.#s;e|=se,t==="ENOENT"&&(e|=z),(t==="EINVAL"||t==="UNKNOWN")&&(e&=St),this.#s=e,t==="ENOTDIR"&&this.parent&&this.parent.#j();}#G(t,e){return this.#$(t,e)||this.#D(t,e)}#D(t,e){let s=Ze(t),i=this.newChild(t.name,s,{parent:this}),n=i.#s&D;return n!==I&&n!==it&&n!==L&&(i.#s|=Et),e.unshift(i),e.provisional++,i}#$(t,e){for(let s=e.provisional;s<e.length;s++){let i=e[s];if((this.nocase?ie(t.name):Ot(t.name))===i.#O)return this.#V(t,i,s,e)}}#V(t,e,s,i){let n=e.name;return e.#s=e.#s&St|Ze(t),n!==t.name&&(e.name=t.name),s!==i.provisional&&(s===i.length-1?i.pop():i.splice(s,1),i.unshift(e)),i.provisional++,e}async lstat(){if((this.#s&z)===0)try{return this.#q(await this.#t.promises.lstat(this.fullpath())),this}catch(t){this.#A(t.code);}}lstatSync(){if((this.#s&z)===0)try{return this.#q(this.#t.lstatSync(this.fullpath())),this}catch(t){this.#A(t.code);}}#q(t){let{atime:e,atimeMs:s,birthtime:i,birthtimeMs:n,blksize:o,blocks:h,ctime:a,ctimeMs:l,dev:c,gid:u,ino:f,mode:p,mtime:g,mtimeMs:d,nlink:b,rdev:m,size:y,uid:_}=t;this.#y=e,this.#h=s,this.#p=i,this.#E=n,this.#f=o,this.#c=h,this.#w=a,this.#b=l,this.#n=c,this.#d=u,this.#o=f,this.#e=p,this.#g=g,this.#i=d,this.#a=b,this.#l=m,this.#m=y,this.#r=_;let v=Ze(t);this.#s=this.#s&St|v|ni,v!==L&&v!==I&&v!==it&&(this.#s|=Et);}#L=[];#u=!1;#H(t){this.#u=!1;let e=this.#L.slice();this.#L.length=0,e.forEach(s=>s(null,t));}readdirCB(t,e=!1){if(!this.canReaddir()){e?t(null,[]):queueMicrotask(()=>t(null,[]));return}let s=this.children();if(this.calledReaddir()){let n=s.slice(0,s.provisional);e?t(null,n):queueMicrotask(()=>t(null,n));return}if(this.#L.push(t),this.#u)return;this.#u=!0;let i=this.fullpath();this.#t.readdir(i,{withFileTypes:!0},(n,o)=>{if(n)this.#B(n.code),s.provisional=0;else {for(let h of o)this.#G(h,s);this.#z(s);}this.#H(s.slice(0,s.provisional));});}#I;async readdir(){if(!this.canReaddir())return [];let t=this.children();if(this.calledReaddir())return t.slice(0,t.provisional);let e=this.fullpath();if(this.#I)await this.#I;else {let s=()=>{};this.#I=new Promise(i=>s=i);try{for(let i of await this.#t.promises.readdir(e,{withFileTypes:!0}))this.#G(i,t);this.#z(t);}catch(i){this.#B(i.code),t.provisional=0;}this.#I=void 0,s();}return t.slice(0,t.provisional)}readdirSync(){if(!this.canReaddir())return [];let t=this.children();if(this.calledReaddir())return t.slice(0,t.provisional);let e=this.fullpath();try{for(let s of this.#t.readdirSync(e,{withFileTypes:!0}))this.#G(s,t);this.#z(t);}catch(s){this.#B(s.code),t.provisional=0;}return t.slice(0,t.provisional)}canReaddir(){if(this.#s&ri)return !1;let t=D&this.#s;return t===L||t===I||t===it}shouldWalk(t,e){return (this.#s&I)===I&&!(this.#s&ri)&&!t.has(this)&&(!e||e(this))}async realpath(){if(this.#k)return this.#k;if(!((ne|se|z)&this.#s))try{let t=await this.#t.promises.realpath(this.fullpath());return this.#k=this.resolve(t)}catch{this.#N();}}realpathSync(){if(this.#k)return this.#k;if(!((ne|se|z)&this.#s))try{let t=this.#t.realpathSync(this.fullpath());return this.#k=this.resolve(t)}catch{this.#N();}}[pi](t){if(t===this)return;t.isCWD=!1,this.isCWD=!0;let e=new Set([]),s=[],i=this;for(;i&&i.parent;)e.add(i),i.#S=s.join(this.sep),i.#M=s.join("/"),i=i.parent,s.push("..");for(i=t;i&&i.parent&&!e.has(i);)i.#S=void 0,i.#M=void 0,i=i.parent;}};E.PathBase=R;var Ct=class r extends R{sep="\\";splitSep=nr;constructor(t,e=L,s,i,n,o,h){super(t,e,s,i,n,o,h);}newChild(t,e=L,s={}){return new r(t,e,this.root,this.roots,this.nocase,this.childrenCache(),s)}getRootString(t){return er.exec(t)?.[0]??re.win32.parse(t).root}getRoot(t){if(t=ii(t.toUpperCase()),t===this.root.name||/^[\\/]$/.test(t))return this.root;for(let[e,s]of Object.entries(this.roots))if(this.sameRoot(t,e))return this.roots[t]=s;return this.roots[t]=new At(t,{nocase:this.nocase,fs:this.fs}).root}sameRoot(t,e=this.root.name){return ii(t.toUpperCase())===e}};E.PathWin32=Ct;var Mt=class r extends R{splitSep="/";sep="/";constructor(t,e=L,s,i,n,o,h){super(t,e,s,i,n,o,h);}getRootString(t){return t.startsWith("/")?"/":""}getRoot(t){return this.root}newChild(t,e=L,s={}){return new r(t,e,this.root,this.roots,this.nocase,this.childrenCache(),s)}};E.PathPosix=Mt;var kt=class{root;rootPath;roots;cwd;#t;#n;#e;nocase;#a;constructor(t=process.cwd(),e,s,{nocase:i,childrenCacheSize:n=16*1024,fs:o=_t}={}){this.#a=ai(o),(t instanceof URL||t.startsWith("file://"))&&(t=(0,Vn.fileURLToPath)(t));let h=e.resolve(t);this.roots=Object.create(null),this.rootPath=this.parseRootPath(h),this.#t=new xt,this.#n=new xt,this.#e=new oe(n);let a=h.substring(this.rootPath.length).split(s);if(a.length===1&&!a[0]&&a.pop(),i===void 0)throw new TypeError("must provide nocase setting to PathScurryBase ctor");this.nocase=i,this.root=this.newRoot(this.#a),this.roots[this.rootPath]=this.root;let l=this.root,c=a.length-1,u=e.sep,f=this.rootPath,p=!1;for(let g of a){let d=c--;l=l.child(g,{relative:new Array(d).fill("..").join(u),relativePosix:new Array(d).fill("..").join("/"),fullpath:f+=(p?"":u)+g}),p=!0;}this.cwd=l;}depth(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.depth()}childrenCache(){return this.#e}resolve(...t){let e="";for(let n=t.length-1;n>=0;n--){let o=t[n];if(!(!o||o===".")&&(e=e?`${o}/${e}`:o,this.isAbsolute(o)))break}let s=this.#t.get(e);if(s!==void 0)return s;let i=this.cwd.resolve(e).fullpath();return this.#t.set(e,i),i}resolvePosix(...t){let e="";for(let n=t.length-1;n>=0;n--){let o=t[n];if(!(!o||o===".")&&(e=e?`${o}/${e}`:o,this.isAbsolute(o)))break}let s=this.#n.get(e);if(s!==void 0)return s;let i=this.cwd.resolve(e).fullpathPosix();return this.#n.set(e,i),i}relative(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.relative()}relativePosix(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.relativePosix()}basename(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.name}dirname(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),(t.parent||t).fullpath()}async readdir(t=this.cwd,e={withFileTypes:!0}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s}=e;if(t.canReaddir()){let i=await t.readdir();return s?i:i.map(n=>n.name)}else return []}readdirSync(t=this.cwd,e={withFileTypes:!0}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0}=e;return t.canReaddir()?s?t.readdirSync():t.readdirSync().map(i=>i.name):[]}async lstat(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.lstat()}lstatSync(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.lstatSync()}async readlink(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=await t.readlink();return e?s:s?.fullpath()}readlinkSync(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=t.readlinkSync();return e?s:s?.fullpath()}async realpath(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=await t.realpath();return e?s:s?.fullpath()}realpathSync(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=t.realpathSync();return e?s:s?.fullpath()}async walk(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=[];(!n||n(t))&&h.push(s?t:t.fullpath());let a=new Set,l=(u,f)=>{a.add(u),u.readdirCB((p,g)=>{if(p)return f(p);let d=g.length;if(!d)return f();let b=()=>{--d===0&&f();};for(let m of g)(!n||n(m))&&h.push(s?m:m.fullpath()),i&&m.isSymbolicLink()?m.realpath().then(y=>y?.isUnknown()?y.lstat():y).then(y=>y?.shouldWalk(a,o)?l(y,b):b()):m.shouldWalk(a,o)?l(m,b):b();},!0);},c=t;return new Promise((u,f)=>{l(c,p=>{if(p)return f(p);u(h);});})}walkSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=[];(!n||n(t))&&h.push(s?t:t.fullpath());let a=new Set([t]);for(let l of a){let c=l.readdirSync();for(let u of c){(!n||n(u))&&h.push(s?u:u.fullpath());let f=u;if(u.isSymbolicLink()){if(!(i&&(f=u.realpathSync())))continue;f.isUnknown()&&f.lstatSync();}f.shouldWalk(a,o)&&a.add(f);}}return h}[Symbol.asyncIterator](){return this.iterate()}iterate(t=this.cwd,e={}){return typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd),this.stream(t,e)[Symbol.asyncIterator]()}[Symbol.iterator](){return this.iterateSync()}*iterateSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e;(!n||n(t))&&(yield s?t:t.fullpath());let h=new Set([t]);for(let a of h){let l=a.readdirSync();for(let c of l){(!n||n(c))&&(yield s?c:c.fullpath());let u=c;if(c.isSymbolicLink()){if(!(i&&(u=c.realpathSync())))continue;u.isUnknown()&&u.lstatSync();}u.shouldWalk(h,o)&&h.add(u);}}}stream(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=new si.Minipass({objectMode:!0});(!n||n(t))&&h.write(s?t:t.fullpath());let a=new Set,l=[t],c=0,u=()=>{let f=!1;for(;!f;){let p=l.shift();if(!p){c===0&&h.end();return}c++,a.add(p);let g=(b,m,y=!1)=>{if(b)return h.emit("error",b);if(i&&!y){let _=[];for(let v of m)v.isSymbolicLink()&&_.push(v.realpath().then(S=>S?.isUnknown()?S.lstat():S));if(_.length){Promise.all(_).then(()=>g(null,m,!0));return}}for(let _ of m)_&&(!n||n(_))&&(h.write(s?_:_.fullpath())||(f=!0));c--;for(let _ of m){let v=_.realpathCached()||_;v.shouldWalk(a,o)&&l.push(v);}f&&!h.flowing?h.once("drain",u):d||u();},d=!0;p.readdirCB(g,!0),d=!1;}};return u(),h}streamSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=new si.Minipass({objectMode:!0}),a=new Set;(!n||n(t))&&h.write(s?t:t.fullpath());let l=[t],c=0,u=()=>{let f=!1;for(;!f;){let p=l.shift();if(!p){c===0&&h.end();return}c++,a.add(p);let g=p.readdirSync();for(let d of g)(!n||n(d))&&(h.write(s?d:d.fullpath())||(f=!0));c--;for(let d of g){let b=d;if(d.isSymbolicLink()){if(!(i&&(b=d.realpathSync())))continue;b.isUnknown()&&b.lstatSync();}b.shouldWalk(a,o)&&l.push(b);}}f&&!h.flowing&&h.once("drain",u);};return u(),h}chdir(t=this.cwd){let e=this.cwd;this.cwd=typeof t=="string"?this.cwd.resolve(t):t,this.cwd[pi](e);}};E.PathScurryBase=kt;var At=class extends kt{sep="\\";constructor(t=process.cwd(),e={}){let{nocase:s=!0}=e;typeof t=="string"&&!t.startsWith("file://")&&(t=t.replace(sr,"").replace(ir,"\\")),super(t,re.win32,"\\",{...e,nocase:s}),this.nocase=s;for(let i=this.cwd;i;i=i.parent)i.nocase=this.nocase;}parseRootPath(t){return re.win32.parse(t).root.toUpperCase()}newRoot(t){return new Ct(this.rootPath,I,void 0,this.roots,this.nocase,this.childrenCache(),{fs:t})}isAbsolute(t){return t.startsWith("/")||t.startsWith("\\")||/^[a-z]:(\/|\\)/i.test(t)}};E.PathScurryWin32=At;var Rt=class extends kt{sep="/";constructor(t=process.cwd(),e={}){let{nocase:s=!1}=e;super(t,re.posix,"/",{...e,nocase:s}),this.nocase=s;}parseRootPath(t){return "/"}newRoot(t){return new Mt(this.rootPath,I,void 0,this.roots,this.nocase,this.childrenCache(),{fs:t})}isAbsolute(t){return t.startsWith("/")}};E.PathScurryPosix=Rt;var he=class extends Rt{constructor(t=process.cwd(),e={}){let{nocase:s=!0}=e;super(t,{...e,nocase:s});}};E.PathScurryDarwin=he;E.Path=process.platform==="win32"?Ct:Mt;E.PathScurry=process.platform==="win32"?At:process.platform==="darwin"?he:Rt;});var ts=C(le=>{"use strict";Object.defineProperty(le,"__esModule",{value:!0});le.Pattern=void 0;var or=Y(),hr=r=>r.length>=1,ar=r=>r.length>=1,lr=Symbol.for("nodejs.util.inspect.custom"),Qe=class r{#t;#n;#e;length;#a;#r;#d;#l;#f;#o;#m=!0;constructor(t,e,s,i){if(!hr(t))throw new TypeError("empty pattern list");if(!ar(e))throw new TypeError("empty glob list");if(e.length!==t.length)throw new TypeError("mismatched pattern list and glob list lengths");if(this.length=t.length,s<0||s>=this.length)throw new TypeError("index out of range");if(this.#t=t,this.#n=e,this.#e=s,this.#a=i,this.#e===0){if(this.isUNC()){let n=this.#c()?6:4,o=this.#t.slice(0,n),h=this.#n.slice(0,n),a=this.#t.slice(n),l=this.#n.slice(n);a[0]===""&&(a.shift(),l.shift());let c=[...o,""].join("/"),u=[...h,""].join("/");this.#t=[c,...a],this.#n=[u,...l],this.length=this.#t.length;}else if(this.isDrive()||this.isAbsolute()){let[n,...o]=this.#t,[h,...a]=this.#n;o[0]===""&&(o.shift(),a.shift());let l=`${n}/`,c=`${h}/`;this.#t=[l,...o],this.#n=[c,...a],this.length=this.#t.length;}}}[lr](){return `Pattern <${this.#n.slice(this.#e).join("/")}>`}pattern(){return this.#t[this.#e]}isString(){return typeof this.#t[this.#e]=="string"}isGlobstar(){return this.#t[this.#e]===or.GLOBSTAR}isMatcher(){return typeof this.#t[this.#e]=="object"}globString(){return this.#d=this.#d||(this.#e===0?this.isAbsolute()?this.#n[0]+this.#n.slice(1).join("/"):this.#n.join("/"):this.#n.slice(this.#e).join("/"))}hasMore(){return this.length>this.#e+1}rest(){return this.#r!==void 0?this.#r:this.hasMore()?(this.#r=new r(this.#t,this.#n,this.#e+1,this.#a),this.#r.#o=this.#o,this.#r.#f=this.#f,this.#r.#l=this.#l,this.#r):this.#r=null}#c(){let t=this.#t;return t[2]==="?"&&typeof t[3]=="string"&&/^unc$/i.test(t[3])}isUNC(){let t=this.#t,e=this.#c()?4:2;return this.#f!==void 0?this.#f:this.#f=this.#a==="win32"&&this.#e===0&&t[0]===""&&t[1]===""&&typeof t[e]=="string"&&!!t[e]&&typeof t[e+1]=="string"&&!!t[e+1]}isDrive(){let t=this.#t;return this.#l!==void 0?this.#l:this.#l=this.#a==="win32"&&this.#e===0&&this.length>1&&typeof t[0]=="string"&&/^[a-z]:$/i.test(t[0])}isAbsolute(){let t=this.#t;return this.#o!==void 0?this.#o:this.#o=t[0]===""&&t.length>1||this.isDrive()||this.isUNC()}root(){let t=this.#t[0];return typeof t=="string"&&this.isAbsolute()&&this.#e===0?t:""}checkFollowGlobstar(){return !(this.#e===0||!this.isGlobstar()||!this.#m)}markFollowGlobstar(){return this.#e===0||!this.isGlobstar()||!this.#m?!1:(this.#m=!1,!0)}};le.Pattern=Qe;});var is=C(ce=>{"use strict";Object.defineProperty(ce,"__esModule",{value:!0});ce.Ignore=void 0;var es=Y(),cr=ts(),ur=typeof process=="object"&&process&&typeof process.platform=="string"?process.platform:"linux",ss=class{relative;relativeChildren;absolute;absoluteChildren;platform;mmopts;slashRoot;constructor(t,{nobrace:e,nocase:s,noext:i,noglobstar:n,normalize:o,platform:h=ur,root:a,windowsPathsNoEscape:l,allowWindowsEscape:c,braceExpandMax:u=1e4},f){this.relative=[],this.absolute=[],this.relativeChildren=[],this.absoluteChildren=[],this.platform=h,l=!!l||c===!1,this.mmopts={braceExpandMax:u,dot:!0,nobrace:e,nocase:s,noext:i,noglobstar:n,normalize:o,optimizationLevel:2,platform:h,nocomment:!0,nonegate:!0,windowsPathsNoEscape:l};let p=f?.resolve(a??"/").fullpath()??"/";this.slashRoot=(0,es.escape)(p.replace(/\\/g,"/").replace(/\/$/,""),{magicalBraces:!0,windowsPathsNoEscape:l});for(let g of t)this.add(g);}add(t){let e=new es.Minimatch(t,this.mmopts);for(let s=0;s<e.set.length;s++){let i=e.set[s],n=e.globParts[s];if(!i||!n)throw new Error("invalid pattern object");for(;i[0]==="."&&n[0]===".";)i.shift(),n.shift();let o=new cr.Pattern(i,n,0,this.platform),h=o.root()==="/"?`${this.slashRoot}/${o.rest()?.globString()??""}`:o.globString(),a=new es.Minimatch(h,this.mmopts),l=n[n.length-1]==="**",c=o.isAbsolute();c?this.absolute.push(a):this.relative.push(a),l&&(c?this.absoluteChildren.push(a):this.relativeChildren.push(a));}}ignored(t){let e=t.fullpath(),s=`${e}/`,i=t.relative()||".",n=`${i}/`;for(let o of this.relative)if(o.match(i)||o.match(n))return !0;for(let o of this.absolute)if(o.match(e)||o.match(s))return !0;return !1}childrenIgnored(t){let e=`${t.fullpath()}/`,s=`${t.relative()||"."}/`;for(let i of this.relativeChildren)if(i.match(s))return !0;for(let i of this.absoluteChildren)if(i.match(e))return !0;return !1}};ce.Ignore=ss;});var wi=C($=>{"use strict";Object.defineProperty($,"__esModule",{value:!0});$.Processor=$.SubWalks=$.MatchRecord=$.HasWalkedCache=void 0;var gi=Y(),ue=class r{parent;store;constructor(t){this.parent=t;}copy(){return new r(this)}#t(t){let e=this.store?.get(t);return e||!this.parent?e:this.parent.#t(t)}hasWalked(t,e){return !!this.#t(t.fullpath())?.has(e.globString())}storeWalked(t,e){let s=t.fullpath(),i=this.#t(s);i?i.add(e.globString()):(this.store??=new Map).set(s,new Set([e.globString()]));}};$.HasWalkedCache=ue;var fe=class r{static ABSOLUTE=2;static IF_DIR=1;store=new Map;add(t,e,s){let i=(e?r.ABSOLUTE:0)|(s?r.IF_DIR:0),n=this.store.get(t);this.store.set(t,n===void 0?i:i&n);}};$.MatchRecord=fe;var de=class{store=new Map;add(t,e){if(!t.canReaddir())return;let s=this.store.get(t);s?s.find(i=>i.globString()===e.globString())||s.push(e):this.store.set(t,[e]);}get(t){let e=this.store.get(t);if(!e)throw new Error("attempting to walk unknown path");return e}entries(){return this.keys().map(t=>[t,this.store.get(t)])}keys(){return [...this.store.keys()].filter(t=>t.canReaddir())}};$.SubWalks=de;var ns=class r{hasWalkedCache;matches=new fe;subwalks=new de;patterns;follow;dot;opts;constructor(t,e){this.opts=t,this.follow=!!t.follow,this.dot=!!t.dot,this.hasWalkedCache=e?e.copy():new ue;}processPatterns(t,e){this.patterns=e;let s=e.map(i=>[t,i]);for(let[i,n]of s){this.hasWalkedCache.storeWalked(i,n);let o=n.root(),h=n.isAbsolute()&&this.opts.absolute!==!1;if(o){i=i.resolve(o==="/"&&this.opts.root!==void 0?this.opts.root:o);let u=n.rest();if(u)n=u;else {this.matches.add(i,!0,!1);continue}}if(i.isENOENT())continue;let a,l,c=!1;for(;typeof(a=n.pattern())=="string"&&(l=n.rest());)i=i.resolve(a),n=l,c=!0;if(a=n.pattern(),l=n.rest(),c){if(this.hasWalkedCache.hasWalked(i,n))continue;this.hasWalkedCache.storeWalked(i,n);}if(typeof a=="string"){let u=a===".."||a===""||a===".";this.matches.add(i.resolve(a),h,u);continue}else if(a===gi.GLOBSTAR){(!i.isSymbolicLink()||this.follow||n.checkFollowGlobstar())&&this.subwalks.add(i,n);let u=l?.pattern(),f=l?.rest();if(!l||(u===""||u===".")&&!f)this.matches.add(i,h,u===""||u===".");else if(u===".."){let p=i.parent||i;f?this.hasWalkedCache.hasWalked(p,f)||this.subwalks.add(p,f):this.matches.add(p,h,!0);}}else typeof a=="object"&&this.subwalks.add(i,n);}return this}subwalkTargets(){return this.subwalks.keys()}child(){return new r(this.opts,this.hasWalkedCache)}filterEntries(t,e){let s=this.subwalks.get(t),i=this.child();for(let n of e)for(let o of s){let h=o.isAbsolute(),a=o.pattern(),l=o.rest();a===gi.GLOBSTAR?i.testGlobstar(n,o,l,h):typeof a=="object"?i.testMatcher(n,a,l,h):i.testString(n,a,l,h);}return i}testGlobstar(t,e,s,i){if((this.dot||!t.name.startsWith("."))&&(e.hasMore()||this.matches.add(t,i,!1),t.canReaddir()&&(this.follow||!t.isSymbolicLink()?this.subwalks.add(t,e):t.isSymbolicLink()&&(s&&e.checkFollowGlobstar()?this.subwalks.add(t,s):e.markFollowGlobstar()&&this.subwalks.add(t,e)))),s){let n=s.pattern();if(typeof n=="string"&&n!==".."&&n!==""&&n!==".")this.testString(t,n,s.rest(),i);else if(n===".."){let o=t.parent||t;this.subwalks.add(o,s);}else typeof n=="object"&&this.testMatcher(t,n,s.rest(),i);}}testMatcher(t,e,s,i){e.testUnchecked(t.name)&&(s?this.subwalks.add(t,s):this.matches.add(t,i,!1));}testString(t,e,s,i){t.isNamed(e)&&(s?this.subwalks.add(t,s):this.matches.add(t,i,!1));}};$.Processor=ns;});var yi=C(Q=>{"use strict";Object.defineProperty(Q,"__esModule",{value:!0});Q.GlobStream=Q.GlobWalker=Q.GlobUtil=void 0;var fr=Ye(),bi=is(),rs=wi(),{ABSOLUTE:pe,IF_DIR:me}=rs.MatchRecord,dr=(r,t,e)=>typeof r=="string"?new bi.Ignore([r],t,e):Array.isArray(r)?new bi.Ignore(r,t,e):r,Pt=class{path;patterns;opts;seen=new Set;paused=!1;aborted=!1;#t=[];#n;#e;#a;signal;maxDepth;includeChildMatches;constructor(t,e,s){if(this.patterns=t,this.path=e,this.opts=s,this.#a=!s.posix&&s.platform==="win32"?"\\":"/",this.includeChildMatches=s.includeChildMatches!==!1,(s.ignore||!this.includeChildMatches)&&(this.#e=dr(s.ignore??[],s,e),!this.includeChildMatches&&typeof this.#e.add!="function")){let i="cannot ignore child matches, ignore lacks add() method.";throw new Error(i)}this.maxDepth=s.maxDepth||1/0,this.signal=s.signal;}#r(t){return this.seen.has(t)||!!this.#e?.ignored?.(t)}#d(t){return !!this.#e?.childrenIgnored?.(t)}pause(){this.paused=!0,this.signal&&!this.#n&&(this.#n=()=>{this.#t.length=0;},this.signal.addEventListener("abort",this.#n,{once:!0}));}resume(){if(this.signal?.aborted)return;this.paused=!1;let t;for(;!this.paused&&(t=this.#t.shift());)t();}onResume(t){this.paused?this.#t.push(t):t();}async matchCheck(t,e){if(e&&this.opts.nodir)return;let s,i;if(this.opts.realpath){if(s=t.realpathCached()||await t.realpath(),!s)return;i=s;}else i=t;let o=i.isUnknown()||this.opts.stat?await i.lstat():i;if(this.opts.follow&&this.opts.nodir&&o?.isSymbolicLink()){let h=await o.realpath();h&&(h.isUnknown()||this.opts.stat)&&await h.lstat();}return this.matchCheckTest(o,e)}matchCheckTest(t,e){return t&&(this.maxDepth===1/0||t.depth()<=this.maxDepth)&&(!e||t.canReaddir())&&(!this.opts.nodir||!t.isDirectory())&&(!this.opts.nodir||!this.opts.follow||!t.isSymbolicLink()||!t.realpathCached()?.isDirectory())&&!this.#r(t)?t:void 0}matchCheckSync(t,e){if(e&&this.opts.nodir)return;let s,i;if(this.opts.realpath){if(s=t.realpathCached()||t.realpathSync(),!s)return;i=s;}else i=t;let o=i.isUnknown()||this.opts.stat?i.lstatSync():i;if(this.opts.follow&&this.opts.nodir&&o?.isSymbolicLink()){let h=o.realpathSync();h&&(h?.isUnknown()||this.opts.stat)&&h.lstatSync();}return this.matchCheckTest(o,e)}matchFinish(t,e){this.#r(t)||this.#l(t,e);}#l(t,e){if(!this.includeChildMatches&&this.#e?.add){let n=`${t.relativePosix()}/**`;this.#e.add(n);}let s=this.opts.absolute===void 0?e:this.opts.absolute;this.seen.add(t);let i=this.opts.mark&&t.isDirectory()?this.#a:"";if(this.opts.withFileTypes)this.matchEmit(t);else if(s){let n=this.opts.posix?t.fullpathPosix():t.fullpath();this.matchEmit(n+i);}else {let n=this.opts.posix?t.relativePosix():t.relative(),o=this.opts.dotRelative&&!n.startsWith(`..${this.#a}`)?`.${this.#a}`:"";this.matchEmit(n?o+n+i:`.${i}`);}}async match(t,e,s){let i=await this.matchCheck(t,s);i&&this.matchFinish(i,e);}matchSync(t,e,s){let i=this.matchCheckSync(t,s);i&&this.#l(i,e);}walkCB(t,e,s){if(this.signal?.aborted)return s();this.walkCB2(t,e,new rs.Processor(this.opts),s);}walkCB2(t,e,s,i){if(this.#d(t)||this.signal?.aborted)return i();if(this.paused){this.onResume(()=>this.walkCB2(t,e,s,i));return}s.processPatterns(t,e);let n=1,o=()=>{--n===0&&i();};for(let[h,a]of s.matches.store)this.#r(h)||(n++,this.match(h,!!(a&pe),!!(a&me)).then(()=>o()));for(let h of s.subwalkTargets()){if(this.maxDepth!==1/0&&h.depth()>=this.maxDepth)continue;n++;let a=h.readdirCached();h.calledReaddir()?this.walkCB3(h,a,s,o):h.readdirCB((l,c)=>this.walkCB3(h,c,s,o),!0);}o();}walkCB3(t,e,s,i){let n=s.filterEntries(t,e),o=1,h=()=>{--o===0&&i();};for(let[a,l]of n.matches.store)this.#r(a)||(o++,this.match(a,!!(l&pe),!!(l&me)).then(()=>h()));for(let[a,l]of n.subwalks.entries())o++,this.walkCB2(a,l,n.child(),h);h();}walkCBSync(t,e,s){if(this.signal?.aborted)return s();this.walkCB2Sync(t,e,new rs.Processor(this.opts),s);}walkCB2Sync(t,e,s,i){if(this.#d(t)||this.signal?.aborted)return i();if(this.paused){this.onResume(()=>this.walkCB2Sync(t,e,s,i));return}s.processPatterns(t,e);let n=1,o=()=>{--n===0&&i();};for(let[h,a]of s.matches.store)this.#r(h)||this.matchSync(h,!!(a&pe),!!(a&me));for(let h of s.subwalkTargets()){if(this.maxDepth!==1/0&&h.depth()>=this.maxDepth)continue;n++;let a=h.readdirSync();this.walkCB3Sync(h,a,s,o);}o();}walkCB3Sync(t,e,s,i){let n=s.filterEntries(t,e),o=1,h=()=>{--o===0&&i();};for(let[a,l]of n.matches.store)this.#r(a)||this.matchSync(a,!!(l&pe),!!(l&me));for(let[a,l]of n.subwalks.entries())o++,this.walkCB2Sync(a,l,n.child(),h);h();}};Q.GlobUtil=Pt;var os=class extends Pt{matches=[];constructor(t,e,s){super(t,e,s);}matchEmit(t){this.matches.push(t);}async walk(){if(this.signal?.aborted)throw this.signal.reason;return this.path.isUnknown()&&await this.path.lstat(),await new Promise((t,e)=>{this.walkCB(this.path,this.patterns,()=>{this.signal?.aborted?e(this.signal.reason):t(this.matches);});}),this.matches}walkSync(){if(this.signal?.aborted)throw this.signal.reason;return this.path.isUnknown()&&this.path.lstatSync(),this.walkCBSync(this.path,this.patterns,()=>{if(this.signal?.aborted)throw this.signal.reason}),this.matches}};Q.GlobWalker=os;var hs=class extends Pt{results;constructor(t,e,s){super(t,e,s),this.results=new fr.Minipass({signal:this.signal,objectMode:!0}),this.results.on("drain",()=>this.resume()),this.results.on("resume",()=>this.resume());}matchEmit(t){this.results.write(t),this.results.flowing||this.pause();}stream(){let t=this.path;return t.isUnknown()?t.lstat().then(()=>{this.walkCB(t,this.patterns,()=>this.results.end());}):this.walkCB(t,this.patterns,()=>this.results.end()),this.results}streamSync(){return this.path.isUnknown()&&this.path.lstatSync(),this.walkCBSync(this.path,this.patterns,()=>this.results.end()),this.results}};Q.GlobStream=hs;});var ls=C(be=>{"use strict";Object.defineProperty(be,"__esModule",{value:!0});be.Glob=void 0;var pr=Y(),mr=require$$5$3,ge=mi(),gr=ts(),we=yi(),wr=typeof process=="object"&&process&&typeof process.platform=="string"?process.platform:"linux",as=class{absolute;cwd;root;dot;dotRelative;follow;ignore;magicalBraces;mark;matchBase;maxDepth;nobrace;nocase;nodir;noext;noglobstar;pattern;platform;realpath;scurry;stat;signal;windowsPathsNoEscape;withFileTypes;includeChildMatches;opts;patterns;constructor(t,e){if(!e)throw new TypeError("glob options required");if(this.withFileTypes=!!e.withFileTypes,this.signal=e.signal,this.follow=!!e.follow,this.dot=!!e.dot,this.dotRelative=!!e.dotRelative,this.nodir=!!e.nodir,this.mark=!!e.mark,e.cwd?(e.cwd instanceof URL||e.cwd.startsWith("file://"))&&(e.cwd=(0,mr.fileURLToPath)(e.cwd)):this.cwd="",this.cwd=e.cwd||"",this.root=e.root,this.magicalBraces=!!e.magicalBraces,this.nobrace=!!e.nobrace,this.noext=!!e.noext,this.realpath=!!e.realpath,this.absolute=e.absolute,this.includeChildMatches=e.includeChildMatches!==!1,this.noglobstar=!!e.noglobstar,this.matchBase=!!e.matchBase,this.maxDepth=typeof e.maxDepth=="number"?e.maxDepth:1/0,this.stat=!!e.stat,this.ignore=e.ignore,this.withFileTypes&&this.absolute!==void 0)throw new Error("cannot set absolute and withFileTypes:true");let s=typeof t=="string"?[t]:t;if(this.windowsPathsNoEscape=!!e.windowsPathsNoEscape||e.allowWindowsEscape===!1,this.windowsPathsNoEscape&&(s=s.map(l=>l.replace(/\\/g,"/"))),this.matchBase){if(e.noglobstar)throw new TypeError("base matching requires globstar");s=s.map(l=>l.includes("/")?l:`./**/${l}`);}if(this.pattern=s,this.platform=e.platform||wr,this.opts={...e,platform:this.platform},e.scurry){if(this.scurry=e.scurry,e.nocase!==void 0&&e.nocase!==e.scurry.nocase)throw new Error("nocase option contradicts provided scurry option")}else {let l=e.platform==="win32"?ge.PathScurryWin32:e.platform==="darwin"?ge.PathScurryDarwin:e.platform?ge.PathScurryPosix:ge.PathScurry;this.scurry=new l(this.cwd,{nocase:e.nocase,fs:e.fs});}this.nocase=this.scurry.nocase;let i=this.platform==="darwin"||this.platform==="win32",n={braceExpandMax:1e4,...e,dot:this.dot,matchBase:this.matchBase,nobrace:this.nobrace,nocase:this.nocase,nocaseMagicOnly:i,nocomment:!0,noext:this.noext,nonegate:!0,optimizationLevel:2,platform:this.platform,windowsPathsNoEscape:this.windowsPathsNoEscape},o=this.pattern.map(l=>new pr.Minimatch(l,n)),[h,a]=o.reduce((l,c)=>(l[0].push(...c.set),l[1].push(...c.globParts),l),[[],[]]);this.patterns=h.map((l,c)=>{let u=a[c];if(!u)throw new Error("invalid pattern object");return new gr.Pattern(l,u,0,this.platform)});}async walk(){return await new we.GlobWalker(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).walk()}walkSync(){return new we.GlobWalker(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).walkSync()}stream(){return new we.GlobStream(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).stream()}streamSync(){return new we.GlobStream(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).streamSync()}iterateSync(){return this.streamSync()[Symbol.iterator]()}[Symbol.iterator](){return this.iterateSync()}iterate(){return this.stream()[Symbol.asyncIterator]()}[Symbol.asyncIterator](){return this.iterate()}};be.Glob=as;});var cs=C(ye=>{"use strict";Object.defineProperty(ye,"__esModule",{value:!0});ye.hasMagic=void 0;var br=Y(),yr=(r,t={})=>{for(let e of Array.isArray(r)?r:[r])if(new br.Minimatch(e,t).hasMagic())return !0;return !1};ye.hasMagic=yr;});Object.defineProperty(exports,"__esModule",{value:true});exports.glob=exports.sync=exports.iterate=exports.iterateSync=exports.stream=exports.streamSync=exports.Ignore=exports.hasMagic=exports.Glob=exports.unescape=exports.escape=void 0;exports.globStreamSync=Tt;exports.globStream=us;exports.globSync=fs;exports.globIterateSync=Ft;exports.globIterate=ds;var Si=Y(),nt=ls(),Sr=cs(),_i=Y();Object.defineProperty(exports,"escape",{enumerable:true,get:function(){return _i.escape}});Object.defineProperty(exports,"unescape",{enumerable:true,get:function(){return _i.unescape}});var vr=ls();Object.defineProperty(exports,"Glob",{enumerable:true,get:function(){return vr.Glob}});var _r=cs();Object.defineProperty(exports,"hasMagic",{enumerable:true,get:function(){return _r.hasMagic}});var Er=is();Object.defineProperty(exports,"Ignore",{enumerable:true,get:function(){return Er.Ignore}});function Tt(r,t={}){return new nt.Glob(r,t).streamSync()}function us(r,t={}){return new nt.Glob(r,t).stream()}function fs(r,t={}){return new nt.Glob(r,t).walkSync()}async function vi(r,t={}){return new nt.Glob(r,t).walk()}function Ft(r,t={}){return new nt.Glob(r,t).iterateSync()}function ds(r,t={}){return new nt.Glob(r,t).iterate()}exports.streamSync=Tt;exports.stream=Object.assign(us,{sync:Tt});exports.iterateSync=Ft;exports.iterate=Object.assign(ds,{sync:Ft});exports.sync=Object.assign(fs,{stream:Tt,iterate:Ft});exports.glob=Object.assign(vi,{glob:vi,globSync:fs,sync:exports.sync,globStream:us,stream:exports.stream,globStreamSync:Tt,streamSync:exports.streamSync,globIterate:ds,iterate:exports.iterate,globIterateSync:Ft,iterateSync:exports.iterateSync,Glob:nt.Glob,hasMagic:Sr.hasMagic,escape:Si.escape,unescape:Si.unescape});exports.glob.glob=exports.glob;
+var M=(r,t)=>()=>{try{return t||r((t={exports:{}}).exports,t),t.exports}catch(e){throw t=0,e}};var ys=M(tt=>{"use strict";Object.defineProperty(tt,"__esModule",{value:!0});tt.range=tt.balanced=void 0;var Fi=(r,t,e)=>{let s=r instanceof RegExp?bs(r,e):r,i=t instanceof RegExp?bs(t,e):t,n=s!==null&&i!=null&&(0,tt.range)(s,i,e);return n&&{start:n[0],end:n[1],pre:e.slice(0,n[0]),body:e.slice(n[0]+s.length,n[1]),post:e.slice(n[1]+i.length)}};tt.balanced=Fi;var bs=(r,t)=>{let e=t.match(r);return e?e[0]:null},Ni=(r,t,e)=>{let s,i,n,o,h,a=e.indexOf(r),l=e.indexOf(t,a+1),c=a;if(a>=0&&l>0){if(r===t)return [a,l];for(s=[],n=e.length;c>=0&&!h;){if(c===a)s.push(c),a=e.indexOf(r,c+1);else if(s.length===1){let u=s.pop();u!==void 0&&(h=[u,l]);}else i=s.pop(),i!==void 0&&i<n&&(n=i,o=l),l=e.indexOf(t,c+1);c=a<l&&a>=0?a:l;}s.length&&o!==void 0&&(h=[n,o]);}return h};tt.range=Ni;});var xs=M(T=>{"use strict";Object.defineProperty(T,"__esModule",{value:!0});T.EXPANSION_MAX_REWRITES=T.EXPANSION_MAX_DEPTH=T.EXPANSION_MAX_LENGTH=T.EXPANSION_MAX=void 0;T.expand=Ki;var Ss=ys(),vs="\0SLASH"+Math.random()+"\0",_s="\0OPEN"+Math.random()+"\0",Me="\0CLOSE"+Math.random()+"\0",Es="\0COMMA"+Math.random()+"\0",Os="\0PERIOD"+Math.random()+"\0",ji=new RegExp(vs,"g"),Di=new RegExp(_s,"g"),Li=new RegExp(Me,"g"),Wi=new RegExp(Es,"g"),zi=new RegExp(Os,"g"),Bi=/\\\\/g,Gi=/\\{/g,Ii=/\\}/g,$i=/\\,/g,Ui=/\\\./g;T.EXPANSION_MAX=1e5;T.EXPANSION_MAX_LENGTH=4e6;T.EXPANSION_MAX_DEPTH=1e3;T.EXPANSION_MAX_REWRITES=1e3;function Ee(r){return isNaN(r)?r.charCodeAt(0):parseInt(r,10)}function qi(r){return r.replace(Bi,vs).replace(Gi,_s).replace(Ii,Me).replace($i,Es).replace(Ui,Os)}function Xi(r){return r.replace(ji,"\\").replace(Di,"{").replace(Li,"}").replace(Wi,",").replace(zi,".")}function Oe(r,t){for(let e=0;e<t.length;e++)r.push(t[e]);}function Hi(r){let t=[],e="";for(;;){let s=(0,Ss.balanced)("{","}",r);if(!s){let a=r.split(",");return a[0]=e+a[0],Oe(t,a),t}let{pre:i,body:n,post:o}=s,h=i.split(",");if(h[0]=e+h[0],h[h.length-1]+="{"+n+"}",!o.length)return Oe(t,h),t;e=h.pop(),Oe(t,h),r=o;}}function Ki(r,t={}){if(!r)return [];let{max:e=T.EXPANSION_MAX,maxLength:s=T.EXPANSION_MAX_LENGTH,maxDepth:i=T.EXPANSION_MAX_DEPTH,maxRewrites:n=T.EXPANSION_MAX_REWRITES}=t;return r.slice(0,2)==="{}"&&(r="\\{\\}"+r.slice(2)),xe(qi(r),e,s,i,0,n,!0).map(Xi)}function Vi(r){return "{"+r+"}"}function Ji(r){return /^-?0\d/.test(r)}function Yi(r,t){return r<=t}function Zi(r,t){return r>=t}function lt(r,t,e,s,i,n){let o=[],h=0;for(let a=0;a<r.length;a++)for(let l=0;l<e.length;l++){if(o.length>=s)return o;let c=r[a]+t+e[l];if(!(n&&!c)){if(h+c.length>i)return o;o.push(c),h+=c.length;}}return o}function Qi(r,t,e,s){let i=r.split(/\.\./),n=[];if(i[0]===void 0||i[1]===void 0)return n;let o=Ee(i[0]),h=Ee(i[1]),a=Math.max(i[0].length,i[1].length),l=i.length===3&&i[2]!==void 0?Math.max(Math.abs(Ee(i[2])),1):1,c=Yi;h<o&&(l*=-1,c=Zi);let f=i.some(Ji),d=0;for(let m=o;c(m,h)&&n.length<e;m+=l){let p;if(t)p=String.fromCharCode(m),p==="\\"&&(p="");else if(p=String(m),f){let b=a-p.length;if(b>0){let g=new Array(b+1).join("0");m<0?p="-"+g+p.slice(1):p=g+p;}}if(d+p.length>s)break;n.push(p),d+=p.length;}return n}function xe(r,t,e,s,i,n,o){if(i>s)return [r];let h=[""],a=0,l=!1,c=!0;for(;;){let u=(0,Ss.balanced)("{","}",r);if(!u)return lt(h,r,[""],t,e,l);let f=u.pre;if(/\$$/.test(f)){if(h=lt(h,f+"{"+u.body+"}",[""],t,e,l&&!u.post.length),c=!1,!u.post.length)break;r=u.post;continue}let d=/^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(u.body),m=/^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(u.body),p=d||m,b=u.body.indexOf(",")>=0;if(!p&&!b){if(a<n&&u.post.match(/,(?!,).*\}/)){a++,r=u.pre+"{"+u.body+Me+u.post,o=!0;continue}return lt(h,f+"{"+u.body+"}"+u.post,[""],t,e,l)}c&&(l=o&&!p,c=!1);let g;if(p)g=Qi(u.body,m,t,e);else {let y=Hi(u.body);if(y.length===1&&y[0]!==void 0&&(y=xe(y[0],t,e,s,i+1,n,!1).map(Vi),y.length===1)){if(h=lt(h,f+y[0],[""],t,e,l&&!u.post.length),!u.post.length)break;r=u.post;continue}let _=l&&!u.post.length&&!f;for(let S=0;_&&S<h.length;S++)h[S]&&(_=!1);g=[];let v=0;t:for(let S=0;S<y.length;S++){let K=xe(y[S],t,e,s,i+1,n,!1);for(let B=0;B<K.length;B++){let U=K[B];if(!(_&&!U)){if(g.length>=t||v+U.length>e)break t;g.push(U),v+=U.length;}}}}if(h=lt(h,f,g,t,e,l&&!u.post.length),!u.post.length)break;r=u.post;}return h}});var ks=M(jt=>{"use strict";Object.defineProperty(jt,"__esModule",{value:!0});jt.numericRange=void 0;var Ae=(r,t)=>r===t?{t:"lit",ch:String(r)}:{t:"class",re:new RegExp(`^[${r}-${t}]$`)},ke=(r,t)=>t.map(e=>[Ae(r,r),...e]),ct=(r,t)=>{if(!r)return [[]];let e=+r[0],s=+t[0],i=r.slice(1),n=t.slice(1);if(e===s)return ke(e,ct(i,n));let o="0".repeat(i.length),h="9".repeat(i.length),a=[];i!==o&&a.push(...ke(e++,ct(i,h)));let l=n===h?[]:ke(s--,ct(o,n));return e<=s&&a.push([Ae(e,s),...Array.from(i,()=>Ae(0,9))]),a.push(...l),a},Ms=(r,t,e)=>{if(e)return ct(String(r).padStart(e,"0"),String(t).padStart(e,"0"));let s=[];for(let i=String(r).length;i<=String(t).length;i++){let n=Math.max(r,i===1?0:10**(i-1)),o=Math.min(t,10**i-1);s.push(...ct(String(n),String(o)));}return s},tn=(r,t)=>{let e=Number(r),s=Number(t);if(!Number.isSafeInteger(e)||!Number.isSafeInteger(s))return;e>s&&([e,s]=[s,e]);let n=/^-?0\d/.test(r)||/^-?0\d/.test(t)?Math.max(r.length,t.length):0,o=[];if(e<0){let h=Ms(Math.max(-s,1),-e,n&&n-1);o.push(...h.map(a=>[{t:"lit",ch:"-"},...a]));}return s>=0&&o.push(...Ms(Math.max(e,0),s,n)),o};jt.numericRange=tn;});var As=M(Dt=>{"use strict";Object.defineProperty(Dt,"__esModule",{value:!0});Dt.parseClass=void 0;var en={"[:alnum:]":["\\p{L}\\p{Nl}\\p{Nd}"],"[:alpha:]":["\\p{L}\\p{Nl}"],"[:ascii:]":["\\x00-\\x7f"],"[:blank:]":["\\p{Zs}\\t"],"[:cntrl:]":["\\p{Cc}"],"[:digit:]":["\\p{Nd}"],"[:graph:]":["\\p{Z}\\p{C}",!0],"[:lower:]":["\\p{Ll}"],"[:print:]":["\\p{C}",!0],"[:punct:]":["\\p{P}\\p{S}"],"[:space:]":["\\p{Z}\\t\\r\\n\\v\\f"],"[:upper:]":["\\p{Lu}"],"[:word:]":["\\p{L}\\p{Nl}\\p{Nd}\\p{Pc}"],"[:xdigit:]":["A-Fa-f0-9"]},ut=r=>r.replace(/[[\]\\-]/g,"\\$&"),Ce=/$./,sn=(r,t,e=!1,s)=>{let i=g=>{let y=s?g.normalize(s):g;return [...y].length===1?y:g},n=t;if(r.charAt(n)!=="[")throw new Error("not in a brace expression");let o=[],h=[],a=n+1,l=!1,c=!1,u=!1,f=n,d="";t:for(;a<r.length;){let g=String.fromCodePoint(r.codePointAt(a));if((g==="!"||g==="^")&&a===n+1){u=!0,a++;continue}if(g==="]"&&l&&!c){f=a+1;break}if(l=!0,g==="\\"&&!c){c=!0,a++;continue}if(g==="["&&!c){for(let[_,[v,S]]of Object.entries(en))if(r.startsWith(_,a)){if(d)return [Ce,r.length-n];a+=_.length,S?h.push(v):o.push(v);continue t}}c=!1;let y=i(g);if(d){y.codePointAt(0)>d.codePointAt(0)?o.push(ut(d)+"-"+ut(y)):y===d&&o.push(ut(y)),d="",a+=g.length;continue}if(r.startsWith("-]",a+g.length)){o.push(ut(y+"-")),a+=g.length+1;continue}if(r.startsWith("-",a+g.length)){d=y,a+=g.length+1;continue}o.push(ut(y)),a+=g.length;}if(f<a)return [Ce,0];if(!o.length&&!h.length)return [Ce,r.length-n];let m="["+(u?"^":"")+o.join("")+"]",p="["+(u?"":"^")+h.join("")+"]",b="^"+(o.length&&h.length?"("+m+"|"+p+")":o.length?m:p);return [new RegExp(b,e?"iu":"u"),f-n]};Dt.parseClass=sn;});var zs=M(zt=>{"use strict";Object.defineProperty(zt,"__esModule",{value:!0});zt.Matcher=void 0;var nn=ks(),rn=As(),Re={t:"match",id:0},on="!?+*@",et=r=>({t:"lit",ch:r}),hn=r=>r.replace(/[\\^$.*+?()[\]{}|/]/g,"\\$&"),Ts=r=>new RegExp(`^${hn(r)}$`,"iu"),Lt=new Map,Fs=r=>{let t=Lt.get(r);return t||(t=Ts(r),Lt.size>=1e3&&Lt.clear(),Lt.set(r,t)),t},Ne=(r,t)=>{if(t===r.ch)return !0;if(!r.re)return !1;let e=t.charCodeAt(0);if(e>=128)return r.re.test(t);let s=r.ascii??=new Uint8Array(128);return s[e]||=r.re.test(t)?1:2,s[e]===1},an=(r,t,e,s,i)=>{let n=[];for(let o=0;o<r.length;){let h=String.fromCodePoint(r.codePointAt(o));if(i){let a=h==="\\"&&r.startsWith(i,o+1)?1:0;if(a||h===i){let l=o+a+i.length,c=r.indexOf(i,l),u=/^(-?\d+)\.\.(-?\d+)$/.exec(r.slice(l,c)),f=c!==-1&&u&&(0,nn.numericRange)(u[1],u[2]);if(f){n.push({t:"ext",type:"@",alts:f}),o=c+i.length;continue}}}if(h==="\\"){let a=r.codePointAt(o+1),l=a===void 0?h:String.fromCodePoint(a);n.push(et(l)),o+=1+l.length;continue}if(h==="["){let[a,l]=(0,rn.parseClass)(r,o,t,s);if(l){n.push({t:"class",re:a}),o+=l;continue}}if(!e&&on.includes(h)&&r[o+1]==="("){n.push({t:"open",type:h}),o+=2;continue}n.push(!e&&h==="|"?{t:"bar"}:!e&&h===")"?{t:"close"}:h==="*"?{t:"star"}:h==="?"?{t:"any"}:et(h)),o+=h.length;}return n},ln=r=>{let t=new Map,e=[];return r.forEach((s,i)=>{s.t==="open"?e.push(i):s.t==="close"&&e.length&&t.set(e.pop(),i);}),t},Ns=(r,t,e,s,i)=>{let n=[],o=[n];for(let h=e;h<s;h++){let a=r[h],l=t.get(h);if(a.t==="open"&&l!==void 0){let c=Ns(r,t,h+1,l,!1);n.push({t:"ext",type:a.type,alts:c}),h=l;}else a.t==="bar"&&!i?o.push(n=[]):a.t==="open"?n.push(et(a.type),et("(")):a.t==="bar"?n.push(et("|")):a.t==="close"?n.push(et(")")):n.push(a);}return o},js=(r,t)=>{let e=[],s="",i=()=>{for(let n of s.normalize(t))e.push(et(n));s="";};for(let n of r){if(n.t==="lit"){s+=n.ch;continue}i(),e.push(n.t==="ext"?{...n,alts:n.alts.map(o=>js(o,t))}:n);}return i(),e},cn=(r,t)=>{let e=1,s=h=>({t:"split",id:e++,out:h}),i=(h,a)=>h.reduceRight((l,c)=>n(c,l),a),n=(h,a)=>{switch(h.t){case "lit":let f=t?Fs(h.ch):void 0;return {t:"lit",id:e++,ch:h.ch,re:f,next:a};case "any":case "star":return {t:h.t,id:e++,next:a};case "class":return {t:"class",id:e++,re:h.re,next:a}}let l=f=>h.alts.map(d=>i(d,f));switch(h.type){case "@":return s(l(a));case "?":return s([a,...l(a)]);case "!":return {t:"neg",id:e++,sub:s(l(Re)),next:a}}let c=s([]),u=s(l(c));return c.out.push(a,u),h.type==="*"?c:u};return [i(r,Re),e]},un=r=>{let t=[],e=new Set,s=n=>n.t==="match"?"match":String(n.id),i=(n,o)=>{if(n.t==="match"||e.has(n))return;e.add(n);let h=a=>t.push(`${o}${n.id}: ${a}`);switch(n.t){case "split":h(`split -> ${n.out.map(s).join(", ")}`);for(let a of n.out)i(a,o);return;case "neg":return h(`!(${s(n.sub)}) -> ${s(n.next)}`),i(n.sub,o+"  "),i(n.next,o);case "lit":h(`${JSON.stringify(n.ch)} -> ${s(n.next)}`);break;case "class":h(`${n.re} -> ${s(n.next)}`);break;default:h(`${n.t==="any"?"?":"*"} -> ${s(n.next)}`);}i(n.next,o);};return i(r,""),[`start -> ${s(r)}`,...t].join(`
+`)},Pe=class{gen;threads=[];match=!1;runs=[];ids=[];constructor(t){this.gen=t;}get dead(){return !this.threads.length&&!this.match&&!this.runs.length}},Ds=(r,t)=>r.ids.length!==t.ids.length||r.runs.length!==t.runs.length||r.ids.some((e,s)=>e!==t.ids[s])?!1:r.runs.every(e=>t.runs.some(s=>s.neg===e.neg&&Ds(s.state,e.state))),Cs=r=>({has:new Float64Array(r),seen:new Float64Array(r),gen:0}),ft=class{dots;dotStart;#t;constructor(t,e,s){this.dots=t,this.dotStart=e,this.#t=s;}state(){return new Pe(++this.#t.gen)}done(t){return t.ids=t.threads.map(e=>e.id).sort((e,s)=>e-s),t.match&&t.ids.unshift(Re.id),t}#n(t,e){let{seen:s}=this.#t;return s[e.id]===t.gen?!1:(s[e.id]=t.gen,!0)}#e(t,e){let{has:s}=this.#t;return s[e.id]===t.gen?!1:(s[e.id]=t.gen,t.threads.push(e),!0)}restricted(t,e){return e&&(this.dots||this.dotStart&&t===0)}add(t,e,s,i){switch(e.t){case "split":if(!this.#n(t,e))return;for(let o of e.out)this.add(t,o,s,i);return;case "neg":if(!this.#n(t,e))return;let n=this.state();return this.add(n,e.sub,s,!1),this.done(n),this.addRun(t,{t:"run",neg:e,state:n},s,i);case "star":if(this.restricted(s,i))return;this.#e(t,e)&&this.add(t,e.next,s,i);return;case "match":t.match=!0;return;default:this.#e(t,e);}}addRun(t,e,s,i){for(let n of t.runs)if(n.neg===e.neg&&Ds(n.state,e.state))return;t.runs.push(e),e.state.match||this.add(t,e.neg.next,s,i);}step(t,e,s,i){let n=this.state();for(let o of t.threads)switch(o.t){case "lit":Ne(o,e)&&this.add(n,o.next,s+1,i);break;case "any":this.restricted(s,i)||this.add(n,o.next,s+1,i);break;case "class":!this.restricted(s,i)&&o.re.test(e)&&this.add(n,o.next,s+1,i);break;case "star":this.restricted(s,i)||this.add(n,o,s+1,i);}if(!this.restricted(s,i))for(let o of t.runs){if(o.state.dead){this.addRun(n,o,s+1,i);continue}let h=this.step(o.state,e,s,!1);this.addRun(n,{t:"run",neg:o.neg,state:h},s+1,i);}return this.done(n)}},Ls=r=>{let t=r.ids.join();if(!r.runs.length)return t;let e=r.runs.map(s=>`${s.neg.id}(${Ls(s.state)})`);return `${t}|${e.sort().join("|")}`},fn=1<<18,Te=class{#t;#n=new Map;#e=0;#a;#r;#d;#l;constructor(t,e){this.#t=t,this.#d=new ft(!1,!1,e),this.#l=new ft(!1,!0,e);}#f(t){return {state:t,match:t.match,dead:t.dead,next:new Map}}#o(t){let e=Ls(t),s=this.#n.get(e);if(s)return s;this.#e>fn&&this.#g();let i=this.#f(t);return this.#n.set(e,i),this.#e+=e.length+1,i}#g(){this.#n.clear(),this.#e=0,this.#a=void 0,this.#r=void 0;}start(t){if(t){if(this.#r)return this.#r;let s=this.#l.state();return this.#l.add(s,this.#t,0,!0),this.#r=this.#f(this.#l.done(s))}if(this.#a)return this.#a;let e=this.#d.state();return this.#d.add(e,this.#t,0,!0),this.#a=this.#o(this.#d.done(e))}next(t,e){let s=e.charCodeAt(0),i=s<128?void 0:t.next.get(e);if(i)return i;let n=t===this.#r?this.#o(this.#l.step(t.state,e,0,!0)):this.#o(this.#d.step(t.state,e,1,!0));return s<128?(t.ascii||(t.ascii=new Array(128),this.#e+=128),t.ascii[s]=n):t.next.set(e,n),this.#e++,n}},dn=r=>{let t=[];for(let e=r;e.t!=="match";e=e.next){if(e.t==="split"||e.t==="neg")return;t.push(e);}return t},pn=(r,t,e,s)=>{let i=0,n=e,o=-1,h=0;for(;n<s;){let a=r[i];if(a?.t==="star"){o=i++,h=n;continue}let l=t[n];if(a&&(a.t==="any"||a.t==="lit"&&Ne(a,l)||a.t==="class"&&a.re.test(l))){i++,n++;continue}if(o===-1)return !1;i=o+1,n=++h;}for(;r[i]?.t==="star";)i++;return i===r.length},Ws=r=>{let t=0,e=0;for(let s of r){let[i,n]=gn(s);t+=i,e+=n;}return [t,e]},gn=r=>{if(r.t==="star")return [0,1/0];if(r.t!=="ext")return [1,1];if(r.type==="!")return [0,1/0];let t=r.alts.map(Ws),e=Math.min(...t.map(n=>n[0])),s=Math.max(...t.map(n=>n[1])),i=s===0?0:1/0;return r.type==="@"?[e,s]:r.type==="?"?[0,s]:r.type==="*"?[0,i]:[e,i]},Rs=(r,t,e)=>{for(let s=0;s<r.length;s++)if(!Ne(r[s],t[e+s]))return !1;return !0},mn=/[/\ud800-\udfff]/,wn=/[\ud800-\udfff]/,Wt=r=>wn.test(r)?[...r]:r,Ps=r=>{if(r.includes("/"))throw new Error("can only match a single path portion, got: "+r)},Fe=class{pattern;options;#t;#n;#e;#a;#r;#d=!1;#l;#f;#o=!1;#g=0;#c=1/0;#h=[];#s=[];#m;#v;#y=!1;#w;#b;constructor(t,e={}){if(t.includes("/"))throw new Error("can only match a single path portion, got pattern: "+t);this.pattern=t,this.options=e;let{nocase:s=!1,noext:i=!1,normalize:n}=e;this.#b=n===!0?"NFC":n||void 0;let o=/^[?*+@]\(\)$/.test(t),h=an(t,s,i||o,this.#b,e.rangeMark),[a]=Ns(h,ln(h),0,h.length,!0);this.#b&&(a=js(a,this.#b));let[l,c]=cn(a,s);if(this.#t=l,this.#n=c,a.every(u=>u.t==="lit"))this.#r=a.map(u=>u.ch).join(""),this.#d=s;else {let u=m=>m.t!=="lit"?void 0:s?{ch:m.ch,re:Fs(m.ch)}:{ch:m.ch};for(let m of a){let p=u(m);if(!p)break;this.#h.push(p);}for(let m=a.length-1;m>=0;m--){let p=u(a[m]);if(!p)break;this.#s.unshift(p);}this.#y=!!(this.#h.length||this.#s.length),s||(this.#m=this.#h.map(m=>m.ch).join(""),this.#v=this.#s.map(m=>m.ch).join("")),this.#f=dn(this.#t)?.slice(this.#h.length,-this.#s.length||void 0),this.#o=!!this.#f?.every(m=>m.t==="star"||m.t==="any");let[f,d]=Ws(a);this.#g=f,this.#c=d;}}test(t){return this.#b?(Ps(t),this.#p(t.normalize(this.#b))):mn.test(t)?(Ps(t),this.#p(t,[...t])):this.#p(t,t)}testUnchecked(t){return this.#p(this.#b?t.normalize(this.#b):t)}#p(t,e){if(this.#r!==void 0)return this.#d?(this.#l??=Ts(this.#r)).test(t):t===this.#r;let s=this.#g,i=this.#c;if(e===void 0){let c=t.length,u=c+1>>1;if(c<s||u>i)return !1;(u<s||c>i)&&(e=Wt(t));}if(e!==void 0&&(e.length<s||e.length>i))return !1;let n=this.#h.length;if(this.#y)if(this.#m!==void 0&&this.#v!==void 0){if(!t.startsWith(this.#m)||!t.endsWith(this.#v))return !1}else {e??=Wt(t);let c=e.length-this.#s.length;if(!Rs(this.#h,e,0)||!Rs(this.#s,e,c))return !1}let o=!this.options.dot&&t.startsWith(".");if(this.#f){if(t==="."||t===".."||o&&!n)return !1;if(this.#o)return !0;e??=Wt(t);let c=e.length-this.#s.length;return pn(this.#f,e,n,c)}if(e??=Wt(t),t==="."||t===".."){this.#e??=Cs(this.#n);let c=this.#a??=new ft(!0,!1,this.#e),u=c.state();c.add(u,this.#t,0,!0);let f=c.done(u);for(let d=0;d<e.length;d++)f=c.step(f,e[d],d,!0);return f.match}this.#e??=Cs(this.#n);let h=this.#w??=new Te(this.#t,this.#e),a=h.start(o),l=e===t;for(let c=0;c<e.length;c++){if(a.dead)return !1;let u=l?t.charCodeAt(c):e[c].charCodeAt(0);a=a.ascii?.[u]??h.next(a,e[c]);}return a.match}toString(){return un(this.#t)}};zt.Matcher=Fe;});var Bs=M(Bt=>{"use strict";Object.defineProperty(Bt,"__esModule",{value:!0});Bt.assertValidPattern=void 0;var bn=1024*64,yn=r=>{if(typeof r!="string")throw new TypeError("invalid pattern");if(r.length>bn)throw new TypeError("pattern is too long")};Bt.assertValidPattern=yn;});var je=M(Gt=>{"use strict";Object.defineProperty(Gt,"__esModule",{value:!0});Gt.escape=void 0;var Sn=(r,{windowsPathsNoEscape:t=!1,magicalBraces:e=!1}={})=>{let s=e?t?r.replace(/[?*()[\]{}]/g,"[$&]"):r.replace(/[?*()[\]\\{}]/g,"\\$&"):t?r.replace(/[?*()[\]]/g,"[$&]"):r.replace(/[?*()[\]\\]/g,"\\$&"),i=s.charAt(0);return i==="#"?(t?"[#]":"\\#")+s.slice(1):i==="!"?(t?"@(!)":"\\!")+s.slice(1):s};Gt.escape=Sn;});var De=M(dt=>{"use strict";Object.defineProperty(dt,"__esModule",{value:!0});dt.unescape=void 0;var vn=(r,{windowsPathsNoEscape:t=!1,magicalBraces:e=!0}={})=>t&&r.startsWith("@(!)")?"!"+(0,dt.unescape)(r.slice(4),{windowsPathsNoEscape:t,magicalBraces:e}):e?t?r.replace(/\[([^/\\])\]/g,"$1"):r.replace(/((?!\\).|^)\[([^/\\])\]/g,"$1$2").replace(/\\([^/])/g,"$1"):t?r.replace(/\[([^/\\{}])\]/g,"$1"):r.replace(/((?!\\).|^)\[([^/\\{}])\]/g,"$1$2").replace(/\\([^/{}])/g,"$1");dt.unescape=vn;});var J=M(w=>{"use strict";Object.defineProperty(w,"__esModule",{value:!0});w.unescape=w.escape=w.Minimatch=w.match=w.braceExpand=w.defaults=w.filter=w.GLOBSTAR=w.sep=w.minimatch=void 0;var _n=xs(),Gs=zs(),Ut=Bs(),En=je(),On=De(),Ks=1e5,Vs=200,qe="allowWindowsEscape",xn=(r,t,e)=>((0,Ut.assertValidPattern)(t),!e?.nocomment&&t.charAt(0)==="#"?!1:Ys(t,e).match(r));w.minimatch=xn;var pt=new Map,Is=new Map,Le=0,We=0,Mn=256,kn=32768,Js=4096,An=r=>{let t=r.pattern.length;for(let e of r.globSet)if(t+=e.length+1,t>Js)break;return t},Cn=r=>r===void 0?0:r?2:1,Rn=new Map(Object.keys({nobrace:0,nocomment:0,nonegate:0,noglobstar:0,noext:0,nonull:0,partial:0,dot:0,nocase:0,nocaseMagicOnly:0,magicalBraces:0,matchBase:0,flipNegate:0,preserveMultipleSlashes:0,windowsNoMagicRoot:0}).map((r,t)=>[r,24*3**t])),Pn=r=>{let t=0,e=!1;for(let s in r){let i=r[s];switch(s){case "windowsPathsNoEscape":i&&(e=!0);break;case qe:i===!1&&(e=!0);break;case "platform":{let n=i||qt;if(n===qt)break;if(n==="darwin")t+=3;else if(n==="win32")t+=6;else if(n==="linux")t+=9;else return JSON.stringify(r);break}case "optimizationLevel":if(i===void 0)break;t+=i>=2?1:i>=1?0:2;break;case "braceExpandMax":if(i!==void 0&&i!==Ks)return JSON.stringify(r);break;case "maxGlobstarRecursion":if(i!==void 0&&i!==Vs)return JSON.stringify(r);break;case "normalize":if(i!==void 0)return JSON.stringify(r);break;default:t+=(Rn.get(s)??0)*Cn(i);}}return e?t+12:t},Tn=r=>{let t=Object.create(null);for(let e in r)t[e]=r[e];return t},Fn={},Ys=(r,t)=>{t||=Fn;let e=Pn(t),s=pt.get(e)?.get(r);if(s)return s;s=Is.get(e)?.get(r)??new ot(r,Tn(t));let i=An(s);if(i>Js)return s;(Le>=Mn||We+i>kn)&&(Is=pt,pt=new Map,Le=0,We=0);let n=pt.get(e);return n||pt.set(e,n=new Map),n.set(r,s),Le++,We+=i,s},qt=typeof process=="object"&&process?process.env?.__MINIMATCH_TESTING_PLATFORM__||process.platform:"posix",$s={win32:{sep:"\\"},posix:{sep:"/"}};w.sep=qt==="win32"?$s.win32.sep:$s.posix.sep;w.minimatch.sep=w.sep;w.GLOBSTAR=Symbol("globstar **");w.minimatch.GLOBSTAR=w.GLOBSTAR;var Nn=(r,t)=>{let e;return s=>(e??=Ys(r,t)).match(s)};w.filter=Nn;w.minimatch.filter=w.filter;var q=(r,t={})=>Object.assign({},r,t),jn=r=>{if(!r||typeof r!="object"||!Object.keys(r).length)return w.minimatch;let t=w.minimatch;return Object.assign((s,i,n={})=>t(s,i,q(r,n)),{Minimatch:class extends t.Minimatch{constructor(i,n={}){super(i,q(r,n));}static defaults(i){return t.defaults(q(r,i)).Minimatch}},unescape:(s,i={})=>t.unescape(s,q(r,i)),escape:(s,i={})=>t.escape(s,q(r,i)),filter:(s,i={})=>t.filter(s,q(r,i)),defaults:s=>t.defaults(q(r,s)),braceExpand:(s,i={})=>t.braceExpand(s,q(r,i)),match:(s,i,n={})=>t.match(s,i,q(r,n)),sep:t.sep,GLOBSTAR:w.GLOBSTAR})};w.defaults=jn;w.minimatch.defaults=w.defaults;var Dn=(r,t={})=>{if((0,Ut.assertValidPattern)(r),t.nobrace||!/\{(?:(?!\{).)*\}/.test(r))return [r];let e=r.replace(/\\\\/g,"\\\\\\\\");return (t.windowsPathsNoEscape||t[qe]===!1)&&(e=e.replace(/\[([{}])\]/g,"[\\$1]")),(0,_n.expand)(e,{max:t.braceExpandMax})};w.braceExpand=Dn;w.minimatch.braceExpand=w.braceExpand;var Ln=100,Wn=/(?<![\\$])\{(-?\d+)\.\.(-?\d+)\}/g,zn=(r,t)=>{let e=[];for(let s=0;s<r.length;s++){let i=r.charAt(s);if(i==="\\")s++;else if(i===t){if(e.some(n=>n!=="@"&&n!=="?"))return !0}else r.charAt(s+1)==="("&&"!?+*@".includes(i)?(e.push(i),s++):i===")"&&e.pop();}return !1},Bn=(r,t,e={})=>{let s=new ot(t,e);return r=r.filter(i=>s.match(i)),s.options.nonull&&!r.length&&r.push(t),r};w.match=Bn;w.minimatch.match=w.match;var Us=/[?*]|[+@!]\(.*?\)|\[|\]/,Zs=(r,t)=>{let e=t+1;(r.charAt(e)==="!"||r.charAt(e)==="^")&&e++;let s=!1;for(;e<r.length;e++){let i=r.charAt(e);if(i==="]"&&s)return e;s=!0,i==="\\"&&e++;}return -1},Gn=(r,t)=>{if(!t&&(r==="+()"||r==="@()"))return r;let e="";for(let s=0;s<r.length;s++){let i=r.charAt(s);if(i==="\\")e+=r.charAt(++s)||i;else {if(i==="*"||i==="?")return;if(i==="["){let n=Zs(r,s);if(n===-1){e+=i;continue}let o=r.slice(s+1,n);if(o.startsWith("\\")&&(o=o.slice(1)),[...o].length!==1||"!^".includes(r.charAt(s+1)))return;e+=o,s=n;}else {if(!t&&"+@!".includes(i)&&r.charAt(s+1)==="("&&r.includes(")",s+2))return;e+=i;}}}return e},Qs=256,ti=r=>{let t=0;for(let e=0;e<r.length-1;e++){let s=r.charAt(e);s==="\\"?e++:"+@!?*".includes(s)&&r.charAt(e+1)==="("&&(t++,e++);}return t},In=r=>{if(ti(r)>Qs)throw new TypeError("pattern has too many extglobs")},$n=r=>{if(/^[?*+@]\(\)$/.test(r)||r.includes("[:"))return !1;let t=0;for(let e=0;e<r.length;e++){let s=r.charAt(e);if(s==="\\"){if(++e===r.length)return !1}else if(s==="["){let i=Zs(r,e);i!==-1&&(e=i);}else if("+@!?*".includes(s)&&r.charAt(e+1)==="(")t++,e++;else if(s===")"){if(!t--)return !1}else if(s==="|"&&!t)return !1}return !t},ze,qs,V=(r,t)=>typeof r=="string"?t===r:t!==""&&r.testUnchecked(t),Xs=(r,t,e,s,i)=>V(r,t)?e:s!==void 0&&V(r,s)?i:-1,$e=r=>r==="."||r==="..",Be=r=>typeof r=="string"&&/^[a-z]:$/i.test(r),$t=r=>typeof r=="string"&&/^unc$/i.test(r),Ge=r=>{if(r[0]!==""||r[1]!=="")return -1;let t=r[2]!=="?"?2:$t(r[3])?4:-1,e=r[t],s=r[t+1];return t!==-1&&e!==void 0&&e!==""&&e!==w.GLOBSTAR&&s!==void 0&&s!==""&&s!==w.GLOBSTAR?t:-1},It=(r,t)=>!$e(r)&&(t||!r.startsWith(".")),gt=(r,t,e,s,i)=>{for(let n=t;n<e;){if(r.charCodeAt(n)===46){if(!s)return !0;let h=r.charCodeAt(n+1)===46?n+2:n+1;if(h>=e||Xt(r.charCodeAt(h),i))return !0}let o=Ue(r,n,i);if(o===-1)return !1;for(n=o+1;n<e&&Xt(r.charCodeAt(n),i);)n++;}return !1},Xt=(r,t)=>t==="/"?r===47:t==="\\"?r===92:r===47||r===92,Ue=(r,t,e)=>{if(e!=="both")return r.indexOf(e,t);let s=r.indexOf("/",t),i=r.indexOf("\\",t);return s===-1?i:i===-1?s:Math.min(s,i)},Hs=(r,t,e)=>e!=="both"?r.lastIndexOf(e,t):Math.max(r.lastIndexOf("/",t),r.lastIndexOf("\\",t)),Ie={},ot=class{options;set;pattern;windowsPathsNoEscape;nonegate;negate;comment;empty;preserveMultipleSlashes;partial;globSet;globParts;nocase;isWindows;platform;windowsNoMagicRoot;maxGlobstarRecursion;#t;#n;#e;#a;#r=[];#d=[];#l=[];#f=new Map;#o=!1;#g;#c=new WeakMap;constructor(t,e={}){(0,Ut.assertValidPattern)(t),e=e||{},this.options=e,this.maxGlobstarRecursion=e.maxGlobstarRecursion??Vs,this.pattern=t,this.platform=e.platform||qt,this.isWindows=this.platform==="win32",this.windowsPathsNoEscape=!!e.windowsPathsNoEscape||e[qe]===!1,this.windowsPathsNoEscape&&(this.pattern=this.pattern.replace(/\\/g,"/")),this.preserveMultipleSlashes=!!e.preserveMultipleSlashes,this.negate=!1,this.nonegate=!!e.nonegate,this.comment=!1,this.empty=!1,this.partial=!!e.partial,this.nocase=!!this.options.nocase,this.windowsNoMagicRoot=e.windowsNoMagicRoot!==void 0?e.windowsNoMagicRoot:!!(this.isWindows&&this.nocase),this.globSet=[],this.globParts=[],this.set=[],this.#t=!this.preserveMultipleSlashes,this.#e=(e.optimizationLevel??1)>=2;let s=e.normalize;this.#a=s===!0?"NFC":s||void 0,this.make();let i=this.set.map(n=>this.#s(n));this.#l=this.set.map((n,o)=>this.#t&&n.length-1>i[o]),this.#r=this.set.map((n,o)=>{let h=this.#l[o]?n.length-1:n.length,a=n.slice(i[o]+1,h).filter(l=>typeof l=="string"&&!!l);return [...new Set(a)]}),this.#n=this.#r.some(n=>n.length),this.#d=this.set.map((n,o)=>{let[h,a,l]=n;if(this.#l[o]&&n.length===2&&h===w.GLOBSTAR&&a!==w.GLOBSTAR)return "tail";if(this.#l[o]&&e.matchBase&&n.length===1&&h!==w.GLOBSTAR&&h!=="")return "base";if(!(!this.#t||i[o]!==-1)){if(n.length===3&&h===w.GLOBSTAR&&l===w.GLOBSTAR&&a!==w.GLOBSTAR&&a!==""&&this.maxGlobstarRecursion>0)return "mid";if(n.length===2&&a===w.GLOBSTAR&&h!==w.GLOBSTAR&&h!=="")return "head"}});}#h(t){return this.#a?t.normalize(this.#a):t}#s(t){if(!this.isWindows)return -1;if(Be(t[0]))return 0;if(t[0]===""&&t[1]===""&&t[2]==="?"&&Be(t[3]))return 3;let s=Ge(t);return s===-1?-1:s+1}hasMagic(){if(this.options.magicalBraces&&this.set.length>1)return !0;for(let t of this.set)for(let e of t)if(typeof e!="string")return !0;return !1}make(){let t=this.pattern,e=this.options;if(!e.nocomment&&t.charAt(0)==="#"){this.comment=!0;return}if(!t){this.empty=!0;return}this.parseNegate(),this.globSet=[...new Set(this.#i())];let s=this.globSet.map(n=>this.#A(n));this.globParts=this.preprocess(s),this.#o=!0;let i=this.globParts.map((n,o,h)=>{if(this.isWindows&&this.windowsNoMagicRoot){let a=n[2]==="?"&&$t(n[3])?6:4,l=n[0]===""&&n[1]===""&&(n[2]==="?"||!Us.test(n[2]))&&n.slice(3,a).every(u=>!Us.test(u)),c=/^[a-z]:/i.test(n[0]);if(l)return [...n.slice(0,a).map(u=>this.#h(u)),...n.slice(a).map(u=>this.parse(u))];if(c)return [this.#h(n[0]),...n.slice(1).map(u=>this.parse(u))]}return n.map(a=>this.parse(a))});if(this.set=i.filter(n=>n.indexOf(!1)===-1),this.isWindows)for(let n=0;n<this.set.length;n++){let o=this.set[n];o[0]===""&&o[1]===""&&this.globParts[n][2]==="?"&&(Be(o[3])||$t(this.globParts[n][3]))&&($t(this.globParts[n][3])&&(o[3]="UNC"),o[2]="?");}e.noext||this.mergeRows(),this.#o=!1,this.set.forEach((n,o)=>{for(let h=0;h<n.length;h++)n[h]===Ie&&(n[h]=this.parse(this.globParts[o][h]));});}mergeRows(){let t=!0;for(;t;){if(t=!1,this.set.length<2)return;let e=this.#m(),s=Math.max(0,...this.set.map(i=>i.length));for(let i=0;i<s;i++){let n=new Map,o=this.set.length+1;this.set.forEach((a,l)=>{if(!(a[i]instanceof Gs.Matcher||a[i]===Ie)||!$n(this.globParts[l][i]))return;let{pre:c,suf:u}=e[l],f=c[i]*o+u[i+1],d=n.get(f);d?d.push(l):n.set(f,[l]);});let h=new Set;for(let a of n.values()){if(a.length<2)continue;let[l,...c]=a,f=`@(${a.map(d=>this.globParts[d][i]).join("|")})`;if(!(ti(f)>Qs)){this.globParts[l][i]=f,this.set[l][i]=this.parse(f);for(let d of c)h.add(d);}}if(h.size){if(t=!0,this.set=this.set.filter((a,l)=>!h.has(l)),this.globParts=this.globParts.filter((a,l)=>!h.has(l)),this.set.length<2)return;e=this.#m();}}}}#m(){let t=new Map,e=this.globParts.map(o=>o.map(h=>{let a=t.get(h);return a===void 0&&t.set(h,a=t.size),a})),s=t.size,i=Math.max(0,...e.map(o=>o.length)),n=e.map(o=>({pre:[0],suf:new Array(o.length+1).fill(0)}));for(let o=0;o<i;o++){let h=new Map;e.forEach((a,l)=>{if(o>=a.length)return;let{pre:c}=n[l],u=c[o]*s+a[o],f=h.get(u);f===void 0&&h.set(u,f=h.size+1),c.push(f);});}for(let o=i-1;o>=0;o--){let h=new Map;e.forEach((a,l)=>{if(o>=a.length)return;let{suf:c}=n[l],u=c[o+1]*s+a[o],f=h.get(u);f===void 0&&h.set(u,f=h.size+1),c[o]=f;});}return n}preprocess(t){if(this.options.noglobstar)for(let s of t)for(let i=0;i<s.length;i++)s[i]==="**"&&(s[i]="*");let{optimizationLevel:e=1}=this.options;return e>=2?(t=this.firstPhasePreProcess(t),t=this.secondPhasePreProcess(t)):e>=1?t=this.levelOneOptimize(t):t=this.adjascentGlobstarOptimize(t),t}adjascentGlobstarOptimize(t){return t.map(e=>{let s=-1;for(;(s=e.indexOf("**",s+1))!==-1;){let i=s;for(;e[i+1]==="**";)i++;i!==s&&e.splice(s,i-s);}return e})}levelOneOptimize(t){return t.map(e=>{let s=this.#s(e)+1;return e=e.reduce((i,n)=>{let o=i[i.length-1];return n==="**"&&o==="**"?i:n===".."&&i.length>s&&o&&o!==".."&&o!=="."&&o!=="**"?(i.pop(),i):(i.push(n),i)},[]),e.length===0?[""]:e})}#v(t){let e=!this.isWindows||!t.includes("\\")?"/":t.includes("/")?"both":"\\",s=this.#t?0:-1,i="",n=0,o,h=0,a=!!this.options.dot;t:for(let l=0;l<this.set.length;l++){let c=this.set[l],u=c[c.length-1],f=s!==-1&&this.#l[l]&&u!==w.GLOBSTAR;if(f&&s===0){let p=Hs(t,t.length,e);if(n=p+1,i=t.slice(n),i===""&&p>=0){let g=p;for(;g>0&&Xt(t.charCodeAt(g-1),e);)g--;h=g===0?0:Hs(t,g-1,e)+1,o=t.slice(h,g);}let b=this.#e&&($e(i)||i===""&&o!==void 0&&$e(o));s=b?-1:1,f=!b;}let d=-1;if(f&&typeof u=="string"&&(d=Xs(u,i,n,o,h),d===-1))continue;if(this.#n){for(let p of this.#r[l])if(!t.includes(p))continue t}if(f&&typeof u=="object"&&(d=Xs(u,i,n,o,h),d===-1))continue;let m=this.#d[l];if(m==="base"&&f)return "yes";if(m==="tail"&&f){if(this.#e&&gt(t,0,d,!0,e))return "maybe";if(!gt(t,0,d,a,e))return "yes";continue}if(m==="mid"||m==="head"){let p=this.#w(t,c,m==="head",a,e);if(p!=="no")return p;continue}return "maybe"}return "no"}#y(t,e,s){let i=!!this.options.dot,n=t.length;if(s==="head"){if(n<2||!V(e[0],t[0]))return !1;for(let h=1;h<n;h++)if(!It(t[h],i))return !1;return !0}let o=e[1];if(s==="tail"){let h=n-1;if(!V(o,t[h])&&(t[h]!==""||n===1||!V(o,t[--h])))return !1;for(let a=0;a<h;a++)if(!It(t[a],i))return !1;return !0}for(let h=0;h<n;h++){if(V(o,t[h])&&h+1<n){let a=h+1;for(;a<n&&It(t[a],i);)a++;if(a===n)return !0}if(!It(t[h],i))return !1}return !1}#w(t,e,s,i,n){if(this.#e&&gt(t,0,t.length,!0,n))return "maybe";let o=e[s?0:1],h=0;for(let a=Ue(t,h,n);a!==-1;a=Ue(t,h,n)){let l=a+1;for(;l<t.length&&Xt(t.charCodeAt(l),n);)l++;if((typeof o=="string"?a-h===o.length&&t.startsWith(o,h):a>h&&o.testUnchecked(t.slice(h,a)))&&!gt(t,l,t.length,i,n))return "yes";if(s||gt(t,h,l,i,n))return "no";h=l;}return "no"}#b(t){let e=ze;return e?.f===t&&e.isWindows===this.isWindows&&e.preserveMultipleSlashes===this.preserveMultipleSlashes&&e.normalize===this.#a?e:void 0}#p(t){let{isWindows:e,preserveMultipleSlashes:s}=this,i=this.#A(e?t.split("\\").join("/"):t),n=this.#a;return n&&(i=i.map(o=>o.normalize(n))),ze={f:t,isWindows:e,preserveMultipleSlashes:s,normalize:n,parts:i},ze}#O(t){let e=[...t],s=!1;do{if(s=!1,!this.preserveMultipleSlashes){for(let o=1;o<e.length-1;o++){let h=e[o];o===1&&h===""&&e[0]===""||(h==="."||h==="")&&(s=!0,e.splice(o,1),o--);}e[0]==="."&&e.length===2&&(e[1]==="."||e[1]==="")&&(s=!0,e.pop());}let i=this.#s(e)+1,n=i;for(;(n=e.indexOf("..",n+1))!==-1;){let o=e[n-1];o&&o!=="."&&o!==".."&&o!=="**"&&(s=!0,e.splice(n-1,2),n=Math.max(n-2,i));}}while(s);return e.length===0?[""]:e}firstPhasePreProcess(t){let{braceExpandMax:e=Ks}=this.options,s=0,i=1e6,n=!1;do{n=!1;for(let o of t){let h=-1;for(;(h=o.indexOf("**",h+1))!==-1;){let c=h;for(;o[c+1]==="**";)c++;c>h&&o.splice(h+1,c-h);let u=o[h+1],f=o[h+2],d=o[h+3];if(u!==".."||!f||f==="."||f===".."||!d||d==="."||d==="..")continue;let m=o.length-1;if(t.length>=e||s+m>i)throw new RangeError("optimizationLevel 2: too many patterns from '**/..'");n=!0,o.splice(h,1);let p=o.slice(0);p[h]="**",s+=m,t.push(p),h--;}if(!this.preserveMultipleSlashes){for(let c=1;c<o.length-1;c++){let u=o[c];c===1&&u===""&&o[0]===""||(u==="."||u==="")&&(n=!0,o.splice(c,1),c--);}o[0]==="."&&o.length===2&&(o[1]==="."||o[1]==="")&&(n=!0,o.pop());}let a=this.#s(o)+1,l=a;for(;(l=o.indexOf("..",l+1))!==-1;){let c=o[l-1];if(c&&c!=="."&&c!==".."&&c!=="**"){n=!0;let f=l===1&&o[l+1]==="**"?["."]:[];o.splice(l-1,2,...f),o.length===0&&o.push(""),l=Math.max(l-2,a);}}}}while(n);return t}secondPhasePreProcess(t){let e=new Set,s=t.filter(o=>{let h=o.join("/");return e.has(h)?!1:(e.add(h),!0)}),i=new Map;for(let o of s){let h=[];for(let a=0;a<o.length;a++)o[a]==="*"&&h.push(a);h.length&&i.set(h.join(","),h);}if(!i.size||s.length*i.size>1e5)return s;let{dot:n}=this.options;return s.filter(o=>{for(let h of i.values()){if(h[h.length-1]>=o.length)continue;let a=[...o],l=!0,c=!1;for(let u of h){let f=o[u];if(f!=="*"){if(!f||f==="**"||!n&&f.startsWith(".")){l=!1;break}a[u]="*",c=!0;}}if(l&&c&&e.has(a.join("/")))return !1}return !0})}parseNegate(){if(this.nonegate)return;let t=this.pattern,e=!1,s=0;for(let i=0;i<t.length&&t.charAt(i)==="!";i++)e=!e,s++;s&&(this.pattern=t.slice(s)),this.negate=e;}#x(t,e,s,i){let n=0,o=0,h=this.isWindows?Ge(e):-1,a=h===-1?-1:Ge(s);if(a!==-1){let l=s[a],c=s[a+1];typeof l!="string"||typeof c!="string"?(n=h,o=a):e[h].toLowerCase()===l.toLowerCase()&&e[h+1].toLowerCase()===c.toLowerCase()&&(n=h+2,o=a+2);}else if(this.isWindows){let l=typeof t[0]=="string"&&/^[a-z]:$/i.test(t[0]),c=!l&&t[0]===""&&t[1]===""&&t[2]==="?"&&/^[a-z]:$/i.test(t[3]),u=typeof s[0]=="string"&&/^[a-z]:$/i.test(s[0]),f=!u&&s[0]===""&&s[1]===""&&s[2]==="?"&&typeof s[3]=="string"&&/^[a-z]:$/i.test(s[3]),d=c?3:l?0:void 0,m=f?3:u?0:void 0;if(typeof d=="number"&&typeof m=="number"){let[p,b]=[t[d],s[m]];p.toLowerCase()===b.toLowerCase()&&(o=m+1,n=d+1);}}return t=e,s.includes(w.GLOBSTAR)?this.#S(t,s,i,n,o):this.#M(t,s,i,n,o)}#S(t,e,s,i,n){let{head:o,body:h,tail:a,segments:l}=this.#_(e,s,n);if(o.length){let u=i+o.length;if(!this.#M(t,o,s,i,0,u))return !1;i+=o.length,n+=o.length;}let c=0;if(a.length){if(a.length+i>t.length)return !1;let u=t.length-a.length;if(this.#M(t,a,s,u,0))c=a.length;else {if(t[t.length-1]!==""||i+a.length===t.length||(u--,!this.#M(t,a,s,u,0)))return !1;c=a.length+1;}}if(!h.length){let u=!!c;for(let f=i;f<t.length-c;f++){let d=String(t[f]);if(u=!0,d==="."||d===".."||!this.options.dot&&d.startsWith("."))return !1}return s||u}return !!this.#E(t,l,t.length-c,i,0,s,0,!!c,new Set)}#_(t,e,s){let i=this.#c.get(t);i||(i=[],this.#c.set(t,i));let n=s*2+(e?1:0),o=i[n];if(o)return o;let h=t.indexOf(w.GLOBSTAR,s),a=t.lastIndexOf(w.GLOBSTAR),l=t.slice(s,h),c=t.slice(h+1,e?void 0:a),u=e?[]:t.slice(a+1),f=[[[],0]],d=f[0],m=0,p=[0];for(let g of c)g===w.GLOBSTAR?(p.push(m),d=[[],0],f.push(d)):(d[0].push(g),m++);f.forEach((g,y)=>{g[1]=m-p[y];});let b={head:l,body:c,tail:u,segments:f};return i[n]=b,b}#E(t,e,s,i,n,o,h,a,l){let c=e[n];if(!c){if(o)return i>=s||i===s-1&&t[i]==="";for(let m=i;m<s;m++){a=!0;let p=t[m];if(p==="."||p===".."||!this.options.dot&&p.startsWith("."))return !1}return a}let[u,f]=c,d=o?s:s-f;for(;i<=d;){let m=n*(t.length+1)+i;if(l.has(m))return !1;if(l.add(m),this.#M(t,u,o,i,0,i+u.length)&&h<this.maxGlobstarRecursion){let g=this.#E(t,e,s,i+u.length,n+1,o,h+1,a,l);if(g!==!1)return g}if(i===d)break;let b=t[i];if(b==="."||b===".."||!this.options.dot&&b.startsWith("."))return !1;i++;}return o||null}#M(t,e,s,i,n,o=t.length){let h,a,l,c;for(h=i,a=n,c=Math.min(o,t.length),l=e.length;h<c&&a<l;h++,a++){let u=e[a],f=t[h];if(u===!1||u===w.GLOBSTAR||!V(u,f))return !1}if(h===c&&a===l)return !0;if(h===c)return s;if(a===l)return h===c-1&&t[h]==="";throw new Error("wtf?")}braceExpand(){return (0,w.braceExpand)(this.pattern,this.options)}#i(){let{pattern:t}=this;if(this.options.nobrace)return this.braceExpand();let e=57344;for(;t.includes(String.fromCharCode(e));)if(++e>63743)return this.braceExpand();let s=String.fromCharCode(e),i=!1,n=t.replace(Wn,(h,a,l)=>{let c=Number(a),u=Number(l);return !Number.isSafeInteger(c)||!Number.isSafeInteger(u)||Math.abs(c-u)+1<Ln?h:(i=!0,`${s}${a}..${l}${s}`)});if(!i)return this.braceExpand();let o=(0,w.braceExpand)(n,this.options);for(let h of o)for(let a of h.split("/")){let l=a.indexOf("[");if(l!==-1&&l<a.lastIndexOf(s))return this.braceExpand();if(!this.options.noext&&zn(a,s))return this.braceExpand()}return this.#g=s,o}parse(t){(0,Ut.assertValidPattern)(t);let e=this.options;if(t==="**")return w.GLOBSTAR;if(t==="")return "";let{nocase:s,nocaseMagicOnly:i,noext:n=!1,dot:o,normalize:h}=e,a=this.#g,l=a&&t.includes(a)?void 0:Gn(t,n);if(l!==void 0&&!(s&&!i&&t.toUpperCase()!==t.toLowerCase()))return this.#h(l);if(this.#o)return Ie;let c=this.#f.get(t);return c||(n||In(t),c=new Gs.Matcher(t,{nocase:s,noext:n,dot:o,normalize:h,...a&&{rangeMark:a}}),this.#f.set(t,c)),c}#A(t){return this.preserveMultipleSlashes?t.split("/"):this.isWindows&&/^\/\/[^/]+/.test(t)?["",...t.split(/\/+/)]:t.split(/\/+/)}match(t,e=this.partial){if(this.comment)return !1;if(this.empty)return t==="";if(t==="/"&&e)return !0;let s=this.options,i=this.#b(t);if(!i){if(!e&&!this.#a&&(this.#t||this.#n)&&qs!==t){qs=t;let l=this.#v(t);if(l==="no")return s.flipNegate?!1:this.negate;if(l==="yes")return s.flipNegate?!0:!this.negate}i=this.#p(t);}let n=i.parts,o=this.#e?i.resolved??=this.#O(n):n,h=this.set,a=n[n.length-1];if(!a)for(let l=n.length-2;!a&&l>=0;l--)a=n[l];for(let l=0;l<h.length;l++){let c=h[l],u=e?void 0:this.#d[l];if(u==="base"?V(c[0],a):u?this.#y(o,c,u):s.matchBase&&c.length===1?this.#x([a],[a],c,e):this.#x(n,o,c,e))return s.flipNegate?!0:!this.negate}return s.flipNegate?!1:this.negate}static defaults(t){return w.minimatch.defaults(t).Minimatch}};w.Minimatch=ot;var Un=je();Object.defineProperty(w,"escape",{enumerable:!0,get:function(){return Un.escape}});var qn=De();Object.defineProperty(w,"unescape",{enumerable:!0,get:function(){return qn.unescape}});w.minimatch.Minimatch=ot;w.minimatch.escape=En.escape;w.minimatch.unescape=On.unescape;});var oi=M(Kt=>{"use strict";var si=(r,t)=>()=>(t||r((t={exports:{}}).exports,t),t.exports),Xn=si(r=>{"use strict";Object.defineProperty(r,"__esModule",{value:!0}),r.tracing=r.metrics=void 0;var t=require$$0$d;r.metrics=(0,t.channel)("lru-cache:metrics"),r.tracing=(0,t.tracingChannel)("lru-cache");}),Hn=si(r=>{"use strict";Object.defineProperty(r,"__esModule",{value:!0}),r.defaultPerf=void 0,r.defaultPerf=typeof performance=="object"&&performance&&typeof performance.now=="function"?performance:Date;});Object.defineProperty(Kt,"__esModule",{value:!0});Kt.LRUCache=void 0;var O=Xn(),Kn=Hn(),Xe=()=>O.metrics.hasSubscribers||O.tracing.hasSubscribers,ii=new Set,ei=typeof process=="object"&&process?process:{},Vn=(r,t,e,s)=>{typeof ei.emitWarning=="function"?ei.emitWarning(r,t,e,s):console.error(`[${e}] ${t}: ${r}`);},Jn=r=>!ii.has(r),Y=r=>!!r&&r===Math.floor(r)&&r>0&&isFinite(r),ni=r=>Y(r)?r<=Math.pow(2,8)?Uint8Array:r<=Math.pow(2,16)?Uint16Array:r<=Math.pow(2,32)?Uint32Array:r<=Number.MAX_SAFE_INTEGER?Ht:null:null,Ht=class extends Array{constructor(r){super(r),this.fill(0);}},Yn=class mt{heap;length;static#t=!1;static create(t){let e=ni(t);if(!e)return [];mt.#t=!0;let s=new mt(t,e);return mt.#t=!1,s}constructor(t,e){if(!mt.#t)throw new TypeError("instantiate Stack using Stack.create(n)");this.heap=new e(t),this.length=0;}push(t){this.heap[this.length++]=t;}pop(){return this.heap[--this.length]}},Zn=class ri{#t;#n;#e;#a;#r;#d;#l;#f;get perf(){return this.#f}ttl;ttlResolution;ttlAutopurge;updateAgeOnGet;updateAgeOnHas;allowStale;noDisposeOnSet;noUpdateTTL;maxEntrySize;sizeCalculation;noDeleteOnFetchRejection;noDeleteOnStaleGet;allowStaleOnFetchAbort;allowStaleOnFetchRejection;ignoreFetchAbort;backgroundFetchSize;#o;#g;#c;#h;#s;#m;#v;#y;#w;#b;#p;#O;#x;#S;#_;#E;#M;#i;#A;static unsafeExposeInternals(t){return {starts:t.#x,ttls:t.#S,autopurgeTimers:t.#_,sizes:t.#O,keyMap:t.#c,keyList:t.#h,valList:t.#s,next:t.#m,prev:t.#v,get head(){return t.#y},get tail(){return t.#w},free:t.#b,isBackgroundFetch:e=>t.#u(e),backgroundFetch:(e,s,i,n)=>t.#L(e,s,i,n),moveToTail:e=>t.#K(e),indexes:e=>t.#R(e),rindexes:e=>t.#P(e),isStale:e=>t.#k(e)}}get max(){return this.#t}get maxSize(){return this.#n}get calculatedSize(){return this.#g}get size(){return this.#o}get fetchMethod(){return this.#d}get memoMethod(){return this.#l}get dispose(){return this.#e}get onInsert(){return this.#a}get disposeAfter(){return this.#r}constructor(t){let{max:e=0,ttl:s,ttlResolution:i=1,ttlAutopurge:n,updateAgeOnGet:o,updateAgeOnHas:h,allowStale:a,dispose:l,onInsert:c,disposeAfter:u,noDisposeOnSet:f,noUpdateTTL:d,maxSize:m=0,maxEntrySize:p=0,sizeCalculation:b,fetchMethod:g,memoMethod:y,noDeleteOnFetchRejection:_,noDeleteOnStaleGet:v,allowStaleOnFetchRejection:S,allowStaleOnFetchAbort:K,ignoreFetchAbort:B,backgroundFetchSize:U=1,perf:rt}=t;if(this.backgroundFetchSize=U,rt!==void 0&&typeof rt?.now!="function")throw new TypeError("perf option must have a now() method if specified");if(this.#f=rt??Kn.defaultPerf,e!==0&&!Y(e))throw new TypeError("max option must be a nonnegative integer");let ve=e?ni(e):Array;if(!ve)throw new Error("invalid max value: "+e);if(this.#t=e,this.#n=m,this.maxEntrySize=p||this.#n,this.sizeCalculation=b,this.sizeCalculation){if(!this.#n&&!this.maxEntrySize)throw new TypeError("cannot set sizeCalculation without setting maxSize or maxEntrySize");if(typeof this.sizeCalculation!="function")throw new TypeError("sizeCalculation set to non-function")}if(y!==void 0&&typeof y!="function")throw new TypeError("memoMethod must be a function if defined");if(this.#l=y,g!==void 0&&typeof g!="function")throw new TypeError("fetchMethod must be a function if specified");if(this.#d=g,this.#M=!!g,this.#c=new Map,this.#h=Array.from({length:e}).fill(void 0),this.#s=Array.from({length:e}).fill(void 0),this.#m=new ve(e),this.#v=new ve(e),this.#y=0,this.#w=0,this.#b=Yn.create(e),this.#o=0,this.#g=0,typeof l=="function"&&(this.#e=l),typeof c=="function"&&(this.#a=c),typeof u=="function"?(this.#r=u,this.#p=[]):(this.#r=void 0,this.#p=void 0),this.#E=!!this.#e,this.#A=!!this.#a,this.#i=!!this.#r,this.noDisposeOnSet=!!f,this.noUpdateTTL=!!d,this.noDeleteOnFetchRejection=!!_,this.allowStaleOnFetchRejection=!!S,this.allowStaleOnFetchAbort=!!K,this.ignoreFetchAbort=!!B,this.maxEntrySize!==0){if(this.#n!==0&&!Y(this.#n))throw new TypeError("maxSize must be a positive integer if specified");if(!Y(this.maxEntrySize))throw new TypeError("maxEntrySize must be a positive integer if specified");this.#U();}if(this.allowStale=!!a,this.noDeleteOnStaleGet=!!v,this.updateAgeOnGet=!!o,this.updateAgeOnHas=!!h,this.ttlResolution=Y(i)||i===0?i:1,this.ttlAutopurge=!!n,this.ttl=s||0,this.ttl){if(!Y(this.ttl))throw new TypeError("ttl must be a positive integer if specified");this.#T();}if(this.#t===0&&this.ttl===0&&this.#n===0)throw new TypeError("At least one of max, maxSize, or ttl is required");if(!this.ttlAutopurge&&!this.#t&&!this.#n){let _e="LRU_CACHE_UNBOUNDED";Jn(_e)&&(ii.add(_e),Vn("TTL caching without ttlAutopurge, max, or maxSize can result in unbounded memory consumption.","UnboundedCacheWarning",_e,ri));}}getRemainingTTL(t){return this.#c.has(t)?1/0:0}#T(){let t=new Ht(this.#t),e=new Ht(this.#t);this.#S=t,this.#x=e;let s=this.ttlAutopurge?Array.from({length:this.#t}):void 0;this.#_=s,this.#z=(a,l,c=this.#f.now())=>{e[a]=l!==0?c:0,t[a]=l,i(a,l);},this.#C=a=>{e[a]=t[a]!==0?this.#f.now():0,i(a,t[a]);};let i=this.ttlAutopurge?(a,l)=>{if(s?.[a]&&(clearTimeout(s[a]),s[a]=void 0),l&&l!==0&&s){let c=setTimeout(()=>{this.#k(a)?(this.#W(this.#h[a],"expire"),s[a]=void 0):i(a,h(a));},l+1);c.unref&&c.unref(),s[a]=c;}}:()=>{};this.#F=(a,l)=>{if(t[l]){let c=t[l],u=e[l];if(!c||!u)return;a.ttl=c,a.start=u,a.now=n||o();let f=a.now-u;a.remainingTTL=c-f;}};let n=0,o=()=>{let a=this.#f.now();if(this.ttlResolution>0){n=a;let l=setTimeout(()=>n=0,this.ttlResolution);l.unref&&l.unref();}return a};this.getRemainingTTL=a=>{let l=this.#c.get(a);return l===void 0?0:h(l)};let h=a=>{let l=t[a],c=e[a];if(!l||!c)return 1/0;let u=(n||o())-c;return l-u};this.#k=a=>{let l=e[a],c=t[a];return !!c&&!!l&&(n||o())-l>c};}#C=()=>{};#F=()=>{};#z=()=>{};#k=()=>!1;#U(){let t=new Ht(this.#t);this.#g=0,this.#O=t,this.#j=e=>{this.#g-=t[e],t[e]=0;},this.#B=(e,s,i,n)=>{if(!Y(i)){if(this.#u(s))return this.backgroundFetchSize;if(n){if(typeof n!="function")throw new TypeError("sizeCalculation must be a function");if(i=n(s,e),!Y(i))throw new TypeError("sizeCalculation return invalid (expect positive integer)")}else throw new TypeError("invalid size value (must be positive integer). When maxSize or maxEntrySize is used, sizeCalculation or size must be set.")}return i},this.#N=(e,s,i)=>{if(t[e]=s,this.#n){let n=this.#n-t[e];for(;this.#g>n;)this.#$(!0);}this.#g+=t[e],i&&(i.entrySize=s,i.totalCalculatedSize=this.#g);};}#j=t=>{};#N=(t,e,s)=>{};#B=(t,e,s,i)=>{if(s||i)throw new TypeError("cannot set size without setting maxSize or maxEntrySize on cache");return 0};*#R({allowStale:t=this.allowStale}={}){if(this.#o)for(let e=this.#w;this.#G(e)&&((t||!this.#k(e))&&(yield e),e!==this.#y);)e=this.#v[e];}*#P({allowStale:t=this.allowStale}={}){if(this.#o)for(let e=this.#y;this.#G(e)&&((t||!this.#k(e))&&(yield e),e!==this.#w);)e=this.#m[e];}#G(t){return t!==void 0&&this.#c.get(this.#h[t])===t}*entries(){for(let t of this.#R())this.#s[t]!==void 0&&this.#h[t]!==void 0&&!this.#u(this.#s[t])&&(yield [this.#h[t],this.#s[t]]);}*rentries(){for(let t of this.#P())this.#s[t]!==void 0&&this.#h[t]!==void 0&&!this.#u(this.#s[t])&&(yield [this.#h[t],this.#s[t]]);}*keys(){for(let t of this.#R()){let e=this.#h[t];e!==void 0&&!this.#u(this.#s[t])&&(yield e);}}*rkeys(){for(let t of this.#P()){let e=this.#h[t];e!==void 0&&!this.#u(this.#s[t])&&(yield e);}}*values(){for(let t of this.#R())this.#s[t]!==void 0&&!this.#u(this.#s[t])&&(yield this.#s[t]);}*rvalues(){for(let t of this.#P())this.#s[t]!==void 0&&!this.#u(this.#s[t])&&(yield this.#s[t]);}[Symbol.iterator](){return this.entries()}[Symbol.toStringTag]="LRUCache";find(t,e={}){for(let s of this.#R()){let i=this.#s[s],n=this.#u(i)?i.__staleWhileFetching:i;if(n!==void 0&&t(n,this.#h[s],this))return this.#H(this.#h[s],e)}}forEach(t,e=this){for(let s of this.#R()){let i=this.#s[s],n=this.#u(i)?i.__staleWhileFetching:i;n!==void 0&&t.call(e,n,this.#h[s],this);}}rforEach(t,e=this){for(let s of this.#P()){let i=this.#s[s],n=this.#u(i)?i.__staleWhileFetching:i;n!==void 0&&t.call(e,n,this.#h[s],this);}}purgeStale(){let t=!1;for(let e of this.#P({allowStale:!0}))this.#k(e)&&(this.#W(this.#h[e],"expire"),t=!0);return t}info(t){let e=this.#c.get(t);if(e===void 0)return;let s=this.#s[e],i=this.#u(s)?s.__staleWhileFetching:s;if(i===void 0)return;let n={value:i};if(this.#S&&this.#x){let o=this.#S[e],h=this.#x[e];if(o&&h){let a=o-(this.#f.now()-h);n.ttl=a,n.start=Date.now();}}return this.#O&&(n.size=this.#O[e]),n}dump(){let t=[];for(let e of this.#R({allowStale:!0})){let s=this.#h[e],i=this.#s[e],n=this.#u(i)?i.__staleWhileFetching:i;if(n===void 0||s===void 0)continue;let o={value:n};if(this.#S&&this.#x){o.ttl=this.#S[e];let h=this.#f.now()-this.#x[e];o.start=Math.floor(Date.now()-h);}this.#O&&(o.size=this.#O[e]),t.unshift([s,o]);}return t}load(t){this.clear();for(let[e,s]of t){if(s.start){let i=Date.now()-s.start;s.start=this.#f.now()-i;}this.#D(e,s.value,s);}}set(t,e,s={}){let{status:i=O.metrics.hasSubscribers?{}:void 0}=s;s.status=i,i&&(i.op="set",i.key=t,e!==void 0&&(i.value=e),i.cache=this);let n=this.#D(t,e,s);return i&&O.metrics.hasSubscribers&&O.metrics.publish(i),n}#D(t,e,s,i){let{ttl:n=this.ttl,start:o,noDisposeOnSet:h=this.noDisposeOnSet,sizeCalculation:a=this.sizeCalculation,status:l}=s,c=this.#u(e);if(e===void 0)return l&&(l.set="deleted"),this.delete(t),this;let{noUpdateTTL:u=this.noUpdateTTL}=s;l&&!c&&(l.value=e);let f=this.#B(t,e,s.size||0,a,l);if(this.maxEntrySize&&f>this.maxEntrySize)return this.#W(t,"set"),l&&(l.set="miss",l.maxEntrySizeExceeded=!0),this;let d=this.#o===0?void 0:this.#c.get(t);if(d===void 0)d=this.#o===0?this.#w:this.#b.length!==0?this.#b.pop():this.#o===this.#t?this.#$(!1):this.#o,this.#h[d]=t,this.#s[d]=e,this.#c.set(t,d),this.#m[this.#w]=d,this.#v[d]=this.#w,this.#w=d,this.#o++,this.#N(d,f,l),l&&(l.set="add"),u=!1,this.#A&&!c&&this.#a?.(e,t,"add");else {this.#K(d);let m=this.#s[d];if(e!==m){if(!h)if(this.#u(m)){m!==i&&m.__abortController.abort(new Error("replaced"));let{__staleWhileFetching:p}=m;p!==void 0&&p!==e&&(this.#E&&this.#e?.(p,t,"set"),this.#i&&this.#p?.push([p,t,"set"]));}else this.#E&&this.#e?.(m,t,"set"),this.#i&&this.#p?.push([m,t,"set"]);if(this.#j(d),this.#N(d,f,l),this.#s[d]=e,!c){let p=m&&this.#u(m)?m.__staleWhileFetching:m,b=p===void 0?"add":e!==p?"replace":"update";l&&(l.set=b,p!==void 0&&(l.oldValue=p)),this.#A&&this.onInsert?.(e,t,b);}}else c||(l&&(l.set="update"),this.#A&&this.onInsert?.(e,t,"update"));}if(n!==0&&!this.#S&&this.#T(),this.#S&&(u||this.#z(d,n,o),l&&this.#F(l,d)),!h&&this.#i&&this.#p){let m=this.#p,p;for(;p=m?.shift();)this.#r?.(...p);}return this}pop(){try{for(;this.#o;){let t=this.#s[this.#y];if(this.#$(!0),this.#u(t)){if(t.__staleWhileFetching)return t.__staleWhileFetching}else if(t!==void 0)return t}}finally{if(this.#i&&this.#p){let t=this.#p,e;for(;e=t?.shift();)this.#r?.(...e);}}}#$(t){let e=this.#y,s=this.#h[e],i=this.#s[e],n=this.#u(i);n&&i.__abortController.abort(new Error("evicted"));let o=n?i.__staleWhileFetching:i;return (this.#E||this.#i)&&o!==void 0&&(this.#E&&this.#e?.(o,s,"evict"),this.#i&&this.#p?.push([o,s,"evict"])),this.#j(e),this.#_?.[e]&&(clearTimeout(this.#_[e]),this.#_[e]=void 0),t&&(this.#h[e]=void 0,this.#s[e]=void 0,this.#b.push(e)),this.#o===1?(this.#y=this.#w=0,this.#b.length=0):this.#y=this.#m[e],this.#c.delete(s),this.#o--,e}has(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="has",s.key=t,s.cache=this);let i=this.#V(t,e);return O.metrics.hasSubscribers&&O.metrics.publish(s),i}#V(t,e={}){let{updateAgeOnHas:s=this.updateAgeOnHas,status:i}=e,n=this.#c.get(t);if(n!==void 0){let o=this.#s[n];if(this.#u(o)&&o.__staleWhileFetching===void 0)return !1;if(this.#k(n))i&&(i.has="stale",this.#F(i,n));else return s&&this.#C(n),i&&(i.has="hit",this.#F(i,n)),!0}else i&&(i.has="miss");return !1}peek(t,e={}){let{status:s=Xe()?{}:void 0}=e;s&&(s.op="peek",s.key=t,s.cache=this),e.status=s;let i=this.#q(t,e);return O.metrics.hasSubscribers&&O.metrics.publish(s),i}#q(t,e){let{status:s,allowStale:i=this.allowStale}=e,n=this.#c.get(t);if(n===void 0||!i&&this.#k(n)){s&&(s.peek=n===void 0?"miss":"stale");return}let o=this.#s[n],h=this.#u(o)?o.__staleWhileFetching:o;return s&&(h!==void 0?(s.peek="hit",s.value=h):s.peek="miss"),h}#L(t,e,s,i){let n=e===void 0?void 0:this.#s[e];if(this.#u(n))return n;let o=new AbortController,{signal:h}=s;h?.addEventListener("abort",()=>o.abort(h.reason),{signal:o.signal});let a={signal:o.signal,options:s,context:i},l=(p,b=!1)=>{let{aborted:g}=o.signal,y=s.ignoreFetchAbort&&p!==void 0,_=s.ignoreFetchAbort||!!(s.allowStaleOnFetchAbort&&p!==void 0);if(s.status&&(g&&!b?(s.status.fetchAborted=!0,s.status.fetchError=o.signal.reason,y&&(s.status.fetchAbortIgnored=!0)):s.status.fetchResolved=!0),g&&!y&&!b)return u(o.signal.reason,_);let v=d,S=this.#s[e];return (S===d||S===void 0&&y&&b)&&(p===void 0?v.__staleWhileFetching!==void 0?this.#s[e]=v.__staleWhileFetching:this.#W(t,"fetch"):(s.status&&(s.status.fetchUpdated=!0),this.#D(t,p,a.options,v))),p},c=p=>(s.status&&(s.status.fetchRejected=!0,s.status.fetchError=p),u(p,!1)),u=(p,b)=>{let{aborted:g}=o.signal,y=g&&s.allowStaleOnFetchAbort,_=y||s.allowStaleOnFetchRejection,v=_||s.noDeleteOnFetchRejection,S=d;if(this.#s[e]===d&&(!v||!b&&S.__staleWhileFetching===void 0?this.#W(t,"fetch"):y||(this.#s[e]=S.__staleWhileFetching)),_)return s.status&&S.__staleWhileFetching!==void 0&&(s.status.returnedStale=!0),S.__staleWhileFetching;if(S.__returned===S)throw p},f=(p,b)=>{let g=this.#d?.(t,n,a);o.signal.addEventListener("abort",()=>{(!s.ignoreFetchAbort||s.allowStaleOnFetchAbort)&&(p(void 0),s.allowStaleOnFetchAbort&&(p=y=>l(y,!0)));}),g&&g instanceof Promise?g.then(y=>p(y===void 0?void 0:y),b):g!==void 0&&p(g);};s.status&&(s.status.fetchDispatched=!0);let d=new Promise(f).then(l,c),m=Object.assign(d,{__abortController:o,__staleWhileFetching:n,__returned:void 0});return e===void 0?(this.#D(t,m,{...a.options,status:void 0}),e=this.#c.get(t)):this.#s[e]=m,m}#u(t){if(!this.#M)return !1;let e=t;return !!e&&e instanceof Promise&&e.hasOwnProperty("__staleWhileFetching")&&e.__abortController instanceof AbortController}fetch(t,e={}){let s=O.tracing.hasSubscribers,{status:i=Xe()?{}:void 0}=e;e.status=i,i&&e.context&&(i.context=e.context);let n=this.#X(t,e);return i&&s&&(i.trace=!0,O.tracing.tracePromise(()=>n,i).catch(()=>{})),n}async#X(t,e={}){let{allowStale:s=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:n=this.noDeleteOnStaleGet,ttl:o=this.ttl,noDisposeOnSet:h=this.noDisposeOnSet,size:a=0,sizeCalculation:l=this.sizeCalculation,noUpdateTTL:c=this.noUpdateTTL,noDeleteOnFetchRejection:u=this.noDeleteOnFetchRejection,allowStaleOnFetchRejection:f=this.allowStaleOnFetchRejection,ignoreFetchAbort:d=this.ignoreFetchAbort,allowStaleOnFetchAbort:m=this.allowStaleOnFetchAbort,context:p,forceRefresh:b=!1,status:g,signal:y}=e;if(g&&(g.op="fetch",g.key=t,b&&(g.forceRefresh=!0),g.cache=this),!this.#M)return g&&(g.fetch="get"),this.#H(t,{allowStale:s,updateAgeOnGet:i,noDeleteOnStaleGet:n,status:g});let _={allowStale:s,updateAgeOnGet:i,noDeleteOnStaleGet:n,ttl:o,noDisposeOnSet:h,size:a,sizeCalculation:l,noUpdateTTL:c,noDeleteOnFetchRejection:u,allowStaleOnFetchRejection:f,allowStaleOnFetchAbort:m,ignoreFetchAbort:d,status:g,signal:y},v=this.#c.get(t);if(v===void 0){g&&(g.fetch="miss");let S=this.#L(t,v,_,p);return S.__returned=S}else {let S=this.#s[v];if(this.#u(S)){let rt=s&&S.__staleWhileFetching!==void 0;return g&&(g.fetch="inflight",rt&&(g.returnedStale=!0)),rt?S.__staleWhileFetching:S.__returned=S}let K=this.#k(v);if(!b&&!K)return g&&(g.fetch="hit"),this.#K(v),i&&this.#C(v),g&&this.#F(g,v),S;let B=this.#L(t,v,_,p),U=B.__staleWhileFetching!==void 0&&s;return g&&(g.fetch=K?"stale":"refresh",U&&K&&(g.returnedStale=!0)),U?B.__staleWhileFetching:B.__returned=B}}forceFetch(t,e={}){let s=O.tracing.hasSubscribers,{status:i=Xe()?{}:void 0}=e;e.status=i,i&&e.context&&(i.context=e.context);let n=this.#I(t,e);return i&&s&&(i.trace=!0,O.tracing.tracePromise(()=>n,i).catch(()=>{})),n}async#I(t,e={}){let s=await this.#X(t,e);if(s===void 0)throw new Error("fetch() returned undefined");return s}memo(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="memo",s.key=t,e.context&&(s.context=e.context),s.cache=this);let i=this.#Z(t,e);return s&&(s.value=i),O.metrics.hasSubscribers&&O.metrics.publish(s),i}#Z(t,e={}){let s=this.#l;if(!s)throw new Error("no memoMethod provided to constructor");let{context:i,status:n,forceRefresh:o,...h}=e;n&&o&&(n.forceRefresh=!0);let a=this.#H(t,h),l=o||a===void 0;if(n&&(n.memo=l?"miss":"hit",l||(n.value=a)),!l)return a;let c=s(t,a,{options:h,context:i});return n&&(n.value=c),this.#D(t,c,h),c}get(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="get",s.key=t,s.cache=this);let i=this.#H(t,e);return s&&(i!==void 0&&(s.value=i),O.metrics.hasSubscribers&&O.metrics.publish(s)),i}#H(t,e={}){let{allowStale:s=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:n=this.noDeleteOnStaleGet,status:o}=e,h=this.#c.get(t);if(h===void 0){o&&(o.get="miss");return}let a=this.#s[h],l=this.#u(a);return o&&this.#F(o,h),this.#k(h)?l?(o&&(o.get="stale-fetching"),s&&a.__staleWhileFetching!==void 0?(o&&(o.returnedStale=!0),a.__staleWhileFetching):void 0):(n||this.#W(t,"expire"),o&&(o.get="stale"),s?(o&&(o.returnedStale=!0),a):void 0):(o&&(o.get=l?"fetching":"hit"),this.#K(h),i&&this.#C(h),l?a.__staleWhileFetching:a)}#J(t,e){this.#v[e]=t,this.#m[t]=e;}#K(t){t!==this.#w&&(t===this.#y?this.#y=this.#m[t]:this.#J(this.#v[t],this.#m[t]),this.#J(this.#w,t),this.#w=t);}delete(t){return this.#W(t,"delete")}#W(t,e){O.metrics.hasSubscribers&&O.metrics.publish({op:"delete",delete:e,key:t,cache:this});let s=!1;if(this.#o!==0){let i=this.#c.get(t);if(i!==void 0)if(this.#_?.[i]&&(clearTimeout(this.#_[i]),this.#_[i]=void 0),s=!0,this.#o===1)this.#Y(e);else {this.#j(i);let n=this.#s[i];if(this.#u(n)?n.__abortController.abort(new Error("deleted")):(this.#E||this.#i)&&(this.#E&&this.#e?.(n,t,e),this.#i&&this.#p?.push([n,t,e])),this.#c.delete(t),this.#h[i]=void 0,this.#s[i]=void 0,i===this.#w)this.#w=this.#v[i];else if(i===this.#y)this.#y=this.#m[i];else {let o=this.#v[i];this.#m[o]=this.#m[i];let h=this.#m[i];this.#v[h]=this.#v[i];}this.#o--,this.#b.push(i);}}if(this.#i&&this.#p?.length){let i=this.#p,n;for(;n=i?.shift();)this.#r?.(...n);}return s}clear(){return this.#Y("delete")}#Y(t){for(let e of this.#P({allowStale:!0})){let s=this.#s[e];if(this.#u(s))s.__abortController.abort(new Error("deleted"));else {let i=this.#h[e];this.#E&&this.#e?.(s,i,t),this.#i&&this.#p?.push([s,i,t]);}}if(this.#c.clear(),this.#s.fill(void 0),this.#h.fill(void 0),this.#S&&this.#x){this.#S.fill(0),this.#x.fill(0);for(let e of this.#_??[])e!==void 0&&clearTimeout(e);this.#_?.fill(void 0);}if(this.#O&&this.#O.fill(0),this.#y=0,this.#w=0,this.#b.length=0,this.#g=0,this.#o=0,this.#i&&this.#p){let e=this.#p,s;for(;s=e?.shift();)this.#r?.(...s);}}};Kt.LRUCache=Zn;});var ts=M(N=>{"use strict";var Qn=N&&N.__importDefault||function(r){return r&&r.__esModule?r:{default:r}};Object.defineProperty(N,"__esModule",{value:!0});N.Minipass=N.isWritable=N.isReadable=N.isStream=void 0;var hi=typeof process=="object"&&process?process:{stdout:null,stderr:null},Qe=require$$0$8,ui=Qn(require$$0$a),tr=require$$2$3,er=r=>!!r&&typeof r=="object"&&(r instanceof ee||r instanceof ui.default||(0,N.isReadable)(r)||(0,N.isWritable)(r));N.isStream=er;var sr=r=>!!r&&typeof r=="object"&&r instanceof Qe.EventEmitter&&typeof r.pipe=="function"&&r.pipe!==ui.default.Writable.prototype.pipe;N.isReadable=sr;var ir=r=>!!r&&typeof r=="object"&&r instanceof Qe.EventEmitter&&typeof r.write=="function"&&typeof r.end=="function";N.isWritable=ir;var X=Symbol("EOF"),H=Symbol("maybeEmitEnd"),Z=Symbol("emittedEnd"),Vt=Symbol("emittingEnd"),wt=Symbol("emittedError"),Jt=Symbol("closed"),ai=Symbol("read"),Yt=Symbol("flush"),li=Symbol("flushChunk"),W=Symbol("encoding"),ht=Symbol("decoder"),k=Symbol("flowing"),bt=Symbol("paused"),at=Symbol("resume"),A=Symbol("buffer"),F=Symbol("pipes"),C=Symbol("bufferLength"),He=Symbol("bufferPush"),Zt=Symbol("bufferShift"),P=Symbol("objectMode"),x=Symbol("destroyed"),Ke=Symbol("error"),Ve=Symbol("emitData"),ci=Symbol("emitEnd"),Je=Symbol("emitEnd2"),G=Symbol("async"),Ye=Symbol("abort"),Qt=Symbol("aborted"),yt=Symbol("signal"),st=Symbol("dataListeners"),j=Symbol("discarded"),St=r=>Promise.resolve().then(r),nr=r=>r(),rr=r=>r==="end"||r==="finish"||r==="prefinish",or=r=>r instanceof ArrayBuffer||!!r&&typeof r=="object"&&r.constructor&&r.constructor.name==="ArrayBuffer"&&r.byteLength>=0,hr=r=>!Buffer.isBuffer(r)&&ArrayBuffer.isView(r),te=class{src;dest;opts;ondrain;constructor(t,e,s){this.src=t,this.dest=e,this.opts=s,this.ondrain=()=>t[at](),this.dest.on("drain",this.ondrain);}unpipe(){this.dest.removeListener("drain",this.ondrain);}proxyErrors(t){}end(){this.unpipe(),this.opts.end&&this.dest.end();}},Ze=class extends te{unpipe(){this.src.removeListener("error",this.proxyErrors),super.unpipe();}constructor(t,e,s){super(t,e,s),this.proxyErrors=i=>this.dest.emit("error",i),t.on("error",this.proxyErrors);}},ar=r=>!!r.objectMode,lr=r=>!r.objectMode&&!!r.encoding&&r.encoding!=="buffer",ee=class extends Qe.EventEmitter{[k]=!1;[bt]=!1;[F]=[];[A]=[];[P];[W];[G];[ht];[X]=!1;[Z]=!1;[Vt]=!1;[Jt]=!1;[wt]=null;[C]=0;[x]=!1;[yt];[Qt]=!1;[st]=0;[j]=!1;writable=!0;readable=!0;constructor(...t){let e=t[0]||{};if(super(),e.objectMode&&typeof e.encoding=="string")throw new TypeError("Encoding and objectMode may not be used together");ar(e)?(this[P]=!0,this[W]=null):lr(e)?(this[W]=e.encoding,this[P]=!1):(this[P]=!1,this[W]=null),this[G]=!!e.async,this[ht]=this[W]?new tr.StringDecoder(this[W]):null,e&&e.debugExposeBuffer===!0&&Object.defineProperty(this,"buffer",{get:()=>this[A]}),e&&e.debugExposePipes===!0&&Object.defineProperty(this,"pipes",{get:()=>this[F]});let{signal:s}=e;s&&(this[yt]=s,s.aborted?this[Ye]():s.addEventListener("abort",()=>this[Ye]()));}get bufferLength(){return this[C]}get encoding(){return this[W]}set encoding(t){throw new Error("Encoding must be set at instantiation time")}setEncoding(t){throw new Error("Encoding must be set at instantiation time")}get objectMode(){return this[P]}set objectMode(t){throw new Error("objectMode must be set at instantiation time")}get async(){return this[G]}set async(t){this[G]=this[G]||!!t;}[Ye](){this[Qt]=!0,this.emit("abort",this[yt]?.reason),this.destroy(this[yt]?.reason);}get aborted(){return this[Qt]}set aborted(t){}write(t,e,s){if(this[Qt])return !1;if(this[X])throw new Error("write after end");if(this[x])return this.emit("error",Object.assign(new Error("Cannot call write after a stream was destroyed"),{code:"ERR_STREAM_DESTROYED"})),!0;typeof e=="function"&&(s=e,e="utf8"),e||(e="utf8");let i=this[G]?St:nr;if(!this[P]&&!Buffer.isBuffer(t)){if(hr(t))t=Buffer.from(t.buffer,t.byteOffset,t.byteLength);else if(or(t))t=Buffer.from(t);else if(typeof t!="string")throw new Error("Non-contiguous data written to non-objectMode stream")}return this[P]?(this[k]&&this[C]!==0&&this[Yt](!0),this[k]?this.emit("data",t):this[He](t),this[C]!==0&&this.emit("readable"),s&&i(s),this[k]):t.length?(typeof t=="string"&&!(e===this[W]&&!this[ht]?.lastNeed)&&(t=Buffer.from(t,e)),Buffer.isBuffer(t)&&this[W]&&(t=this[ht].write(t)),this[k]&&this[C]!==0&&this[Yt](!0),this[k]?this.emit("data",t):this[He](t),this[C]!==0&&this.emit("readable"),s&&i(s),this[k]):(this[C]!==0&&this.emit("readable"),s&&i(s),this[k])}read(t){if(this[x])return null;if(this[j]=!1,this[C]===0||t===0||t&&t>this[C])return this[H](),null;this[P]&&(t=null),this[A].length>1&&!this[P]&&(this[A]=[this[W]?this[A].join(""):Buffer.concat(this[A],this[C])]);let e=this[ai](t||null,this[A][0]);return this[H](),e}[ai](t,e){if(this[P])this[Zt]();else {let s=e;t===s.length||t===null?this[Zt]():typeof s=="string"?(this[A][0]=s.slice(t),e=s.slice(0,t),this[C]-=t):(this[A][0]=s.subarray(t),e=s.subarray(0,t),this[C]-=t);}return this.emit("data",e),!this[A].length&&!this[X]&&this.emit("drain"),e}end(t,e,s){return typeof t=="function"&&(s=t,t=void 0),typeof e=="function"&&(s=e,e="utf8"),t!==void 0&&this.write(t,e),s&&this.once("end",s),this[X]=!0,this.writable=!1,(this[k]||!this[bt])&&this[H](),this}[at](){this[x]||(!this[st]&&!this[F].length&&(this[j]=!0),this[bt]=!1,this[k]=!0,this.emit("resume"),this[A].length?this[Yt]():this[X]?this[H]():this.emit("drain"));}resume(){return this[at]()}pause(){this[k]=!1,this[bt]=!0,this[j]=!1;}get destroyed(){return this[x]}get flowing(){return this[k]}get paused(){return this[bt]}[He](t){this[P]?this[C]+=1:this[C]+=t.length,this[A].push(t);}[Zt](){return this[P]?this[C]-=1:this[C]-=this[A][0].length,this[A].shift()}[Yt](t=!1){do;while(this[li](this[Zt]())&&this[A].length);!t&&!this[A].length&&!this[X]&&this.emit("drain");}[li](t){return this.emit("data",t),this[k]}pipe(t,e){if(this[x])return t;this[j]=!1;let s=this[Z];return e=e||{},t===hi.stdout||t===hi.stderr?e.end=!1:e.end=e.end!==!1,e.proxyErrors=!!e.proxyErrors,s?e.end&&t.end():(this[F].push(e.proxyErrors?new Ze(this,t,e):new te(this,t,e)),this[G]?St(()=>this[at]()):this[at]()),t}unpipe(t){let e=this[F].find(s=>s.dest===t);e&&(this[F].length===1?(this[k]&&this[st]===0&&(this[k]=!1),this[F]=[]):this[F].splice(this[F].indexOf(e),1),e.unpipe());}addListener(t,e){return this.on(t,e)}on(t,e){let s=super.on(t,e);if(t==="data")this[j]=!1,this[st]++,!this[F].length&&!this[k]&&this[at]();else if(t==="readable"&&this[C]!==0)super.emit("readable");else if(rr(t)&&this[Z])super.emit(t),this.removeAllListeners(t);else if(t==="error"&&this[wt]){let i=e;this[G]?St(()=>i.call(this,this[wt])):i.call(this,this[wt]);}return s}removeListener(t,e){return this.off(t,e)}off(t,e){let s=super.off(t,e);return t==="data"&&(this[st]=this.listeners("data").length,this[st]===0&&!this[j]&&!this[F].length&&(this[k]=!1)),s}removeAllListeners(t){let e=super.removeAllListeners(t);return (t==="data"||t===void 0)&&(this[st]=0,!this[j]&&!this[F].length&&(this[k]=!1)),e}get emittedEnd(){return this[Z]}[H](){!this[Vt]&&!this[Z]&&!this[x]&&this[A].length===0&&this[X]&&(this[Vt]=!0,this.emit("end"),this.emit("prefinish"),this.emit("finish"),this[Jt]&&this.emit("close"),this[Vt]=!1);}emit(t,...e){let s=e[0];if(t!=="error"&&t!=="close"&&t!==x&&this[x])return !1;if(t==="data")return !this[P]&&!s?!1:this[G]?(St(()=>this[Ve](s)),!0):this[Ve](s);if(t==="end")return this[ci]();if(t==="close"){if(this[Jt]=!0,!this[Z]&&!this[x])return !1;let n=super.emit("close");return this.removeAllListeners("close"),n}else if(t==="error"){this[wt]=s,super.emit(Ke,s);let n=!this[yt]||this.listeners("error").length?super.emit("error",s):!1;return this[H](),n}else if(t==="resume"){let n=super.emit("resume");return this[H](),n}else if(t==="finish"||t==="prefinish"){let n=super.emit(t);return this.removeAllListeners(t),n}let i=super.emit(t,...e);return this[H](),i}[Ve](t){for(let s of this[F])s.dest.write(t)===!1&&this.pause();let e=this[j]?!1:super.emit("data",t);return this[H](),e}[ci](){return this[Z]?!1:(this[Z]=!0,this.readable=!1,this[G]?(St(()=>this[Je]()),!0):this[Je]())}[Je](){if(this[ht]){let e=this[ht].end();if(e){for(let s of this[F])s.dest.write(e);this[j]||super.emit("data",e);}}for(let e of this[F])e.end();let t=super.emit("end");return this.removeAllListeners("end"),t}async collect(){let t=Object.assign([],{dataLength:0});this[P]||(t.dataLength=0);let e=this.promise();return this.on("data",s=>{t.push(s),this[P]||(t.dataLength+=s.length);}),await e,t}async concat(){if(this[P])throw new Error("cannot concat in objectMode");let t=await this.collect();return this[W]?t.join(""):Buffer.concat(t,t.dataLength)}async promise(){return new Promise((t,e)=>{this.on(x,()=>e(new Error("stream destroyed"))),this.on("error",s=>e(s)),this.on("end",()=>t());})}[Symbol.asyncIterator](){this[j]=!1;let t=!1,e=async()=>(this.pause(),t=!0,{value:void 0,done:!0});return {next:()=>{if(t)return e();let i=this.read();if(i!==null)return Promise.resolve({done:!1,value:i});if(this[X])return e();let n,o,h=u=>{this.off("data",a),this.off("end",l),this.off(x,c),e(),o(u);},a=u=>{this.off("error",h),this.off("end",l),this.off(x,c),this.pause(),n({value:u,done:!!this[X]});},l=()=>{this.off("error",h),this.off("data",a),this.off(x,c),e(),n({done:!0,value:void 0});},c=()=>h(new Error("stream destroyed"));return new Promise((u,f)=>{o=f,n=u,this.once(x,c),this.once("error",h),this.once("end",l),this.once("data",a);})},throw:e,return:e,[Symbol.asyncIterator](){return this},[Symbol.asyncDispose]:async()=>{}}}[Symbol.iterator](){this[j]=!1;let t=!1,e=()=>(this.pause(),this.off(Ke,e),this.off(x,e),this.off("end",e),t=!0,{done:!0,value:void 0}),s=()=>{if(t)return e();let i=this.read();return i===null?e():{done:!1,value:i}};return this.once("end",e),this.once(Ke,e),this.once(x,e),{next:s,throw:e,return:e,[Symbol.iterator](){return this},[Symbol.dispose]:()=>{}}}destroy(t){if(this[x])return t?this.emit("error",t):this.emit(x),this;this[x]=!0,this[j]=!0,this[A].length=0,this[C]=0;let e=this;return typeof e.close=="function"&&!this[Jt]&&e.close(),t?this.emit("error",t):this.emit(x),this}static get isStream(){return N.isStream}};N.Minipass=ee;});var xi=M(E=>{"use strict";var cr=E&&E.__createBinding||(Object.create?(function(r,t,e,s){s===void 0&&(s=e);var i=Object.getOwnPropertyDescriptor(t,e);(!i||("get"in i?!t.__esModule:i.writable||i.configurable))&&(i={enumerable:!0,get:function(){return t[e]}}),Object.defineProperty(r,s,i);}):(function(r,t,e,s){s===void 0&&(s=e),r[s]=t[e];})),ur=E&&E.__setModuleDefault||(Object.create?(function(r,t){Object.defineProperty(r,"default",{enumerable:!0,value:t});}):function(r,t){r.default=t;}),fr=E&&E.__importStar||(function(){var r=function(t){return r=Object.getOwnPropertyNames||function(e){var s=[];for(var i in e)Object.prototype.hasOwnProperty.call(e,i)&&(s[s.length]=i);return s},r(t)};return function(t){if(t&&t.__esModule)return t;var e={};if(t!=null)for(var s=r(t),i=0;i<s.length;i++)s[i]!=="default"&&cr(e,t,s[i]);return ur(e,t),e}})();Object.defineProperty(E,"__esModule",{value:!0});E.PathScurry=E.Path=E.PathScurryDarwin=E.PathScurryPosix=E.PathScurryWin32=E.PathScurryBase=E.PathPosix=E.PathWin32=E.PathBase=E.ChildrenCache=E.ResolveCache=void 0;var le=oi(),oe=path__default,dr=require$$5$3,_t=fs__default$1,pr=fr(fs__default),gr=_t.realpathSync.native,se=require$$8$2,fi=ts(),Et={lstatSync:_t.lstatSync,readdir:_t.readdir,readdirSync:_t.readdirSync,readlinkSync:_t.readlinkSync,realpathSync:gr,promises:{lstat:se.lstat,readdir:se.readdir,readlink:se.readlink,realpath:se.realpath}},bi=r=>!r||r===Et||r===pr?Et:{...Et,...r,promises:{...Et.promises,...r.promises}},mr=/^\\\\\?\\([a-z]:)\\?$/i,wr=/^\\\\\?\\UNC\\([^\\]+\\[^\\]+)\\?$/i,br=/^\\\\[^\\?]+\\[^\\]+$/,di=r=>r.replace(/\//g,"\\").replace(mr,"$1\\").replace(wr,"\\\\$1\\").replace(br,"$&\\"),yr=/^[\\/]{2}\?[\\/]unc[\\/][^\\/]+[\\/][^\\/]+(?:[\\/]|$)/i,Sr=/^[\\/]{2}\?[\\/](?=[a-z]:)/i,vr=/^[\\/]{2}\?[\\/]unc(?=[\\/][^\\/]+[\\/][^\\/])/i,_r=/[\\/]/,L=0,yi=1,Si=2,I=4,vi=6,_i=8,it=10,Ei=12,D=15,vt=~D,es=16,pi=32,Ot=64,z=128,ie=256,re=512,gi=Ot|z|re,Er=1023,ss=r=>r.isFile()?_i:r.isDirectory()?I:r.isSymbolicLink()?it:r.isCharacterDevice()?Si:r.isBlockDevice()?vi:r.isSocket()?Ei:r.isFIFO()?yi:L,mi=new le.LRUCache({max:2**12}),xt=r=>{let t=mi.get(r);if(t)return t;let e=r.normalize("NFKD");return mi.set(r,e),e},wi=new le.LRUCache({max:2**12}),ne=r=>{let t=wi.get(r);if(t)return t;let e=xt(r.toLowerCase());return wi.set(r,e),e},Mt=class extends le.LRUCache{constructor(){super({max:256});}};E.ResolveCache=Mt;var he=class extends le.LRUCache{constructor(t=16*1024){super({maxSize:t,sizeCalculation:e=>e.length+1});}};E.ChildrenCache=he;var Oi=Symbol("PathScurry setAsCwd"),R=class{name;root;roots;parent;nocase;isCWD=!1;#t;#n;get dev(){return this.#n}#e;get mode(){return this.#e}#a;get nlink(){return this.#a}#r;get uid(){return this.#r}#d;get gid(){return this.#d}#l;get rdev(){return this.#l}#f;get blksize(){return this.#f}#o;get ino(){return this.#o}#g;get size(){return this.#g}#c;get blocks(){return this.#c}#h;get atimeMs(){return this.#h}#s;get mtimeMs(){return this.#s}#m;get ctimeMs(){return this.#m}#v;get birthtimeMs(){return this.#v}#y;get atime(){return this.#y}#w;get mtime(){return this.#w}#b;get ctime(){return this.#b}#p;get birthtime(){return this.#p}#O;#x;#S;#_;#E;#M;#i;#A;#T;#C;get parentPath(){return (this.parent||this).fullpath()}get path(){return this.parentPath}constructor(t,e=L,s,i,n,o,h){this.name=t,this.#O=n?ne(t):xt(t),this.#i=e&Er,this.nocase=n,this.roots=i,this.root=s||this,this.#A=o,this.#S=h.fullpath,this.#E=h.relative,this.#M=h.relativePosix,this.parent=h.parent,this.parent?this.#t=this.parent.#t:this.#t=bi(h.fs);}get fs(){return this.#t}depth(){return this.#x!==void 0?this.#x:this.parent?this.#x=this.parent.depth()+1:this.#x=0}childrenCache(){return this.#A}resolve(t){if(!t)return this;let e=this.getRootString(t),i=t.substring(e.length).split(this.splitSep);return e?this.getRoot(e).#F(i):this.#F(i)}#F(t){let e=this;for(let s of t)e=e.child(s);return e}children(){let t=this.#A.get(this);if(t)return t;let e=Object.assign([],{provisional:0});return this.#A.set(this,e),this.#i&=~es,e}child(t,e){if(t===""||t===".")return this;if(t==="..")return this.parent||this;let s=this.children(),i=this.nocase?ne(t):xt(t);for(let a of s)if(a.#O===i)return a;let n=this.parent?this.sep:"",o=this.#S?this.#S+n+t:void 0,h=this.newChild(t,L,{...e,parent:this,fullpath:o});return this.canReaddir()||(h.#i|=z),s.push(h),h}relative(){if(this.isCWD)return "";if(this.#E!==void 0)return this.#E;let t=this.name,e=this.parent;if(!e)return this.#E=this.name;let s=e.relative();return s+(!s||!e.parent?"":this.sep)+t}relativePosix(){if(this.sep==="/")return this.relative();if(this.isCWD)return "";if(this.#M!==void 0)return this.#M;let t=this.name,e=this.parent;if(!e)return this.#M=this.fullpathPosix();let s=e.relativePosix();return s+(!s||!e.parent?"":"/")+t}fullpath(){if(this.#S!==void 0)return this.#S;let t=this.name,e=this.parent;if(!e)return this.#S=this.name;let i=e.fullpath()+(e.parent?this.sep:"")+t;return this.#S=i}fullpathPosix(){if(this.#_!==void 0)return this.#_;if(this.sep==="/")return this.#_=this.fullpath();if(!this.parent){let i=this.fullpath().replace(/\\/g,"/");return /^[a-z]:\//i.test(i)?this.#_=`//?/${i}`:this.#_=i}let t=this.parent,e=t.fullpathPosix(),s=e+(!e||!t.parent?"":"/")+this.name;return this.#_=s}isUnknown(){return (this.#i&D)===L}isType(t){return this[`is${t}`]()}getType(){return this.isUnknown()?"Unknown":this.isDirectory()?"Directory":this.isFile()?"File":this.isSymbolicLink()?"SymbolicLink":this.isFIFO()?"FIFO":this.isCharacterDevice()?"CharacterDevice":this.isBlockDevice()?"BlockDevice":this.isSocket()?"Socket":"Unknown"}isFile(){return (this.#i&D)===_i}isDirectory(){return (this.#i&D)===I}isCharacterDevice(){return (this.#i&D)===Si}isBlockDevice(){return (this.#i&D)===vi}isFIFO(){return (this.#i&D)===yi}isSocket(){return (this.#i&D)===Ei}isSymbolicLink(){return (this.#i&it)===it}lstatCached(){return this.#i&pi?this:void 0}readlinkCached(){return this.#T}realpathCached(){return this.#C}readdirCached(){let t=this.children();return t.slice(0,t.provisional)}canReadlink(){if(this.#T)return !0;if(!this.parent)return !1;let t=this.#i&D;return !(t!==L&&t!==it||this.#i&ie||this.#i&z)}calledReaddir(){return !!(this.#i&es)}isENOENT(){return !!(this.#i&z)}isNamed(t){return this.nocase?this.#O===ne(t):this.#O===xt(t)}async readlink(){let t=this.#T;if(t)return t;if(this.canReadlink()&&this.parent)try{let e=await this.#t.promises.readlink(this.fullpath()),s=(await this.parent.realpath())?.resolve(e);if(s)return this.#T=s}catch(e){this.#P(e.code);return}}readlinkSync(){let t=this.#T;if(t)return t;if(this.canReadlink()&&this.parent)try{let e=this.#t.readlinkSync(this.fullpath()),s=this.parent.realpathSync()?.resolve(e);if(s)return this.#T=s}catch(e){this.#P(e.code);return}}#z(t){this.#i|=es;for(let e=t.provisional;e<t.length;e++){let s=t[e];s&&s.#k();}}#k(){this.#i&z||(this.#i=(this.#i|z)&vt,this.#U());}#U(){let t=this.children();t.provisional=0;for(let e of t)e.#k();}#j(){this.#i|=re,this.#N();}#N(){if(this.#i&Ot)return;let t=this.#i;(t&D)===I&&(t&=vt),this.#i=t|Ot,this.#U();}#B(t=""){t==="ENOTDIR"||t==="EPERM"?this.#N():t==="ENOENT"?this.#k():this.children().provisional=0;}#R(t=""){t==="ENOTDIR"?this.parent.#N():t==="ENOENT"&&this.#k();}#P(t=""){let e=this.#i;e|=ie,t==="ENOENT"&&(e|=z),(t==="EINVAL"||t==="UNKNOWN")&&(e&=vt),this.#i=e,t==="ENOTDIR"&&this.parent&&this.parent.#N();}#G(t,e){return this.#$(t,e)||this.#D(t,e)}#D(t,e){let s=ss(t),i=this.newChild(t.name,s,{parent:this}),n=i.#i&D;return n!==I&&n!==it&&n!==L&&(i.#i|=Ot),e.unshift(i),e.provisional++,i}#$(t,e){for(let s=e.provisional;s<e.length;s++){let i=e[s];if((this.nocase?ne(t.name):xt(t.name))===i.#O)return this.#V(t,i,s,e)}}#V(t,e,s,i){let n=e.name;return e.#i=e.#i&vt|ss(t),n!==t.name&&(e.name=t.name),s!==i.provisional&&(s===i.length-1?i.pop():i.splice(s,1),i.unshift(e)),i.provisional++,e}async lstat(){if((this.#i&z)===0)try{return this.#q(await this.#t.promises.lstat(this.fullpath())),this}catch(t){this.#R(t.code);}}lstatSync(){if((this.#i&z)===0)try{return this.#q(this.#t.lstatSync(this.fullpath())),this}catch(t){this.#R(t.code);}}#q(t){let{atime:e,atimeMs:s,birthtime:i,birthtimeMs:n,blksize:o,blocks:h,ctime:a,ctimeMs:l,dev:c,gid:u,ino:f,mode:d,mtime:m,mtimeMs:p,nlink:b,rdev:g,size:y,uid:_}=t;this.#y=e,this.#h=s,this.#p=i,this.#v=n,this.#f=o,this.#c=h,this.#b=a,this.#m=l,this.#n=c,this.#d=u,this.#o=f,this.#e=d,this.#w=m,this.#s=p,this.#a=b,this.#l=g,this.#g=y,this.#r=_;let v=ss(t);this.#i=this.#i&vt|v|pi,v!==L&&v!==I&&v!==it&&(this.#i|=Ot);}#L=[];#u=!1;#X(t){this.#u=!1;let e=this.#L.slice();this.#L.length=0,e.forEach(s=>s(null,t));}readdirCB(t,e=!1){if(!this.canReaddir()){e?t(null,[]):queueMicrotask(()=>t(null,[]));return}let s=this.children();if(this.calledReaddir()){let n=s.slice(0,s.provisional);e?t(null,n):queueMicrotask(()=>t(null,n));return}if(this.#L.push(t),this.#u)return;this.#u=!0;let i=this.fullpath();this.#t.readdir(i,{withFileTypes:!0},(n,o)=>{if(n)this.#B(n.code),s.provisional=0;else {for(let h of o)this.#G(h,s);this.#z(s);}this.#X(s.slice(0,s.provisional));});}#I;async readdir(){if(!this.canReaddir())return [];let t=this.children();if(this.calledReaddir())return t.slice(0,t.provisional);let e=this.fullpath();if(this.#I)await this.#I;else {let s=()=>{};this.#I=new Promise(i=>s=i);try{for(let i of await this.#t.promises.readdir(e,{withFileTypes:!0}))this.#G(i,t);this.#z(t);}catch(i){this.#B(i.code),t.provisional=0;}this.#I=void 0,s();}return t.slice(0,t.provisional)}readdirSync(){if(!this.canReaddir())return [];let t=this.children();if(this.calledReaddir())return t.slice(0,t.provisional);let e=this.fullpath();try{for(let s of this.#t.readdirSync(e,{withFileTypes:!0}))this.#G(s,t);this.#z(t);}catch(s){this.#B(s.code),t.provisional=0;}return t.slice(0,t.provisional)}canReaddir(){if(this.#i&gi)return !1;let t=D&this.#i;return t===L||t===I||t===it}shouldWalk(t,e){return (this.#i&I)===I&&!(this.#i&gi)&&!t.has(this)&&(!e||e(this))}async realpath(){if(this.#C)return this.#C;if(!((re|ie|z)&this.#i))try{let t=await this.#t.promises.realpath(this.fullpath());return this.#C=this.resolve(t)}catch{this.#j();}}realpathSync(){if(this.#C)return this.#C;if(!((re|ie|z)&this.#i))try{let t=this.#t.realpathSync(this.fullpath());return this.#C=this.resolve(t)}catch{this.#j();}}[Oi](t){if(t===this)return;t.isCWD=!1,this.isCWD=!0;let e=new Set([]),s=[],i=this;for(;i&&i.parent;)e.add(i),i.#E=s.join(this.sep),i.#M=s.join("/"),i=i.parent,s.push("..");for(i=t;i&&i.parent&&!e.has(i);)i.#E=void 0,i.#M=void 0,i=i.parent;}};E.PathBase=R;var kt=class r extends R{sep="\\";splitSep=_r;constructor(t,e=L,s,i,n,o,h){super(t,e,s,i,n,o,h);}newChild(t,e=L,s={}){return new r(t,e,this.root,this.roots,this.nocase,this.childrenCache(),s)}getRootString(t){return yr.exec(t)?.[0]??oe.win32.parse(t).root}getRoot(t){if(t=di(t.toUpperCase()),t===this.root.name||/^[\\/]$/.test(t))return this.root;for(let[e,s]of Object.entries(this.roots))if(this.sameRoot(t,e))return this.roots[t]=s;return this.roots[t]=new Rt(t,{nocase:this.nocase,fs:this.fs}).root}sameRoot(t,e=this.root.name){return di(t.toUpperCase())===e}};E.PathWin32=kt;var At=class r extends R{splitSep="/";sep="/";constructor(t,e=L,s,i,n,o,h){super(t,e,s,i,n,o,h);}getRootString(t){return t.startsWith("/")?"/":""}getRoot(t){return this.root}newChild(t,e=L,s={}){return new r(t,e,this.root,this.roots,this.nocase,this.childrenCache(),s)}};E.PathPosix=At;var Ct=class{root;rootPath;roots;cwd;#t;#n;#e;nocase;#a;constructor(t=process.cwd(),e,s,{nocase:i,childrenCacheSize:n=16*1024,fs:o=Et}={}){this.#a=bi(o),(t instanceof URL||t.startsWith("file://"))&&(t=(0,dr.fileURLToPath)(t));let h=e.resolve(t);this.roots=Object.create(null),this.rootPath=this.parseRootPath(h),this.#t=new Mt,this.#n=new Mt,this.#e=new he(n);let a=h.substring(this.rootPath.length).split(s);if(a.length===1&&!a[0]&&a.pop(),i===void 0)throw new TypeError("must provide nocase setting to PathScurryBase ctor");this.nocase=i,this.root=this.newRoot(this.#a),this.roots[this.rootPath]=this.root;let l=this.root,c=a.length-1,u=e.sep,f=this.rootPath,d=!1;for(let m of a){let p=c--;l=l.child(m,{relative:new Array(p).fill("..").join(u),relativePosix:new Array(p).fill("..").join("/"),fullpath:f+=(d?"":u)+m}),d=!0;}this.cwd=l;}depth(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.depth()}childrenCache(){return this.#e}resolve(...t){let e="";for(let n=t.length-1;n>=0;n--){let o=t[n];if(!(!o||o===".")&&(e=e?`${o}/${e}`:o,this.isAbsolute(o)))break}let s=this.#t.get(e);if(s!==void 0)return s;let i=this.cwd.resolve(e).fullpath();return this.#t.set(e,i),i}resolvePosix(...t){let e="";for(let n=t.length-1;n>=0;n--){let o=t[n];if(!(!o||o===".")&&(e=e?`${o}/${e}`:o,this.isAbsolute(o)))break}let s=this.#n.get(e);if(s!==void 0)return s;let i=this.cwd.resolve(e).fullpathPosix();return this.#n.set(e,i),i}relative(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.relative()}relativePosix(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.relativePosix()}basename(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.name}dirname(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),(t.parent||t).fullpath()}async readdir(t=this.cwd,e={withFileTypes:!0}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s}=e;if(t.canReaddir()){let i=await t.readdir();return s?i:i.map(n=>n.name)}else return []}readdirSync(t=this.cwd,e={withFileTypes:!0}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0}=e;return t.canReaddir()?s?t.readdirSync():t.readdirSync().map(i=>i.name):[]}async lstat(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.lstat()}lstatSync(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.lstatSync()}async readlink(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=await t.readlink();return e?s:s?.fullpath()}readlinkSync(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=t.readlinkSync();return e?s:s?.fullpath()}async realpath(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=await t.realpath();return e?s:s?.fullpath()}realpathSync(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=t.realpathSync();return e?s:s?.fullpath()}async walk(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=[];(!n||n(t))&&h.push(s?t:t.fullpath());let a=new Set,l=(u,f)=>{a.add(u),u.readdirCB((d,m)=>{if(d)return f(d);let p=m.length;if(!p)return f();let b=()=>{--p===0&&f();};for(let g of m)(!n||n(g))&&h.push(s?g:g.fullpath()),i&&g.isSymbolicLink()?g.realpath().then(y=>y?.isUnknown()?y.lstat():y).then(y=>y?.shouldWalk(a,o)?l(y,b):b()):g.shouldWalk(a,o)?l(g,b):b();},!0);},c=t;return new Promise((u,f)=>{l(c,d=>{if(d)return f(d);u(h);});})}walkSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=[];(!n||n(t))&&h.push(s?t:t.fullpath());let a=new Set([t]);for(let l of a){let c=l.readdirSync();for(let u of c){(!n||n(u))&&h.push(s?u:u.fullpath());let f=u;if(u.isSymbolicLink()){if(!(i&&(f=u.realpathSync())))continue;f.isUnknown()&&f.lstatSync();}f.shouldWalk(a,o)&&a.add(f);}}return h}[Symbol.asyncIterator](){return this.iterate()}iterate(t=this.cwd,e={}){return typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd),this.stream(t,e)[Symbol.asyncIterator]()}[Symbol.iterator](){return this.iterateSync()}*iterateSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e;(!n||n(t))&&(yield s?t:t.fullpath());let h=new Set([t]);for(let a of h){let l=a.readdirSync();for(let c of l){(!n||n(c))&&(yield s?c:c.fullpath());let u=c;if(c.isSymbolicLink()){if(!(i&&(u=c.realpathSync())))continue;u.isUnknown()&&u.lstatSync();}u.shouldWalk(h,o)&&h.add(u);}}}stream(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=new fi.Minipass({objectMode:!0});(!n||n(t))&&h.write(s?t:t.fullpath());let a=new Set,l=[t],c=0,u=()=>{let f=!1;for(;!f;){let d=l.shift();if(!d){c===0&&h.end();return}c++,a.add(d);let m=(b,g,y=!1)=>{if(b)return h.emit("error",b);if(i&&!y){let _=[];for(let v of g)v.isSymbolicLink()&&_.push(v.realpath().then(S=>S?.isUnknown()?S.lstat():S));if(_.length){Promise.all(_).then(()=>m(null,g,!0));return}}for(let _ of g)_&&(!n||n(_))&&(h.write(s?_:_.fullpath())||(f=!0));c--;for(let _ of g){let v=_.realpathCached()||_;v.shouldWalk(a,o)&&l.push(v);}f&&!h.flowing?h.once("drain",u):p||u();},p=!0;d.readdirCB(m,!0),p=!1;}};return u(),h}streamSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=new fi.Minipass({objectMode:!0}),a=new Set;(!n||n(t))&&h.write(s?t:t.fullpath());let l=[t],c=0,u=()=>{let f=!1;for(;!f;){let d=l.shift();if(!d){c===0&&h.end();return}c++,a.add(d);let m=d.readdirSync();for(let p of m)(!n||n(p))&&(h.write(s?p:p.fullpath())||(f=!0));c--;for(let p of m){let b=p;if(p.isSymbolicLink()){if(!(i&&(b=p.realpathSync())))continue;b.isUnknown()&&b.lstatSync();}b.shouldWalk(a,o)&&l.push(b);}}f&&!h.flowing&&h.once("drain",u);};return u(),h}chdir(t=this.cwd){let e=this.cwd;this.cwd=typeof t=="string"?this.cwd.resolve(t):t,this.cwd[Oi](e);}};E.PathScurryBase=Ct;var Rt=class extends Ct{sep="\\";constructor(t=process.cwd(),e={}){let{nocase:s=!0}=e;typeof t=="string"&&!t.startsWith("file://")&&(t=t.replace(Sr,"").replace(vr,"\\")),super(t,oe.win32,"\\",{...e,nocase:s}),this.nocase=s;for(let i=this.cwd;i;i=i.parent)i.nocase=this.nocase;}parseRootPath(t){return oe.win32.parse(t).root.toUpperCase()}newRoot(t){return new kt(this.rootPath,I,void 0,this.roots,this.nocase,this.childrenCache(),{fs:t})}isAbsolute(t){return t.startsWith("/")||t.startsWith("\\")||/^[a-z]:(\/|\\)/i.test(t)}};E.PathScurryWin32=Rt;var Pt=class extends Ct{sep="/";constructor(t=process.cwd(),e={}){let{nocase:s=!1}=e;super(t,oe.posix,"/",{...e,nocase:s}),this.nocase=s;}parseRootPath(t){return "/"}newRoot(t){return new At(this.rootPath,I,void 0,this.roots,this.nocase,this.childrenCache(),{fs:t})}isAbsolute(t){return t.startsWith("/")}};E.PathScurryPosix=Pt;var ae=class extends Pt{constructor(t=process.cwd(),e={}){let{nocase:s=!0}=e;super(t,{...e,nocase:s});}};E.PathScurryDarwin=ae;E.Path=process.platform==="win32"?kt:At;E.PathScurry=process.platform==="win32"?Rt:process.platform==="darwin"?ae:Pt;});var ns=M(ce=>{"use strict";Object.defineProperty(ce,"__esModule",{value:!0});ce.Pattern=void 0;var Or=J(),xr=r=>r.length>=1,Mr=r=>r.length>=1,kr=Symbol.for("nodejs.util.inspect.custom"),is=class r{#t;#n;#e;length;#a;#r;#d;#l;#f;#o;#g=!0;constructor(t,e,s,i){if(!xr(t))throw new TypeError("empty pattern list");if(!Mr(e))throw new TypeError("empty glob list");if(e.length!==t.length)throw new TypeError("mismatched pattern list and glob list lengths");if(this.length=t.length,s<0||s>=this.length)throw new TypeError("index out of range");if(this.#t=t,this.#n=e,this.#e=s,this.#a=i,this.#e===0){if(this.isUNC()){let n=this.#c()?6:4,o=this.#t.slice(0,n),h=this.#n.slice(0,n),a=this.#t.slice(n),l=this.#n.slice(n);a[0]===""&&(a.shift(),l.shift());let c=[...o,""].join("/"),u=[...h,""].join("/");this.#t=[c,...a],this.#n=[u,...l],this.length=this.#t.length;}else if(this.isDrive()||this.isAbsolute()){let[n,...o]=this.#t,[h,...a]=this.#n;o[0]===""&&(o.shift(),a.shift());let l=`${n}/`,c=`${h}/`;this.#t=[l,...o],this.#n=[c,...a],this.length=this.#t.length;}}}[kr](){return `Pattern <${this.#n.slice(this.#e).join("/")}>`}pattern(){return this.#t[this.#e]}isString(){return typeof this.#t[this.#e]=="string"}isGlobstar(){return this.#t[this.#e]===Or.GLOBSTAR}isMatcher(){return typeof this.#t[this.#e]=="object"}globString(){return this.#d=this.#d||(this.#e===0?this.isAbsolute()?this.#n[0]+this.#n.slice(1).join("/"):this.#n.join("/"):this.#n.slice(this.#e).join("/"))}hasMore(){return this.length>this.#e+1}rest(){return this.#r!==void 0?this.#r:this.hasMore()?(this.#r=new r(this.#t,this.#n,this.#e+1,this.#a),this.#r.#o=this.#o,this.#r.#f=this.#f,this.#r.#l=this.#l,this.#r):this.#r=null}#c(){let t=this.#t;return t[2]==="?"&&typeof t[3]=="string"&&/^unc$/i.test(t[3])}isUNC(){let t=this.#t,e=this.#c()?4:2;return this.#f!==void 0?this.#f:this.#f=this.#a==="win32"&&this.#e===0&&t[0]===""&&t[1]===""&&typeof t[e]=="string"&&!!t[e]&&typeof t[e+1]=="string"&&!!t[e+1]}isDrive(){let t=this.#t;return this.#l!==void 0?this.#l:this.#l=this.#a==="win32"&&this.#e===0&&this.length>1&&typeof t[0]=="string"&&/^[a-z]:$/i.test(t[0])}isAbsolute(){let t=this.#t;return this.#o!==void 0?this.#o:this.#o=t[0]===""&&t.length>1||this.isDrive()||this.isUNC()}root(){let t=this.#t[0];return typeof t=="string"&&this.isAbsolute()&&this.#e===0?t:""}checkFollowGlobstar(){return !(this.#e===0||!this.isGlobstar()||!this.#g)}markFollowGlobstar(){return this.#e===0||!this.isGlobstar()||!this.#g?!1:(this.#g=!1,!0)}};ce.Pattern=is;});var hs=M(ue=>{"use strict";Object.defineProperty(ue,"__esModule",{value:!0});ue.Ignore=void 0;var rs=J(),Ar=ns(),Cr=typeof process=="object"&&process&&typeof process.platform=="string"?process.platform:"linux",os=class{relative;relativeChildren;absolute;absoluteChildren;platform;mmopts;slashRoot;constructor(t,{nobrace:e,nocase:s,noext:i,noglobstar:n,normalize:o,platform:h=Cr,root:a,windowsPathsNoEscape:l,allowWindowsEscape:c,braceExpandMax:u=1e4},f){this.relative=[],this.absolute=[],this.relativeChildren=[],this.absoluteChildren=[],this.platform=h,l=!!l||c===!1,this.mmopts={braceExpandMax:u,dot:!0,nobrace:e,nocase:s,noext:i,noglobstar:n,normalize:o,optimizationLevel:2,platform:h,nocomment:!0,nonegate:!0,windowsPathsNoEscape:l};let d=f?.resolve(a??"/").fullpath()??"/",m=h==="win32"?d.replace(/\\/g,"/"):d;this.slashRoot=(0,rs.escape)(m.replace(/\/$/,""),{magicalBraces:!0});for(let p of t)this.add(p);}add(t){let e=new rs.Minimatch(t,this.mmopts);for(let s=0;s<e.set.length;s++){let i=e.set[s],n=e.globParts[s];if(!i||!n)throw new Error("invalid pattern object");for(;i[0]==="."&&n[0]===".";)i.shift(),n.shift();let o=new Ar.Pattern(i,n,0,this.platform),h=o.root()==="/"?`${this.slashRoot}/${o.rest()?.globString()??""}`:o.globString(),a=new rs.Minimatch(h,{...this.mmopts,windowsPathsNoEscape:!1}),l=n[n.length-1]==="**",c=o.isAbsolute();c?this.absolute.push(a):this.relative.push(a),l&&(c?this.absoluteChildren.push(a):this.relativeChildren.push(a));}}ignored(t){let e=t.fullpath(),s=`${e}/`,i=t.relative()||".",n=`${i}/`;for(let o of this.relative)if(o.match(i)||o.match(n))return !0;for(let o of this.absolute)if(o.match(e)||o.match(s))return !0;return !1}childrenIgnored(t){let e=`${t.fullpath()}/`,s=`${t.relative()||"."}/`;for(let i of this.relativeChildren)if(i.match(s))return !0;for(let i of this.absoluteChildren)if(i.match(e))return !0;return !1}};ue.Ignore=os;});var ki=M($=>{"use strict";Object.defineProperty($,"__esModule",{value:!0});$.Processor=$.SubWalks=$.MatchRecord=$.HasWalkedCache=void 0;var Mi=J(),fe=class r{parent;store;constructor(t){this.parent=t;}copy(){return new r(this)}#t(t){let e=this.store?.get(t);return e||!this.parent?e:this.parent.#t(t)}hasWalked(t,e){return !!this.#t(t.fullpath())?.has(e.globString())}storeWalked(t,e){let s=t.fullpath(),i=this.#t(s);i?i.add(e.globString()):(this.store??=new Map).set(s,new Set([e.globString()]));}};$.HasWalkedCache=fe;var de=class r{static ABSOLUTE=2;static IF_DIR=1;store=new Map;add(t,e,s){let i=(e?r.ABSOLUTE:0)|(s?r.IF_DIR:0),n=this.store.get(t);this.store.set(t,n===void 0?i:i&n);}};$.MatchRecord=de;var pe=class{store=new Map;add(t,e){if(!t.canReaddir())return;let s=this.store.get(t);s?s.find(i=>i.globString()===e.globString())||s.push(e):this.store.set(t,[e]);}get(t){let e=this.store.get(t);if(!e)throw new Error("attempting to walk unknown path");return e}entries(){return this.keys().map(t=>[t,this.store.get(t)])}keys(){return [...this.store.keys()].filter(t=>t.canReaddir())}};$.SubWalks=pe;var as=class r{hasWalkedCache;matches=new de;subwalks=new pe;patterns;follow;dot;opts;constructor(t,e){this.opts=t,this.follow=!!t.follow,this.dot=!!t.dot,this.hasWalkedCache=e?e.copy():new fe;}processPatterns(t,e){this.patterns=e;let s=e.map(i=>[t,i]);for(let[i,n]of s){this.hasWalkedCache.storeWalked(i,n);let o=n.root(),h=n.isAbsolute()&&this.opts.absolute!==!1;if(o){i=i.resolve(o==="/"&&this.opts.root!==void 0?this.opts.root:o);let u=n.rest();if(u)n=u;else {this.matches.add(i,!0,!1);continue}}if(i.isENOENT())continue;let a,l,c=!1;for(;typeof(a=n.pattern())=="string"&&(l=n.rest());)i=i.resolve(a),n=l,c=!0;if(a=n.pattern(),l=n.rest(),c){if(this.hasWalkedCache.hasWalked(i,n))continue;this.hasWalkedCache.storeWalked(i,n);}if(typeof a=="string"){let u=a===".."||a===""||a===".";this.matches.add(i.resolve(a),h,u);continue}else if(a===Mi.GLOBSTAR){(!i.isSymbolicLink()||this.follow||n.checkFollowGlobstar())&&this.subwalks.add(i,n);let u=l?.pattern(),f=l?.rest();if(!l||(u===""||u===".")&&!f)this.matches.add(i,h,u===""||u===".");else if(u===".."){let d=i.parent||i;f?this.hasWalkedCache.hasWalked(d,f)||this.subwalks.add(d,f):this.matches.add(d,h,!0);}}else typeof a=="object"&&this.subwalks.add(i,n);}return this}subwalkTargets(){return this.subwalks.keys()}child(){return new r(this.opts,this.hasWalkedCache)}filterEntries(t,e){let s=this.subwalks.get(t),i=this.child();for(let n of e)for(let o of s){let h=o.isAbsolute(),a=o.pattern(),l=o.rest();a===Mi.GLOBSTAR?i.testGlobstar(n,o,l,h):typeof a=="object"?i.testMatcher(n,a,l,h):i.testString(n,a,l,h);}return i}testGlobstar(t,e,s,i){if((this.dot||!t.name.startsWith("."))&&(e.hasMore()||this.matches.add(t,i,!1),t.canReaddir()&&(this.follow||!t.isSymbolicLink()?this.subwalks.add(t,e):t.isSymbolicLink()&&(s&&e.checkFollowGlobstar()?this.subwalks.add(t,s):e.markFollowGlobstar()&&this.subwalks.add(t,e)))),s){let n=s.pattern();if(typeof n=="string"&&n!==".."&&n!==""&&n!==".")this.testString(t,n,s.rest(),i);else if(n===".."){let o=t.parent||t;this.subwalks.add(o,s);}else typeof n=="object"&&this.testMatcher(t,n,s.rest(),i);}}testMatcher(t,e,s,i){e.testUnchecked(t.name)&&(s?this.subwalks.add(t,s):this.matches.add(t,i,!1));}testString(t,e,s,i){t.isNamed(e)&&(s?this.subwalks.add(t,s):this.matches.add(t,i,!1));}};$.Processor=as;});var Ci=M(Q=>{"use strict";Object.defineProperty(Q,"__esModule",{value:!0});Q.GlobStream=Q.GlobWalker=Q.GlobUtil=void 0;var Rr=ts(),Ai=hs(),ls=ki(),{ABSOLUTE:ge,IF_DIR:me}=ls.MatchRecord,Pr=(r,t,e)=>typeof r=="string"?new Ai.Ignore([r],t,e):Array.isArray(r)?new Ai.Ignore(r,t,e):r,Tt=class{path;patterns;opts;seen=new Set;paused=!1;aborted=!1;#t=[];#n;#e;#a;signal;maxDepth;includeChildMatches;constructor(t,e,s){if(this.patterns=t,this.path=e,this.opts=s,this.#a=!s.posix&&s.platform==="win32"?"\\":"/",this.includeChildMatches=s.includeChildMatches!==!1,(s.ignore||!this.includeChildMatches)&&(this.#e=Pr(s.ignore??[],s,e),!this.includeChildMatches&&typeof this.#e.add!="function")){let i="cannot ignore child matches, ignore lacks add() method.";throw new Error(i)}this.maxDepth=s.maxDepth||1/0,this.signal=s.signal;}#r(t){return this.seen.has(t)||!!this.#e?.ignored?.(t)}#d(t){return !!this.#e?.childrenIgnored?.(t)}pause(){this.paused=!0,this.signal&&!this.#n&&(this.#n=()=>{this.#t.length=0;},this.signal.addEventListener("abort",this.#n,{once:!0}));}resume(){if(this.signal?.aborted)return;this.paused=!1;let t;for(;!this.paused&&(t=this.#t.shift());)t();}onResume(t){this.paused?this.#t.push(t):t();}async matchCheck(t,e){if(e&&this.opts.nodir)return;let s,i;if(this.opts.realpath){if(s=t.realpathCached()||await t.realpath(),!s)return;i=s;}else i=t;let o=i.isUnknown()||this.opts.stat?await i.lstat():i;if(this.opts.follow&&this.opts.nodir&&o?.isSymbolicLink()){let h=await o.realpath();h&&(h.isUnknown()||this.opts.stat)&&await h.lstat();}return this.matchCheckTest(o,e)}matchCheckTest(t,e){return t&&(this.maxDepth===1/0||t.depth()<=this.maxDepth)&&(!e||t.canReaddir())&&(!this.opts.nodir||!t.isDirectory())&&(!this.opts.nodir||!this.opts.follow||!t.isSymbolicLink()||!t.realpathCached()?.isDirectory())&&!this.#r(t)?t:void 0}matchCheckSync(t,e){if(e&&this.opts.nodir)return;let s,i;if(this.opts.realpath){if(s=t.realpathCached()||t.realpathSync(),!s)return;i=s;}else i=t;let o=i.isUnknown()||this.opts.stat?i.lstatSync():i;if(this.opts.follow&&this.opts.nodir&&o?.isSymbolicLink()){let h=o.realpathSync();h&&(h?.isUnknown()||this.opts.stat)&&h.lstatSync();}return this.matchCheckTest(o,e)}matchFinish(t,e){this.#r(t)||this.#l(t,e);}#l(t,e){if(!this.includeChildMatches&&this.#e?.add){let n=`${t.relativePosix()}/**`;this.#e.add(n);}let s=this.opts.absolute===void 0?e:this.opts.absolute;this.seen.add(t);let i=this.opts.mark&&t.isDirectory()?this.#a:"";if(this.opts.withFileTypes)this.matchEmit(t);else if(s){let n=this.opts.posix?t.fullpathPosix():t.fullpath();this.matchEmit(n+i);}else {let n=this.opts.posix?t.relativePosix():t.relative(),o=this.opts.dotRelative&&!n.startsWith(`..${this.#a}`)?`.${this.#a}`:"";this.matchEmit(n?o+n+i:`.${i}`);}}async match(t,e,s){let i=await this.matchCheck(t,s);i&&this.matchFinish(i,e);}matchSync(t,e,s){let i=this.matchCheckSync(t,s);i&&this.#l(i,e);}walkCB(t,e,s){if(this.signal?.aborted)return s();this.walkCB2(t,e,new ls.Processor(this.opts),s);}walkCB2(t,e,s,i){if(this.#d(t)||this.signal?.aborted)return i();if(this.paused){this.onResume(()=>this.walkCB2(t,e,s,i));return}s.processPatterns(t,e);let n=1,o=()=>{--n===0&&i();};for(let[h,a]of s.matches.store)this.#r(h)||(n++,this.match(h,!!(a&ge),!!(a&me)).then(()=>o()));for(let h of s.subwalkTargets()){if(this.maxDepth!==1/0&&h.depth()>=this.maxDepth)continue;n++;let a=h.readdirCached();h.calledReaddir()?this.walkCB3(h,a,s,o):h.readdirCB((l,c)=>this.walkCB3(h,c,s,o),!0);}o();}walkCB3(t,e,s,i){let n=s.filterEntries(t,e),o=1,h=()=>{--o===0&&i();};for(let[a,l]of n.matches.store)this.#r(a)||(o++,this.match(a,!!(l&ge),!!(l&me)).then(()=>h()));for(let[a,l]of n.subwalks.entries())o++,this.walkCB2(a,l,n.child(),h);h();}walkCBSync(t,e,s){if(this.signal?.aborted)return s();this.walkCB2Sync(t,e,new ls.Processor(this.opts),s);}walkCB2Sync(t,e,s,i){if(this.#d(t)||this.signal?.aborted)return i();if(this.paused){this.onResume(()=>this.walkCB2Sync(t,e,s,i));return}s.processPatterns(t,e);let n=1,o=()=>{--n===0&&i();};for(let[h,a]of s.matches.store)this.#r(h)||this.matchSync(h,!!(a&ge),!!(a&me));for(let h of s.subwalkTargets()){if(this.maxDepth!==1/0&&h.depth()>=this.maxDepth)continue;n++;let a=h.readdirSync();this.walkCB3Sync(h,a,s,o);}o();}walkCB3Sync(t,e,s,i){let n=s.filterEntries(t,e),o=1,h=()=>{--o===0&&i();};for(let[a,l]of n.matches.store)this.#r(a)||this.matchSync(a,!!(l&ge),!!(l&me));for(let[a,l]of n.subwalks.entries())o++,this.walkCB2Sync(a,l,n.child(),h);h();}};Q.GlobUtil=Tt;var cs=class extends Tt{matches=[];constructor(t,e,s){super(t,e,s);}matchEmit(t){this.matches.push(t);}async walk(){if(this.signal?.aborted)throw this.signal.reason;return this.path.isUnknown()&&await this.path.lstat(),await new Promise((t,e)=>{this.walkCB(this.path,this.patterns,()=>{this.signal?.aborted?e(this.signal.reason):t(this.matches);});}),this.matches}walkSync(){if(this.signal?.aborted)throw this.signal.reason;return this.path.isUnknown()&&this.path.lstatSync(),this.walkCBSync(this.path,this.patterns,()=>{if(this.signal?.aborted)throw this.signal.reason}),this.matches}};Q.GlobWalker=cs;var us=class extends Tt{results;constructor(t,e,s){super(t,e,s),this.results=new Rr.Minipass({signal:this.signal,objectMode:!0}),this.results.on("drain",()=>this.resume()),this.results.on("resume",()=>this.resume());}matchEmit(t){this.results.write(t),this.results.flowing||this.pause();}stream(){let t=this.path;return t.isUnknown()?t.lstat().then(()=>{this.walkCB(t,this.patterns,()=>this.results.end());}):this.walkCB(t,this.patterns,()=>this.results.end()),this.results}streamSync(){return this.path.isUnknown()&&this.path.lstatSync(),this.walkCBSync(this.path,this.patterns,()=>this.results.end()),this.results}};Q.GlobStream=us;});var ds=M(ye=>{"use strict";Object.defineProperty(ye,"__esModule",{value:!0});ye.Glob=void 0;var Tr=J(),Fr=require$$5$3,we=xi(),Nr=ns(),be=Ci(),jr=typeof process=="object"&&process&&typeof process.platform=="string"?process.platform:"linux",fs=class{absolute;cwd;root;dot;dotRelative;follow;ignore;magicalBraces;mark;matchBase;maxDepth;nobrace;nocase;nodir;noext;noglobstar;pattern;platform;realpath;scurry;stat;signal;windowsPathsNoEscape;withFileTypes;includeChildMatches;opts;patterns;constructor(t,e){if(!e)throw new TypeError("glob options required");if(this.withFileTypes=!!e.withFileTypes,this.signal=e.signal,this.follow=!!e.follow,this.dot=!!e.dot,this.dotRelative=!!e.dotRelative,this.nodir=!!e.nodir,this.mark=!!e.mark,e.cwd?(e.cwd instanceof URL||e.cwd.startsWith("file://"))&&(e.cwd=(0,Fr.fileURLToPath)(e.cwd)):this.cwd="",this.cwd=e.cwd||"",this.root=e.root,this.magicalBraces=!!e.magicalBraces,this.nobrace=!!e.nobrace,this.noext=!!e.noext,this.realpath=!!e.realpath,this.absolute=e.absolute,this.includeChildMatches=e.includeChildMatches!==!1,this.noglobstar=!!e.noglobstar,this.matchBase=!!e.matchBase,this.maxDepth=typeof e.maxDepth=="number"?e.maxDepth:1/0,this.stat=!!e.stat,this.ignore=e.ignore,this.withFileTypes&&this.absolute!==void 0)throw new Error("cannot set absolute and withFileTypes:true");let s=typeof t=="string"?[t]:t;if(this.windowsPathsNoEscape=!!e.windowsPathsNoEscape||e.allowWindowsEscape===!1,this.windowsPathsNoEscape&&(s=s.map(l=>l.replace(/\\/g,"/"))),this.matchBase){if(e.noglobstar)throw new TypeError("base matching requires globstar");s=s.map(l=>l.includes("/")?l:`./**/${l}`);}if(this.pattern=s,this.platform=e.platform||jr,this.opts={...e,platform:this.platform},e.scurry){if(this.scurry=e.scurry,e.nocase!==void 0&&e.nocase!==e.scurry.nocase)throw new Error("nocase option contradicts provided scurry option")}else {let l=e.platform==="win32"?we.PathScurryWin32:e.platform==="darwin"?we.PathScurryDarwin:e.platform?we.PathScurryPosix:we.PathScurry;this.scurry=new l(this.cwd,{nocase:e.nocase,fs:e.fs});}this.nocase=this.scurry.nocase;let i=this.platform==="darwin"||this.platform==="win32",n={braceExpandMax:1e4,...e,dot:this.dot,matchBase:this.matchBase,nobrace:this.nobrace,nocase:this.nocase,nocaseMagicOnly:i,nocomment:!0,noext:this.noext,nonegate:!0,optimizationLevel:2,platform:this.platform,windowsPathsNoEscape:this.windowsPathsNoEscape},o=this.pattern.map(l=>new Tr.Minimatch(l,n)),[h,a]=o.reduce((l,c)=>(l[0].push(...c.set),l[1].push(...c.globParts),l),[[],[]]);this.patterns=h.map((l,c)=>{let u=a[c];if(!u)throw new Error("invalid pattern object");return new Nr.Pattern(l,u,0,this.platform)});}async walk(){return await new be.GlobWalker(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).walk()}walkSync(){return new be.GlobWalker(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).walkSync()}stream(){return new be.GlobStream(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).stream()}streamSync(){return new be.GlobStream(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).streamSync()}iterateSync(){return this.streamSync()[Symbol.iterator]()}[Symbol.iterator](){return this.iterateSync()}iterate(){return this.stream()[Symbol.asyncIterator]()}[Symbol.asyncIterator](){return this.iterate()}};ye.Glob=fs;});var ps=M(Se=>{"use strict";Object.defineProperty(Se,"__esModule",{value:!0});Se.hasMagic=void 0;var Dr=J(),Lr=(r,t={})=>{for(let e of Array.isArray(r)?r:[r])if(new Dr.Minimatch(e,t).hasMagic())return !0;return !1};Se.hasMagic=Lr;});Object.defineProperty(exports,"__esModule",{value:true});exports.glob=exports.sync=exports.iterate=exports.iterateSync=exports.stream=exports.streamSync=exports.Ignore=exports.hasMagic=exports.Glob=exports.unescape=exports.escape=void 0;exports.globStreamSync=Ft;exports.globStream=gs;exports.globSync=ms;exports.globIterateSync=Nt;exports.globIterate=ws;var Ri=J(),nt=ds(),Wr=ps(),Ti=J();Object.defineProperty(exports,"escape",{enumerable:true,get:function(){return Ti.escape}});Object.defineProperty(exports,"unescape",{enumerable:true,get:function(){return Ti.unescape}});var zr=ds();Object.defineProperty(exports,"Glob",{enumerable:true,get:function(){return zr.Glob}});var Br=ps();Object.defineProperty(exports,"hasMagic",{enumerable:true,get:function(){return Br.hasMagic}});var Gr=hs();Object.defineProperty(exports,"Ignore",{enumerable:true,get:function(){return Gr.Ignore}});function Ft(r,t={}){return new nt.Glob(r,t).streamSync()}function gs(r,t={}){return new nt.Glob(r,t).stream()}function ms(r,t={}){return new nt.Glob(r,t).walkSync()}async function Pi(r,t={}){return new nt.Glob(r,t).walk()}function Nt(r,t={}){return new nt.Glob(r,t).iterateSync()}function ws(r,t={}){return new nt.Glob(r,t).iterate()}exports.streamSync=Ft;exports.stream=Object.assign(gs,{sync:Ft});exports.iterateSync=Nt;exports.iterate=Object.assign(ws,{sync:Nt});exports.sync=Object.assign(ms,{stream:Ft,iterate:Nt});exports.glob=Object.assign(Pi,{glob:Pi,globSync:ms,sync:exports.sync,globStream:gs,stream:exports.stream,globStreamSync:Ft,streamSync:exports.streamSync,globIterate:ws,iterate:exports.iterate,globIterateSync:Nt,iterateSync:exports.iterateSync,Glob:nt.Glob,hasMagic:Wr.hasMagic,escape:Ri.escape,unescape:Ri.unescape});exports.glob.glob=exports.glob;
 		
 	} (index_min));
 	return index_min;
@@ -121717,12 +122056,12 @@ function requirePipeline () {
 	return pipeline;
 }
 
-var key$3;
-var hasRequiredKey$3;
+var key$4;
+var hasRequiredKey$4;
 
-function requireKey$3 () {
-	if (hasRequiredKey$3) return key$3;
-	hasRequiredKey$3 = 1;
+function requireKey$4 () {
+	if (hasRequiredKey$4) return key$4;
+	hasRequiredKey$4 = 1;
 	const { URL, format } = require$$0$f;
 
 	// options passed to url.format() when generating a key
@@ -121739,8 +122078,8 @@ function requireKey$3 () {
 	  return `make-fetch-happen:request-cache:${format(parsed, formatOptions)}`
 	};
 
-	key$3 = cacheKey;
-	return key$3;
+	key$4 = cacheKey;
+	return key$4;
 }
 
 var lib$3;
@@ -129345,7 +129684,7 @@ function requireEntry$2 () {
 
 	const CachingMinipassPipeline = requirePipeline();
 	const CachePolicy = requirePolicy$1();
-	const cacheKey = requireKey$3();
+	const cacheKey = requireKey$4();
 	const remote = requireRemote();
 
 	const hasOwnProperty = (obj, prop) => Object.prototype.hasOwnProperty.call(obj, prop);
@@ -130053,6 +130392,7 @@ function requireFetch () {
 	    return (mod && mod.__esModule) ? mod : { "default": mod };
 	};
 	Object.defineProperty(fetch$1, "__esModule", { value: true });
+	fetch$1.fetchWithSameOriginRedirects = fetchWithSameOriginRedirects;
 	fetch$1.fetchWithRetry = fetchWithRetry;
 	/*
 	Copyright 2023 The Sigstore Authors.
@@ -130076,6 +130416,60 @@ function requireFetch () {
 	const util_1 = requireUtil$1();
 	const error_1 = requireError$5();
 	const { HTTP2_HEADER_LOCATION, HTTP2_HEADER_CONTENT_TYPE, HTTP2_HEADER_USER_AGENT, HTTP_STATUS_INTERNAL_SERVER_ERROR, HTTP_STATUS_TOO_MANY_REQUESTS, HTTP_STATUS_REQUEST_TIMEOUT, } = http2_1.constants;
+	const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
+	const DEFAULT_MAX_REDIRECTS = 20;
+	async function fetchWithSameOriginRedirects(url, options) {
+	    const origin = new URL(url).origin;
+	    const headers = { ...options.headers };
+	    let currentURL = url;
+	    let method = (options.method || 'GET').toUpperCase();
+	    let body = options.body;
+	    for (let redirects = 0;; redirects++) {
+	        const response = await (0, make_fetch_happen_1.default)(currentURL, {
+	            ...options,
+	            method,
+	            headers,
+	            body,
+	            redirect: 'manual',
+	        });
+	        if (!REDIRECT_STATUSES.includes(response.status)) {
+	            return response;
+	        }
+	        const location = response.headers.get(HTTP2_HEADER_LOCATION);
+	        response.body?.resume();
+	        if (!location) {
+	            throw new error_1.HTTPError({
+	                status: response.status,
+	                message: 'redirect location is missing',
+	            });
+	        }
+	        const target = new URL(location, currentURL);
+	        if (target.origin !== origin) {
+	            throw new error_1.HTTPError({
+	                status: response.status,
+	                message: 'cross-origin redirect refused',
+	                location: target.href,
+	            });
+	        }
+	        if (redirects >= (options.follow ?? DEFAULT_MAX_REDIRECTS)) {
+	            throw new error_1.HTTPError({
+	                status: response.status,
+	                message: 'maximum redirects exceeded',
+	            });
+	        }
+	        if (response.status === 303 ||
+	            (method === 'POST' && [301, 302].includes(response.status))) {
+	            method = 'GET';
+	            body = undefined;
+	            for (const header of Object.keys(headers)) {
+	                if (header.toLowerCase() === 'content-length') {
+	                    delete headers[header];
+	                }
+	            }
+	        }
+	        currentURL = target.href;
+	    }
+	}
 	async function fetchWithRetry(url, options) {
 	    return (0, promise_retry_1.promiseRetry)(async (retry, attemptNum) => {
 	        const method = options.method || 'POST';
@@ -130083,13 +130477,19 @@ function requireFetch () {
 	            [HTTP2_HEADER_USER_AGENT]: util_1.ua.getUserAgent(),
 	            ...options.headers,
 	        };
-	        const response = await (0, make_fetch_happen_1.default)(url, {
+	        const fetcher = options.sameOriginRedirects
+	            ? fetchWithSameOriginRedirects
+	            : make_fetch_happen_1.default;
+	        const response = await fetcher(url, {
 	            method,
 	            headers,
 	            body: options.body,
 	            timeout: options.timeout,
 	            retry: false, // We're handling retries ourselves
 	        }).catch((reason) => {
+	            if (reason instanceof error_1.HTTPError) {
+	                throw reason;
+	            }
 	            proc_log_1.log.http('fetch', `${method} ${url} attempt ${attemptNum} failed with ${reason}`);
 	            return retry(reason);
 	        });
@@ -130190,6 +130590,7 @@ function requireFulcio$1 () {
 	            body: JSON.stringify(request),
 	            timeout,
 	            retry,
+	            sameOriginRedirects: true,
 	        });
 	        return response.json();
 	    }
@@ -131715,9 +132116,6 @@ var hasRequiredCi;
 function requireCi () {
 	if (hasRequiredCi) return ci;
 	hasRequiredCi = 1;
-	var __importDefault = (ci && ci.__importDefault) || function (mod) {
-	    return (mod && mod.__esModule) ? mod : { "default": mod };
-	};
 	Object.defineProperty(ci, "__esModule", { value: true });
 	ci.CIContextProvider = void 0;
 	/*
@@ -131735,8 +132133,8 @@ function requireCi () {
 	See the License for the specific language governing permissions and
 	limitations under the License.
 	*/
-	const make_fetch_happen_1 = __importDefault(requireLib$1());
-	const node_child_process_1 = require$$1$7;
+	const node_child_process_1 = require$$0$i;
+	const fetch_1 = requireFetch();
 	// Collection of all the CI-specific providers we have implemented
 	const providers = [getGHAToken, getBuildkiteToken, getEnv];
 	/**
@@ -131770,7 +132168,7 @@ function requireCi () {
 	    // Construct URL to request token w/ appropriate audience
 	    const url = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
 	    url.searchParams.append('audience', audience);
-	    const response = await (0, make_fetch_happen_1.default)(url.href, {
+	    const response = await (0, fetch_1.fetchWithSameOriginRedirects)(url.href, {
 	        retry: 2,
 	        headers: {
 	            Accept: 'application/json',
@@ -132449,9 +132847,9 @@ function requireFile () {
 	return file;
 }
 
-var key$2 = {};
+var key$3 = {};
 
-var key$1 = {};
+var key$2 = {};
 
 var oid = {};
 
@@ -132488,16 +132886,16 @@ function requireOid () {
 	return oid;
 }
 
-var hasRequiredKey$2;
+var hasRequiredKey$3;
 
-function requireKey$2 () {
-	if (hasRequiredKey$2) return key$1;
-	hasRequiredKey$2 = 1;
-	var __importDefault = (key$1 && key$1.__importDefault) || function (mod) {
+function requireKey$3 () {
+	if (hasRequiredKey$3) return key$2;
+	hasRequiredKey$3 = 1;
+	var __importDefault = (key$2 && key$2.__importDefault) || function (mod) {
 	    return (mod && mod.__esModule) ? mod : { "default": mod };
 	};
-	Object.defineProperty(key$1, "__esModule", { value: true });
-	key$1.getPublicKey = getPublicKey;
+	Object.defineProperty(key$2, "__esModule", { value: true });
+	key$2.getPublicKey = getPublicKey;
 	const crypto_1 = __importDefault(crypto__default);
 	const error_1 = requireError$3();
 	const oid_1 = requireOid();
@@ -132662,23 +133060,23 @@ function requireKey$2 () {
 	    },
 	};
 	const isHex = (key) => /^[0-9a-fA-F]+$/.test(key);
-	return key$1;
+	return key$2;
 }
 
-var hasRequiredKey$1;
+var hasRequiredKey$2;
 
-function requireKey$1 () {
-	if (hasRequiredKey$1) return key$2;
-	hasRequiredKey$1 = 1;
-	var __importDefault = (key$2 && key$2.__importDefault) || function (mod) {
+function requireKey$2 () {
+	if (hasRequiredKey$2) return key$3;
+	hasRequiredKey$2 = 1;
+	var __importDefault = (key$3 && key$3.__importDefault) || function (mod) {
 	    return (mod && mod.__esModule) ? mod : { "default": mod };
 	};
-	Object.defineProperty(key$2, "__esModule", { value: true });
-	key$2.Key = void 0;
+	Object.defineProperty(key$3, "__esModule", { value: true });
+	key$3.Key = void 0;
 	const util_1 = __importDefault(require$$0__default);
 	const error_1 = requireError$3();
 	const utils_1 = requireUtils();
-	const key_1 = requireKey$2();
+	const key_1 = requireKey$3();
 	// A container class representing the public portion of a Key.
 	class Key {
 	    keyID;
@@ -132758,8 +133156,8 @@ function requireKey$1 () {
 	        });
 	    }
 	}
-	key$2.Key = Key;
-	return key$2;
+	key$3.Key = Key;
+	return key$3;
 }
 
 var metadata = {};
@@ -132853,16 +133251,18 @@ function requireCommonjs$2 () {
 		exports.expand = expand;
 		exports.default = expand;
 		const balanced_match_1 = requireCommonjs$3();
-		const escSlash = '\0SLASH' + Math.random().toFixed(16) + '\0';
-		const escOpen = '\0OPEN' + Math.random().toFixed(16) + '\0';
-		const escClose = '\0CLOSE' + Math.random().toFixed(16) + '\0';
-		const escComma = '\0COMMA' + Math.random().toFixed(16) + '\0';
-		const escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\0';
+		const escSlash = '\0SLASH' + Math.random().toFixed(16) + '\x01';
+		const escOpen = '\0OPEN' + Math.random().toFixed(16) + '\x01';
+		const escClose = '\0CLOSE' + Math.random().toFixed(16) + '\x01';
+		const escComma = '\0COMMA' + Math.random().toFixed(16) + '\x01';
+		const escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\x01';
+		const escRewrittenClose = '\0RCLOS' + Math.random().toFixed(16) + '\x01';
 		const escSlashPattern = new RegExp(escSlash, 'g');
 		const escOpenPattern = new RegExp(escOpen, 'g');
 		const escClosePattern = new RegExp(escClose, 'g');
 		const escCommaPattern = new RegExp(escComma, 'g');
 		const escPeriodPattern = new RegExp(escPeriod, 'g');
+		const escRewrittenClosePattern = new RegExp(escRewrittenClose, 'g');
 		const slashPattern = /\\\\/g;
 		const openPattern = /\\{/g;
 		const closePattern = /\\}/g;
@@ -132937,6 +133337,7 @@ function requireCommonjs$2 () {
 		        .replace(escSlashPattern, '\\')
 		        .replace(escOpenPattern, '{')
 		        .replace(escClosePattern, '}')
+		        .replace(escRewrittenClosePattern, '}')
 		        .replace(escCommaPattern, ',')
 		        .replace(escPeriodPattern, '.');
 		}
@@ -132945,6 +133346,16 @@ function requireCommonjs$2 () {
 		    for (let i = 0; i < items.length; i++) {
 		        target.push(items[i]);
 		    }
+		}
+		// The length `str` will have once unescaped, which is what `maxLength` bounds.
+		// Each sentinel stands for one character but is about 25 long, so counting it
+		// as is truncated escaped input far below the limit. A string can only hold a
+		// sentinel if escaping or the rewrite put one in; otherwise its length is
+		// taken as is, since searching it would flatten every concatenated result.
+		function unescapedLength(str, budget) {
+		    return budget.escaped || budget.rewrote ?
+		        unescapeBraces(str).length
+		        : str.length;
 		}
 		// `balanced`, run on `masked` (see `maskUnmatchedOpens`), sliced from `str`
 		// and charged for the characters it walks: up to the group's `}`, or the
@@ -133026,6 +133437,126 @@ function requireCommonjs$2 () {
 		    }
 		    return false;
 		}
+		const numericSequencePattern = /^[-+]?\d+\.\.[-+]?\d+(?:\.\.[-+]?\d+)?$/;
+		const alphaSequencePattern = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.[-+]?\d+)?$/;
+		// Inspect the body of a group that is neither a sequence nor a comma set
+		// (so `body` has balanced braces and no `,`), charged against `budget`:
+		// - `'topLevelSeq'`: `body` has a top-level `..` not directly before `}`
+		//   (including a `}` escaped by the `{a},b}` rewrite). In bash's
+		//   `brace_gobbler`, such a group closes at its own `}` and stays literal
+		//   along with anything nested in it.
+		// - `'nestedSeq'`: no top-level `..`, and `body` holds a nested valid
+		//   sequence reachable within `maxInnerDepth` (not preceded by `$` and not
+		//   inside an enclosing group whose own body has a top-level `..`).
+		// - `'none'`: neither, so the group cannot expand anything inside it.
+		function scanLiteralBody(body, maxInnerDepth, budget) {
+		    if (body.indexOf('..') === -1) {
+		        return 'none';
+		    }
+		    budget.remaining -= body.length;
+		    if (budget.remaining < 0) {
+		        // Budget exhausted; caller checks `budget.remaining < 0` before using this.
+		        return 'none';
+		    }
+		    const frames = [];
+		    let hasNested = false;
+		    for (let i = 0; i < body.length; i++) {
+		        const c = body.charCodeAt(i);
+		        if (c === 0x7b) {
+		            const top = frames[frames.length - 1];
+		            if (top) {
+		                top.hasChild = true;
+		            }
+		            frames.push({
+		                start: i,
+		                dollar: i > 0 && body.charCodeAt(i - 1) === 0x24,
+		                hasChild: false,
+		                hasSeqDots: false,
+		                hasValid: false,
+		            });
+		        }
+		        else if (c === 0x7d) {
+		            const frame = frames.pop();
+		            // `body` has balanced braces, so `frames` is non-empty here.
+		            /* c8 ignore start */
+		            if (!frame) {
+		                continue;
+		            }
+		            /* c8 ignore stop */
+		            const frameDepth = frames.length + 1;
+		            let expands = false;
+		            if (!frame.dollar) {
+		                if (frame.hasChild) {
+		                    expands = !frame.hasSeqDots && frame.hasValid;
+		                }
+		                else if (frame.hasSeqDots && frameDepth <= maxInnerDepth) {
+		                    const inner = body.slice(frame.start + 1, i);
+		                    expands =
+		                        numericSequencePattern.test(inner) ||
+		                            alphaSequencePattern.test(inner);
+		                }
+		            }
+		            if (expands) {
+		                const parent = frames[frames.length - 1];
+		                if (parent) {
+		                    parent.hasValid = true;
+		                }
+		                else {
+		                    hasNested = true;
+		                }
+		            }
+		        }
+		        else if (c === 0x2e && body.charCodeAt(i + 1) === 0x2e) {
+		            const top = frames[frames.length - 1];
+		            if (!top) {
+		                if (i + 2 < body.length &&
+		                    !body.startsWith(escRewrittenClose, i + 2)) {
+		                    return 'topLevelSeq';
+		                }
+		            }
+		            else if (body.charCodeAt(i + 2) !== 0x7d &&
+		                !body.startsWith(escRewrittenClose, i + 2)) {
+		                top.hasSeqDots = true;
+		            }
+		        }
+		    }
+		    return hasNested ? 'nestedSeq' : 'none';
+		}
+		// Bash closes a group at a later `}` when a top-level `,` or `..` (not
+		// directly before `}`) comes first (`{a}..{1..2}}`). Returns the index of that
+		// `}`, or -1 if none is found. Charged for the prefix scanned; overdrawing
+		// leaves `budget.remaining` negative so the caller keeps the rest literal.
+		function runsPast(str, budget) {
+		    const limit = Math.min(str.length, budget.remaining + 1);
+		    let depth = 0;
+		    let separated = false;
+		    for (let i = 0; i < limit; i++) {
+		        const c = str.charCodeAt(i);
+		        if (c === 0x7b) {
+		            depth++;
+		        }
+		        else if (c === 0x7d) {
+		            if (depth > 0) {
+		                depth--;
+		            }
+		            else if (separated) {
+		                budget.remaining -= i + 1;
+		                return i;
+		            }
+		        }
+		        else if (depth === 0) {
+		            if (c === 0x2c ||
+		                (c === 0x2e &&
+		                    str.charCodeAt(i + 1) === 0x2e &&
+		                    str.charCodeAt(i + 2) !== 0x7d &&
+		                    !str.startsWith(escRewrittenClose, i + 2))) {
+		                separated = true;
+		            }
+		        }
+		    }
+		    budget.remaining -= str.length;
+		    return -1;
+		}
 		/**
 		 * Basically just str.split(","), but handling cases
 		 * where we have nested braced sections, which should be
@@ -133095,7 +133626,21 @@ function requireCommonjs$2 () {
 		    if (str.slice(0, 2) === '{}') {
 		        str = '\\{\\}' + str.slice(2);
 		    }
-		    return expand_(escapeBraces(str), max, maxLength, maxDepth, 0, maxRewrites, { remaining: maxSteps }, true).map(unescapeBraces);
+		    const escaped = escapeBraces(str);
+		    const budget = {
+		        remaining: maxSteps,
+		        rewrote: false,
+		        escaped: escaped !== str,
+		    };
+		    const out = expand_(escaped, max, maxLength, maxDepth, 0, maxRewrites, budget, true);
+		    // A sentinel can only come from escaping or from the `{a},b}` rewrite (input
+		    // cannot hold one, since each has a random part), and every result is built
+		    // from the escaped string, braces, commas and sequence values, so with
+		    // neither there is nothing to unescape.
+		    if (escaped === str && !budget.rewrote) {
+		        return out;
+		    }
+		    return out.map(unescapeBraces);
 		}
 		function embrace(str) {
 		    return '{' + str + '}';
@@ -133115,7 +133660,12 @@ function requireCommonjs$2 () {
 		// accumulator - and therefore memory - flat regardless of how many brace groups
 		// are combined (CVE-2026-14257). Each result built is a step, since `max` and
 		// `maxLength` bound one combination, not how many brace groups are combined.
-		function combine(acc, pre, values, max, maxLength, dropEmpties, budget) {
+		// Once a string can hold a sentinel, its length is no longer its output length,
+		// and measuring `acc` again for every brace group would be quadratic. So from
+		// then on the output length of each result is pushed onto `lengths`, and is
+		// read back from `accLengths` when `acc` is combined in turn. A string in `acc`
+		// that has none there was built before any sentinel could be in it.
+		function combine(acc, accLengths, pre, values, max, maxLength, dropEmpties, budget, lengths = []) {
 		    const out = [];
 		    let length = 0;
 		    // Bash drops empty results at the top level, and they don't count against
@@ -133124,22 +133674,39 @@ function requireCommonjs$2 () {
 		    // without being visited. Visiting them one at a time let a set of empties
 		    // cost `acc.length * values.length` while keeping nothing.
 		    let nonEmpty;
+		    const measure = budget.escaped || budget.rewrote;
+		    const preLength = unescapedLength(pre, budget);
+		    // The output length of each value, measured the first time it is used rather
+		    // than once for every prefix it is combined with.
+		    const valueLengths = [];
+		    const nonEmptyLengths = [];
 		    outer: for (let a = 0; a < acc.length; a++) {
 		        const prefix = acc[a] + pre;
+		        const prefixLength = measure ?
+		            (accLengths[a] ?? acc[a].length) + preLength
+		            : prefix.length;
 		        let vs = values;
+		        let vLengths = valueLengths;
 		        if (dropEmpties && !prefix) {
 		            if (!nonEmpty)
 		                nonEmpty = values.filter(v => v);
 		            vs = nonEmpty;
+		            vLengths = nonEmptyLengths;
 		        }
 		        for (let v = 0; v < vs.length; v++) {
 		            if (out.length >= max)
 		                break outer;
-		            const expansion = prefix + vs[v];
-		            if (length + expansion.length > maxLength)
+		            const value = vs[v];
+		            const valueLength = measure ?
+		                (vLengths[v] ??= unescapeBraces(value).length)
+		                : value.length;
+		            const expansionLength = prefixLength + valueLength;
+		            if (length + expansionLength > maxLength)
 		                break outer;
-		            out.push(expansion);
-		            length += expansion.length;
+		            out.push(prefix + value);
+		            if (measure)
+		                lengths.push(expansionLength);
+		            length += expansionLength;
 		        }
 		    }
 		    budget.remaining -= out.length;
@@ -133230,6 +133797,7 @@ function requireCommonjs$2 () {
 		    // longer overflow the stack, and leaves a single accumulator whose size
 		    // `maxLength` bounds directly (CVE-2026-14257).
 		    let acc = [''];
+		    let accLengths = [];
 		    // Bash drops empty results, but only when the *first* top-level group is a
 		    // comma set - a sequence like `{a..\}` may legitimately yield ''. The drop
 		    // is on the final strings, so it is applied to whichever `combine` produces
@@ -133241,26 +133809,36 @@ function requireCommonjs$2 () {
 		    let firstGroup = true;
 		    // `str` with its unmatched `{` masked, once a scan has run into them
 		    let masked = str;
+		    // Each suffix check stays false for every later tail once it fails once.
+		    let noCommaSet = false;
+		    let noRunsPast = false;
+		    // Literal text joined onto the next prefix, as in `{a}{1..3}`.
+		    let pending = '';
 		    for (;;) {
 		        const m = balancedWithBudget(str, masked, budget);
 		        // No brace set left, or no step budget left to look for one: the rest of
 		        // the string is literal.
 		        if (!m) {
-		            return combine(acc, str, [''], max, maxLength, dropEmpties, budget);
+		            const tail = pending + str;
+		            return combine(acc, accLengths, tail, [''], max, maxLength, dropEmpties, budget);
 		        }
 		        if (m.unmatched) {
 		            masked = maskUnmatchedOpens(masked, budget);
 		        }
 		        // no need to expand pre, since it is guaranteed to be free of brace-sets
-		        const pre = m.pre;
+		        const pre = pending + m.pre;
 		        // This set and the rest of the string, literal: for a set that cannot
 		        // expand, and for one the step budget runs out on. Once it is overdrawn,
 		        // every set still being expanded, at every level, stays literal like this -
 		        // otherwise each level above would go on combining, and wrapping and
 		        // expanding again, results the budget was too small for.
-		        const literal = () => combine(acc, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties, budget);
-		        if (/\$$/.test(pre)) {
-		            acc = combine(acc, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length, budget);
+		        const literal = () => combine(acc, accLengths, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties, budget);
+		        // Test `m.pre`, not `pre`: `pre` carries every literal group so far.
+		        if (/\$$/.test(m.pre)) {
+		            pending = '';
+		            const lengths = [];
+		            acc = combine(acc, accLengths, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+		            accLengths = lengths;
 		            firstGroup = false;
 		            if (!m.post.length)
 		                break;
@@ -133268,26 +133846,90 @@ function requireCommonjs$2 () {
 		            masked = masked.slice(m.end + 1);
 		            continue;
 		        }
-		        const isNumericSequence = /^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(m.body);
-		        const isAlphaSequence = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(m.body);
+		        const isNumericSequence = numericSequencePattern.test(m.body);
+		        const isAlphaSequence = alphaSequencePattern.test(m.body);
 		        const isSequence = isNumericSequence || isAlphaSequence;
 		        const isOptions = m.body.indexOf(',') >= 0;
 		        if (!isSequence && !isOptions) {
-		            // {a},b}
-		            if (rewrites < maxRewrites && commaSetFollows(m.post, budget)) {
-		                rewrites++;
-		                str = m.pre + '{' + m.body + escClose + m.post;
-		                // Taking a `}` away never gives an unmatched `{` a partner, so what
-		                // is masked stays unmatched. The `{` it closed can be left without
-		                // one, and the next scan masks it.
-		                masked =
-		                    masked.slice(0, m.end) + escClose + masked.slice(m.end + 1);
-		                isTop = true;
+		            const bodyInfo = scanLiteralBody(m.body, maxDepth - depth, budget);
+		            if (budget.remaining < 0) {
+		                return literal();
+		            }
+		            // {a},b}, and a group bash would close later than this `}`. A body that
+		            // already has a top-level `..` (not directly before `}`) closes at its
+		            // own `}` in bash, so it skips both checks.
+		            if (m.post.length && bodyInfo !== 'topLevelSeq') {
+		                if (!noCommaSet && rewrites < maxRewrites) {
+		                    if (commaSetFollows(m.post, budget)) {
+		                        rewrites++;
+		                        budget.rewrote = true;
+		                        str = m.pre + '{' + m.body + escRewrittenClose + m.post;
+		                        // Taking a `}` away never gives an unmatched `{` a partner, so what
+		                        // is masked stays unmatched. The `{` it closed can be left without
+		                        // one, and the next scan masks it.
+		                        masked =
+		                            masked.slice(0, m.end) +
+		                                escRewrittenClose +
+		                                masked.slice(m.end + 1);
+		                        isTop = true;
+		                        continue;
+		                    }
+		                    if (budget.remaining < 0) {
+		                        return literal();
+		                    }
+		                    noCommaSet = true;
+		                }
+		                if (!noRunsPast) {
+		                    const past = runsPast(m.post, budget);
+		                    if (budget.remaining < 0) {
+		                        return literal();
+		                    }
+		                    if (past >= 0) {
+		                        firstGroup = false;
+		                        pending = pre + '{' + m.body + '}' + m.post.slice(0, past + 1);
+		                        str = m.post.slice(past + 1);
+		                        masked = masked.slice(m.end + 1 + past + 1);
+		                        continue;
+		                    }
+		                    noRunsPast = true;
+		                }
+		            }
+		            // The group is not a set or a sequence, but bash still expands valid
+		            // sequences nested in it and keeps its braces: {a{1..2}} ==> {a1} {a2}.
+		            // A body with a top-level `..` stays literal, as {{1..2}..3} does in
+		            // bash. Only recurse when `scanLiteralBody` found an expandable nested
+		            // sequence, so deep nests with no valid sequence aren't rescanned at
+		            // every level.
+		            if (bodyInfo === 'nestedSeq') {
+		                const inner = expand_(m.body, max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
+		                // The step budget ran out expanding the body.
+		                if (budget.remaining < 0) {
+		                    return literal();
+		                }
+		                pending = '';
+		                firstGroup = false;
+		                const lengths = [];
+		                const next = combine(acc, accLengths, pre, inner.map(embrace), max, maxLength, dropEmpties && !m.post.length, budget, lengths);
+		                // The step budget ran out combining the body's results in.
+		                if (budget.remaining < 0) {
+		                    return literal();
+		                }
+		                acc = next;
+		                accLengths = lengths;
+		                if (!m.post.length)
+		                    break;
+		                str = m.post;
+		                masked = masked.slice(m.end + 1);
 		                continue;
 		            }
-		            // Nothing here expands, so the whole remaining string is literal.
-		            return literal();
+		            // Nothing in this group expands, but the groups after it still can.
+		            firstGroup = false;
+		            pending = pre + '{' + m.body + '}';
+		            str = m.post;
+		            masked = masked.slice(m.end + 1);
+		            continue;
 		        }
+		        pending = '';
 		        if (firstGroup) {
 		            dropEmpties = isTop && !isSequence;
 		            firstGroup = false;
@@ -133315,11 +133957,13 @@ function requireCommonjs$2 () {
 		                //XXX is this necessary? Can't seem to hit it in tests.
 		                /* c8 ignore start */
 		                if (n.length === 1) {
-		                    const next = combine(acc, pre + n[0], [''], max, maxLength, dropEmpties && !m.post.length, budget);
+		                    const lengths = [];
+		                    const next = combine(acc, accLengths, pre + n[0], [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
 		                    if (budget.remaining < 0) {
 		                        return literal();
 		                    }
 		                    acc = next;
+		                    accLengths = lengths;
 		                    if (!m.post.length)
 		                        break;
 		                    str = m.post;
@@ -133351,21 +133995,23 @@ function requireCommonjs$2 () {
 		                    const v = expanded[k];
 		                    if (dropsEmpties && !v)
 		                        continue;
-		                    if (values.length >= max ||
-		                        valuesLength + v.length > maxLength) {
+		                    const vLength = unescapedLength(v, budget);
+		                    if (values.length >= max || valuesLength + vLength > maxLength) {
 		                        break outer;
 		                    }
 		                    values.push(v);
-		                    valuesLength += v.length;
+		                    valuesLength += vLength;
 		                }
 		            }
 		        }
-		        const next = combine(acc, pre, values, max, maxLength, dropEmpties && !m.post.length, budget);
+		        const lengths = [];
+		        const next = combine(acc, accLengths, pre, values, max, maxLength, dropEmpties && !m.post.length, budget, lengths);
 		        // The step budget ran out combining the set's values in.
 		        if (budget.remaining < 0) {
 		            return literal();
 		        }
 		        acc = next;
+		        accLengths = lengths;
 		        if (!m.post.length)
 		            break;
 		        str = m.post;
@@ -133390,20 +134036,28 @@ function requireNumericRange () {
 	Object.defineProperty(numericRange, "__esModule", { value: true });
 	numericRange.numericRange = void 0;
 	// One digit, or a class of digits from a to b.
-	const digit = (a, b) => a === b ?
-	    { t: 'lit', ch: String(a) }
+	const digit = (a, b) => a === b
+	    ? { t: 'lit', ch: String(a) }
 	    : { t: 'class', re: new RegExp(`^[${a}-${b}]$`) };
 	const prefix = (d, alts) => alts.map(s => [digit(d, d), ...s]);
 	// The digit strings from a to b, which have the same length.
 	const fixed = (a, b) => {
+	    // Take off the equal leading digits in one step. Then the depth of
+	    // the recursion is at most the number of digits in b without its
+	    // leading zeros, however long the padding is.
+	    let i = 0;
+	    while (i < a.length && a[i] === b[i])
+	        i++;
+	    if (i) {
+	        const head = Array.from(a.slice(0, i), d => digit(+d, +d));
+	        return fixed(a.slice(i), b.slice(i)).map(s => [...head, ...s]);
+	    }
 	    if (!a)
 	        return [[]];
 	    let lo = +a[0];
 	    let hi = +b[0];
 	    const ra = a.slice(1);
 	    const rb = b.slice(1);
-	    if (lo === hi)
-	        return prefix(lo, fixed(ra, rb));
 	    const zeros = '0'.repeat(ra.length);
 	    const nines = '9'.repeat(ra.length);
 	    const out = [];
@@ -133511,11 +134165,10 @@ function requireParseClass () {
 	        return [...n].length === 1 ? n : c;
 	    };
 	    const pos = position;
-	    /* c8 ignore start */
+	    // ubq: not measured: the only caller calls it at a `[`
 	    if (glob.charAt(pos) !== '[') {
 	        throw new Error('not in a brace expression');
 	    }
-	    /* c8 ignore stop */
 	    const ranges = [];
 	    const negs = [];
 	    let i = pos + 1;
@@ -133606,8 +134259,10 @@ function requireParseClass () {
 	    const sranges = '[' + (negate ? '^' : '') + ranges.join('') + ']';
 	    const snegs = '[' + (negate ? '' : '^') + negs.join('') + ']';
 	    const comb = '^' +
-	        (ranges.length && negs.length ? '(' + sranges + '|' + snegs + ')'
-	            : ranges.length ? sranges
+	        (ranges.length && negs.length
+	            ? '(' + sranges + '|' + snegs + ')'
+	            : ranges.length
+	                ? sranges
 	                : snegs);
 	    return [new RegExp(comb, nocase ? 'iu' : 'u'), endPos - pos];
 	};
@@ -133698,10 +134353,14 @@ function requireCommonjs$1 () {
 	            i += 2;
 	            continue;
 	        }
-	        toks.push(!noext && c === '|' ? { t: 'bar' }
-	            : !noext && c === ')' ? { t: 'close' }
-	                : c === '*' ? { t: 'star' }
-	                    : c === '?' ? { t: 'any' }
+	        toks.push(!noext && c === '|'
+	            ? { t: 'bar' }
+	            : !noext && c === ')'
+	                ? { t: 'close' }
+	                : c === '*'
+	                    ? { t: 'star' }
+	                    : c === '?'
+	                        ? { t: 'any' }
 	                        : lit(c));
 	        i += c.length;
 	    }
@@ -133769,8 +134428,8 @@ function requireCommonjs$1 () {
 	            continue;
 	        }
 	        flush();
-	        out.push(it.t === 'ext' ?
-	            { ...it, alts: it.alts.map(a => normalize(a, form)) }
+	        out.push(it.t === 'ext'
+	            ? { ...it, alts: it.alts.map(a => normalize(a, form)) }
 	            : it);
 	    }
 	    flush();
@@ -133868,8 +134527,23 @@ function requireCommonjs$1 () {
 	        return !this.threads.length && !this.match && !this.runs.length;
 	    }
 	}
+	// The steps of the simulation in one test() call, and the most that
+	// it may take. Nested negations can make the number of distinct runs
+	// grow very fast, so without a limit, a short pattern could take
+	// minutes and GBs for one short string. Normal patterns take about 1
+	// step for each char and node.
+	let work = 0;
+	let maxWork = 0;
+	const WORK_PER_CHAR_NODE = 16;
+	const MAX_WORK = 1 << 22;
+	const tick = (n = 1) => {
+	    if ((work += n) > maxWork) {
+	        throw new RangeError('pattern is too complex to match');
+	    }
+	};
 	// true if the two states hold the same threads
 	const sameState = (a, b) => {
+	    tick();
 	    if (a.ids.length !== b.ids.length)
 	        return false;
 	    if (a.runs.length !== b.runs.length)
@@ -133899,6 +134573,7 @@ function requireCommonjs$1 () {
 	    }
 	    // sort the ids of a state, once it has all of its threads
 	    done(state) {
+	        tick(state.threads.length + 1);
 	        state.ids = state.threads.map(n => n.id).sort((a, b) => a - b);
 	        if (state.match)
 	            state.ids.unshift(MATCH.id);
@@ -133928,6 +134603,7 @@ function requireCommonjs$1 () {
 	        return top && (this.dots || (this.dotStart && i === 0));
 	    }
 	    add(state, node, i, top) {
+	        tick();
 	        switch (node.t) {
 	            case 'split':
 	                if (!this.#visit(state, node))
@@ -134008,6 +134684,9 @@ function requireCommonjs$1 () {
 	// A canonical key for the threads in a state. States with the same
 	// key hold the same threads, so they match the same strings.
 	const stateKey = (state) => {
+	    // runs can share a nested state, so the key can be much longer than
+	    // the steps that made the state
+	    tick(state.ids.length + 1);
 	    const ids = state.ids.join();
 	    if (!state.runs.length)
 	        return ids;
@@ -134086,8 +134765,8 @@ function requireCommonjs$1 () {
 	        if (found)
 	            return found;
 	        // the dotfile start is not in the cache, so it is never shared
-	        const n = d === this.#dotStart ?
-	            this.#intern(this.#dotSim.step(d.state, c, 0, true))
+	        const n = d === this.#dotStart
+	            ? this.#intern(this.#dotSim.step(d.state, c, 0, true))
 	            : this.#intern(this.#sim.step(d.state, c, 1, true));
 	        if (code < 128) {
 	            if (!d.ascii) {
@@ -134118,6 +134797,11 @@ function requireCommonjs$1 () {
 	// and let it match one more char. This takes at most
 	// nodes.length * chars.length steps.
 	const testLinear = (nodes, chars, start, end) => {
+	    // After the last star, each node matches one char at the end, so
+	    // there is only one place to try them.
+	    let lastStar = nodes.length - 1;
+	    while (lastStar >= 0 && nodes[lastStar].t !== 'star')
+	        lastStar--;
 	    let ni = 0;
 	    let ci = start;
 	    let starNi = -1;
@@ -134125,6 +134809,14 @@ function requireCommonjs$1 () {
 	    while (ci < end) {
 	        const n = nodes[ni];
 	        if (n?.t === 'star') {
+	            if (ni === lastStar) {
+	                const at = end - (nodes.length - ++ni);
+	                if (at < ci)
+	                    return false;
+	                ci = at;
+	                starNi = -1;
+	                continue;
+	            }
 	            starNi = ni++;
 	            starCi = ci;
 	            continue;
@@ -134172,10 +134864,13 @@ function requireCommonjs$1 () {
 	    const max = Math.max(...alts.map(a => a[1]));
 	    // a loop of alternatives that only match the empty string is empty
 	    const loop = max === 0 ? 0 : Infinity;
-	    return (it.type === '@' ? [min, max]
-	        : it.type === '?' ? [0, max]
-	            : it.type === '*' ? [0, loop]
-	                : [min, loop]);
+	    return it.type === '@'
+	        ? [min, max]
+	        : it.type === '?'
+	            ? [0, max]
+	            : it.type === '*'
+	                ? [0, loop]
+	                : [min, loop];
 	};
 	// true if the chars from `start` match the literals
 	const hasAffix = (lits, chars, start) => {
@@ -134255,8 +134950,10 @@ function requireCommonjs$1 () {
 	            this.#literalFold = nocase;
 	        }
 	        else {
-	            const lit = (it) => it.t !== 'lit' ? undefined
-	                : nocase ? { ch: it.ch, re: foldRe(it.ch) }
+	            const lit = (it) => it.t !== 'lit'
+	                ? undefined
+	                : nocase
+	                    ? { ch: it.ch, re: foldRe(it.ch) }
 	                    : { ch: it.ch };
 	            for (const it of items) {
 	                const l = lit(it);
@@ -134311,8 +135008,8 @@ function requireCommonjs$1 () {
 	    // If it is not given, it is only found if a step needs it.
 	    #test(s, chars) {
 	        if (this.#literal !== undefined) {
-	            return this.#literalFold ?
-	                (this.#literalRe ??= newFoldRe(this.#literal)).test(s)
+	            return this.#literalFold
+	                ? (this.#literalRe ??= newFoldRe(this.#literal)).test(s)
 	                : s === this.#literal;
 	        }
 	        // the length check means that the prefix and suffix do not
@@ -134366,6 +135063,8 @@ function requireCommonjs$1 () {
 	            return testLinear(this.#linear, chars, prefix, end);
 	        }
 	        chars ??= codePoints(s);
+	        work = 0;
+	        maxWork = Math.min(WORK_PER_CHAR_NODE * (chars.length + 1) * this.#size, MAX_WORK);
 	        if (s === '.' || s === '..') {
 	            this.#marks ??= marks(this.#size);
 	            const sim = (this.#dotsSim ??= new Sim(true, false, this.#marks));
@@ -134455,10 +135154,12 @@ function require_escape () {
 	    // because [!]] is a valid glob class meaning not ']'.
 	    // However, at the start of the pattern, '!' negates the pattern and
 	    // '#' makes it a comment, so the first character is handled below.
-	    const e = magicalBraces ?
-	        windowsPathsNoEscape ? s.replace(/[?*()[\]{}]/g, '[$&]')
+	    const e = magicalBraces
+	        ? windowsPathsNoEscape
+	            ? s.replace(/[?*()[\]{}]/g, '[$&]')
 	            : s.replace(/[?*()[\]\\{}]/g, '\\$&')
-	        : windowsPathsNoEscape ? s.replace(/[?*()[\]]/g, '[$&]')
+	        : windowsPathsNoEscape
+	            ? s.replace(/[?*()[\]]/g, '[$&]')
 	            : s.replace(/[?*()[\]\\]/g, '\\$&');
 	    const c = e.charAt(0);
 	    if (c === '#') {
@@ -134512,17 +135213,20 @@ function require_unescape () {
 		    if (windowsPathsNoEscape && s.startsWith('@(!)')) {
 		        return ('!' + (0, exports.unescape)(s.slice(4), { windowsPathsNoEscape, magicalBraces }));
 		    }
+		    // Skip backslash escapes while finding bracket escapes, without
+		    // consuming the character before a bracket (which may close the
+		    // previous escape).
 		    if (magicalBraces) {
-		        return windowsPathsNoEscape ?
-		            s.replace(/\[([^/\\])\]/g, '$1')
+		        return windowsPathsNoEscape
+		            ? s.replace(/\[([^/\\])\]/g, '$1')
 		            : s
-		                .replace(/((?!\\).|^)\[([^/\\])\]/g, '$1$2')
+		                .replace(/\\.|\[([^/\\])\]/g, (match, value) => value ?? match)
 		                .replace(/\\([^/])/g, '$1');
 		    }
-		    return windowsPathsNoEscape ?
-		        s.replace(/\[([^/\\{}])\]/g, '$1')
+		    return windowsPathsNoEscape
+		        ? s.replace(/\[([^/\\{}])\]/g, '$1')
 		        : s
-		            .replace(/((?!\\).|^)\[([^/\\{}])\]/g, '$1$2')
+		            .replace(/\\.|\[([^/\\{}])\]/g, (match, value) => value ?? match)
 		            .replace(/\\([^/{}])/g, '$1');
 		};
 		exports.unescape = unescape;
@@ -134546,6 +135250,9 @@ function requireCommonjs () {
 		const unescape_js_1 = require_unescape();
 		const DEFAULT_BRACE_EXPAND_MAX = 100_000;
 		const DEFAULT_GLOB_STAR_RECURSION_MAX = 200;
+		// A limit option must be a finite number. Any other value, such as
+		// null, NaN or Infinity, is the same as undefined.
+		const limit = (v) => Number.isFinite(v) ? v : undefined;
 		// avoid the annoying deprecation flag lol
 		const AWE_KEY = ('allowWindow' + 'sEscape');
 		const minimatch = (p, pattern, options) => {
@@ -134572,21 +135279,28 @@ function requireCommonjs () {
 		const cacheMax = 256;
 		const cacheMaxWeight = 1 << 15;
 		const cacheMaxEntryWeight = 1 << 12;
-		// About the memory that a compiled object keeps: the pattern and the
-		// expanded patterns, of which each row in set is made.
+		// About the memory that a compiled object keeps: the pattern, and the
+		// expanded patterns or the rows of which set is made. Each row is about
+		// the size of the pattern it came from, but with optimizationLevel 2
+		// there can be many more rows than patterns.
 		const cacheWeight = (mm) => {
-		    let w = mm.pattern.length;
-		    for (const s of mm.globSet) {
-		        w += s.length + 1;
-		        if (w > cacheMaxEntryWeight)
-		            break;
+		    let s = 0;
+		    for (const g of mm.globSet) {
+		        s += g.length + 1;
+		        if (s > cacheMaxEntryWeight)
+		            return s;
 		    }
-		    return w;
+		    let r = 0;
+		    for (const parts of mm.globParts) {
+		        for (const p of parts)
+		            r += p.length + 1;
+		        if (r > cacheMaxEntryWeight)
+		            return r;
+		    }
+		    return mm.pattern.length + Math.max(s, r);
 		};
 		// 0, 1 or 2 for undefined, falsy or truthy.
-		const tri = (v) => v === undefined ? 0
-		    : v ? 2
-		        : 1;
+		const tri = (v) => (v === undefined ? 0 : v ? 2 : 1);
 		// The weight of each boolean option's base-3 digit in the key. The
 		// weights below 24 are for optimizationLevel (1), platform (3) and
 		// windowsPathsNoEscape (12). tsc fails here if a boolean option is
@@ -134608,6 +135322,16 @@ function requireCommonjs () {
 		    preserveMultipleSlashes: 0,
 		    windowsNoMagicRoot: 0,
 		}).map((k, i) => [k, 24 * 3 ** i]));
+		// JSON.stringify() only reads own keys, so the key is made from the
+		// copy that Minimatch gets, which has the inherited keys as its own.
+		// It writes NaN and Infinity as null, so those get a string with a
+		// prefix. Each string gets a prefix too, so that it is not equal to
+		// one of those.
+		const jsonKey = (o) => JSON.stringify(copyOptions(o), (_, v) => typeof v === 'string'
+		    ? 's' + v
+		    : typeof v === 'number' && !Number.isFinite(v)
+		        ? 'n' + v
+		        : v);
 		// The cache key for a set of options. It is a number, unless an
 		// option is set to a value that the number can not show, such as
 		// normalize or an uncommon platform. Then it is a JSON string.
@@ -134643,7 +135367,7 @@ function requireCommonjs () {
 		                else if (p === 'linux')
 		                    n += 9;
 		                else
-		                    return JSON.stringify(o);
+		                    return jsonKey(o);
 		                break;
 		            }
 		            case 'optimizationLevel':
@@ -134651,24 +135375,24 @@ function requireCommonjs () {
 		                // >= 1, or else 0. The default level 1 adds 0.
 		                if (v === undefined)
 		                    break;
-		                n +=
-		                    v >= 2 ? 1
-		                        : v >= 1 ? 0
-		                            : 2;
+		                n += v >= 2 ? 1 : v >= 1 ? 0 : 2;
 		                break;
+		            // the same test as Minimatch: only a finite number is a limit
 		            case 'braceExpandMax':
-		                if (v !== undefined && v !== DEFAULT_BRACE_EXPAND_MAX) {
-		                    return JSON.stringify(o);
+		                if ((limit(v) ?? DEFAULT_BRACE_EXPAND_MAX) !==
+		                    DEFAULT_BRACE_EXPAND_MAX) {
+		                    return jsonKey(o);
 		                }
 		                break;
 		            case 'maxGlobstarRecursion':
-		                if (v !== undefined && v !== DEFAULT_GLOB_STAR_RECURSION_MAX) {
-		                    return JSON.stringify(o);
+		                if ((limit(v) ?? DEFAULT_GLOB_STAR_RECURSION_MAX) !==
+		                    DEFAULT_GLOB_STAR_RECURSION_MAX) {
+		                    return jsonKey(o);
 		                }
 		                break;
 		            case 'normalize':
 		                if (v !== undefined)
-		                    return JSON.stringify(o);
+		                    return jsonKey(o);
 		                break;
 		            default:
 		                // unknown keys have no weight
@@ -134719,10 +135443,10 @@ function requireCommonjs () {
 		    cacheTotalWeight += weight;
 		    return mm;
 		};
-		const defaultPlatform = (typeof process === 'object' && process ?
-		    process.env?.__MINIMATCH_TESTING_PLATFORM__ || process.platform
-		    // ubq: not measured: tests always run where process exists
-		    : 'posix');
+		const defaultPlatform = (typeof process === 'object' && process
+		    ? process.env?.__MINIMATCH_TESTING_PLATFORM__ || process.platform
+		    : // ubq: not measured: tests always run where process exists
+		        'posix');
 		const path = {
 		    win32: { sep: '\\' },
 		    posix: { sep: '/' },
@@ -134796,7 +135520,7 @@ function requireCommonjs () {
 		    if (options.windowsPathsNoEscape || options[AWE_KEY] === false) {
 		        p = p.replace(/\[([{}])\]/g, '[\\$1]');
 		    }
-		    return (0, brace_expansion_1.expand)(p, { max: options.braceExpandMax });
+		    return (0, brace_expansion_1.expand)(p, { max: limit(options.braceExpandMax) });
 		};
 		exports.braceExpand = braceExpand;
 		exports.minimatch.braceExpand = exports.braceExpand;
@@ -134940,11 +135664,12 @@ function requireCommonjs () {
 		// True if the portion pattern has the same meaning as an alternative
 		// inside `@(...)`. It must not have a `|` or `)` that is not in a
 		// closed extglob (those are literal at the top level), an extglob
-		// that is not closed (the `)` of the `@(...)` would close it), or a
-		// trailing `\` (it would escape the next `|`). A pattern that is
-		// only an empty extglob, such as `?()`, is literal on its own, but
-		// not in `@(...)`. Posix classes such as `[:alpha:]` can hide a `]`
-		// from classEnd, so patterns with them are not merged.
+		// that is not closed (the `)` of the `@(...)` would close it), a
+		// trailing `\` (it would escape the next `|`), or a `[` that is not
+		// closed (a `]` in a later alternative could close it). A pattern
+		// that is only an empty extglob, such as `?()`, is literal on its
+		// own, but not in `@(...)`. Posix classes such as `[:alpha:]` can
+		// hide a `]` from classEnd, so patterns with them are not merged.
 		const extSafe = (pattern) => {
 		    if (/^[?*+@]\(\)$/.test(pattern) || pattern.includes('[:'))
 		        return false;
@@ -134957,8 +135682,10 @@ function requireCommonjs () {
 		        }
 		        else if (c === '[') {
 		            const close = classEnd(pattern, i);
-		            if (close !== -1)
-		                i = close;
+		            // A `]` in a later alternative could close this class.
+		            if (close === -1)
+		                return false;
+		            i = close;
 		        }
 		        else if ('+@!?*'.includes(c) && pattern.charAt(i + 1) === '(') {
 		            depth++;
@@ -134990,8 +135717,10 @@ function requireCommonjs () {
 		// Where the last portion of a row matches in a path: the start of the
 		// last portion of the path, or of the one before a trailing `/`. -1 if
 		// it matches neither.
-		const endIndex = (p, last, lastStart, prev, prevStart) => portionMatch(p, last) ? lastStart
-		    : prev !== undefined && portionMatch(p, prev) ? prevStart
+		const endIndex = (p, last, lastStart, prev, prevStart) => portionMatch(p, last)
+		    ? lastStart
+		    : prev !== undefined && portionMatch(p, prev)
+		        ? prevStart
 		        : -1;
 		const isDots = (p) => p === '.' || p === '..';
 		// a Windows drive letter portion, like `c:`
@@ -135004,19 +135733,17 @@ function requireCommonjs () {
 		const uncHost = (p) => {
 		    if (p[0] !== '' || p[1] !== '')
 		        return -1;
-		    const h = p[2] !== '?' ? 2
-		        : isLongUNC(p[3]) ? 4
-		            : -1;
+		    const h = p[2] !== '?' ? 2 : isLongUNC(p[3]) ? 4 : -1;
 		    const host = p[h];
 		    const share = p[h + 1];
-		    return (h !== -1 &&
+		    return h !== -1 &&
 		        host !== undefined &&
 		        host !== '' &&
 		        host !== exports.GLOBSTAR &&
 		        share !== undefined &&
 		        share !== '' &&
-		        share !== exports.GLOBSTAR) ?
-		        h
+		        share !== exports.GLOBSTAR
+		        ? h
 		        : -1;
 		};
 		// true if ** can walk the path portion: not `.` or `..`, and not a
@@ -135045,22 +135772,18 @@ function requireCommonjs () {
 		    }
 		    return false;
 		};
-		const isSep = (c, sep) => sep === '/' ? c === 47
-		    : sep === '\\' ? c === 92
-		        : c === 47 || c === 92;
+		const isSep = (c, sep) => sep === '/' ? c === 47 : sep === '\\' ? c === 92 : c === 47 || c === 92;
 		// the index of the first separator at or after `from`, or -1
 		const nextSep = (f, from, sep) => {
 		    if (sep !== 'both')
 		        return f.indexOf(sep, from);
 		    const s = f.indexOf('/', from);
 		    const b = f.indexOf('\\', from);
-		    return (s === -1 ? b
-		        : b === -1 ? s
-		            : Math.min(s, b));
+		    return s === -1 ? b : b === -1 ? s : Math.min(s, b);
 		};
 		// the index of the last separator at or before `from`, or -1
-		const lastSep = (f, from, sep) => sep !== 'both' ?
-		    f.lastIndexOf(sep, from)
+		const lastSep = (f, from, sep) => sep !== 'both'
+		    ? f.lastIndexOf(sep, from)
 		    : Math.max(f.lastIndexOf('/', from), f.lastIndexOf('\\', from));
 		// What parse() returns in place of a Matcher while make() builds and
 		// merges the rows. Most of the Matchers in rows that are merged would
@@ -135112,7 +135835,8 @@ function requireCommonjs () {
 		        options = options || {};
 		        this.options = options;
 		        this.maxGlobstarRecursion =
-		            options.maxGlobstarRecursion ?? DEFAULT_GLOB_STAR_RECURSION_MAX;
+		            limit(options.maxGlobstarRecursion) ??
+		                DEFAULT_GLOB_STAR_RECURSION_MAX;
 		        this.pattern = pattern;
 		        this.platform = options.platform || defaultPlatform;
 		        this.isWindows = this.platform === 'win32';
@@ -135129,8 +135853,8 @@ function requireCommonjs () {
 		        this.partial = !!options.partial;
 		        this.nocase = !!this.options.nocase;
 		        this.windowsNoMagicRoot =
-		            options.windowsNoMagicRoot !== undefined ?
-		                options.windowsNoMagicRoot
+		            options.windowsNoMagicRoot !== undefined
+		                ? options.windowsNoMagicRoot
 		                : !!(this.isWindows && this.nocase);
 		        this.globSet = [];
 		        this.globParts = [];
@@ -135518,8 +136242,10 @@ function requireCommonjs () {
 		    // level 2, this is only known if none of them are `.` or `..`, so
 		    // that the path does not change when it is resolved.
 		    #canMatch(f) {
-		        const sep = !this.isWindows || !f.includes('\\') ? '/'
-		            : f.includes('/') ? 'both'
+		        const sep = !this.isWindows || !f.includes('\\')
+		            ? '/'
+		            : f.includes('/')
+		                ? 'both'
 		                : '\\';
 		        // the portions that f.split(/\/+/) would end with, and where they
 		        // start in f, found when a row needs them. `ends` is 0 until they
@@ -135653,8 +136379,8 @@ function requireCommonjs () {
 		            let next = e + 1;
 		            while (next < f.length && isSep(f.charCodeAt(next), sep))
 		                next++;
-		            const hit = typeof x === 'string' ?
-		                e - s === x.length && f.startsWith(x, s)
+		            const hit = typeof x === 'string'
+		                ? e - s === x.length && f.startsWith(x, s)
 		                : e > s && x.testUnchecked(f.slice(s, e));
 		            if (hit && !dotPortion(f, next, f.length, dot, sep))
 		                return 'yes';
@@ -135668,11 +136394,11 @@ function requireCommonjs () {
 		    // settings
 		    #cachedSplit(f) {
 		        const last = lastSplit;
-		        return (last?.f === f &&
+		        return last?.f === f &&
 		            last.isWindows === this.isWindows &&
 		            last.preserveMultipleSlashes === this.preserveMultipleSlashes &&
-		            last.normalize === this.#form) ?
-		            last
+		            last.normalize === this.#form
+		            ? last
 		            : undefined;
 		    }
 		    // split a path for match(), and keep the parts for the next call
@@ -135759,7 +136485,7 @@ function requireCommonjs () {
 		        // whole pattern. Throw if either gets too large. A partial split
 		        // would match some paths and not others, depending on which rows
 		        // the pass reached first.
-		        const { braceExpandMax = DEFAULT_BRACE_EXPAND_MAX } = this.options;
+		        const braceExpandMax = limit(this.options.braceExpandMax) ?? DEFAULT_BRACE_EXPAND_MAX;
 		        let splitCells = 0;
 		        const maxSplitCells = 1_000_000;
 		        let didSomething = false;
@@ -135959,12 +136685,8 @@ function requireCommonjs () {
 		                pattern[2] === '?' &&
 		                typeof pattern[3] === 'string' &&
 		                /^[a-z]:$/i.test(pattern[3]);
-		            const fdi = fileUNC ? 3
-		                : fileDrive ? 0
-		                    : undefined;
-		            const pdi = patternUNC ? 3
-		                : patternDrive ? 0
-		                    : undefined;
+		            const fdi = fileUNC ? 3 : fileDrive ? 0 : undefined;
+		            const pdi = patternUNC ? 3 : patternDrive ? 0 : undefined;
 		            if (typeof fdi === 'number' && typeof pdi === 'number') {
 		                const [fd, pd] = [
 		                    file[fdi],
@@ -136048,7 +136770,7 @@ function requireCommonjs () {
 		        // now we know that there's one or more body sections, which can
 		        // be matched anywhere from the 0 index (because the head was pruned)
 		        // through to the length-fileTailMatch index.
-		        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Set());
+		        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Array(segments.length).fill(-1));
 		    }
 		    // Split the pattern into head, tail, and middle of ** delimited
 		    // parts. The tail has to be at the end, and the others just have to
@@ -136101,10 +136823,13 @@ function requireCommonjs () {
 		    bodySegments, 
 		    // the end of the file portions that the body can match
 		    fileLength, fileIndex, bodyIndex, partial, globStarDepth, sawTail, 
-		    // the places that a walk has already tried, as
-		    // bodyIndex * (file.length + 1) + fileIndex. A walk from a place
-		    // does the same no matter how it got there, and it only comes back
-		    // if it found no match, so a walk that gets to one stops.
+		    // for each body segment, the last file index that a walk has
+		    // already tried it at, or -1. A walk from a place does the same no
+		    // matter how it got there, and it only comes back if it found no
+		    // match, so a walk that gets to one stops. The walks of a segment
+		    // only go forward: each walk of the one before it tries it at
+		    // later places, and starts after the places that walk tried. So
+		    // the places it was tried at are the ones up to this index.
 		    tried) {
 		        // take the first body segment, and walk from fileIndex to its "after"
 		        // value at the end
@@ -136143,10 +136868,9 @@ function requireCommonjs () {
 		        // with partial, the path can end before the body does
 		        const after = partial ? fileLength : fileLength - need;
 		        while (fileIndex <= after) {
-		            const key = bodyIndex * (file.length + 1) + fileIndex;
-		            if (tried.has(key))
+		            if (fileIndex <= tried[bodyIndex])
 		                return false;
-		            tried.add(key);
+		            tried[bodyIndex] = fileIndex;
 		            const m = this.#matchOne(file, body, partial, fileIndex, 0, fileIndex + body.length);
 		            // if limit exceeded, no match. intentional false negative,
 		            // acceptable break in correctness for security.
@@ -136283,8 +137007,8 @@ function requireCommonjs () {
 		            return '';
 		        const { nocase, nocaseMagicOnly, noext = false, dot, normalize, } = options;
 		        const rangeMark = this.#rangeMark;
-		        const lit = rangeMark && pattern.includes(rangeMark) ?
-		            undefined
+		        const lit = rangeMark && pattern.includes(rangeMark)
+		            ? undefined
 		            : literal(pattern, noext);
 		        // in nocase mode, a literal with cased chars still needs a
 		        // Matcher, unless nocaseMagicOnly is set.
@@ -136362,8 +137086,8 @@ function requireCommonjs () {
 		        const ff = split.parts;
 		        // the parts after level 2 resolves them, kept for the next pattern
 		        // that tests the same path
-		        const resolved = this.#level2 ?
-		            (split.resolved ??= this.#levelTwoFileOptimize(ff))
+		        const resolved = this.#level2
+		            ? (split.resolved ??= this.#levelTwoFileOptimize(ff))
 		            : ff;
 		        // just ONE of the pattern sets in this.set needs to match
 		        // in order for it to be valid.  If negating, then just one
@@ -136381,11 +137105,12 @@ function requireCommonjs () {
 		            const pattern = set[r];
 		            const shape = partial ? undefined : this.#shapes[r];
 		            // level 2 does not change a path of one portion
-		            const hit = shape === 'base' ?
-		                portionMatch(pattern[0], filename)
-		                : shape ? this.#matchShape(resolved, pattern, shape)
-		                    : options.matchBase && pattern.length === 1 ?
-		                        this.#matchRow([filename], [filename], pattern, partial)
+		            const hit = shape === 'base'
+		                ? portionMatch(pattern[0], filename)
+		                : shape
+		                    ? this.#matchShape(resolved, pattern, shape)
+		                    : options.matchBase && pattern.length === 1
+		                        ? this.#matchRow([filename], [filename], pattern, partial)
 		                        : this.#matchRow(ff, resolved, pattern, partial);
 		            if (hit) {
 		                if (options.flipNegate) {
@@ -136748,7 +137473,7 @@ function requireRoot () {
 	const util_1 = __importDefault(require$$0__default);
 	const base_1 = requireBase();
 	const error_1 = requireError$3();
-	const key_1 = requireKey$1();
+	const key_1 = requireKey$2();
 	const role_1 = requireRole();
 	const utils_1 = requireUtils();
 	/**
@@ -137007,7 +137732,7 @@ function requireDelegations () {
 	delegations.Delegations = void 0;
 	const util_1 = __importDefault(require$$0__default);
 	const error_1 = requireError$3();
-	const key_1 = requireKey$1();
+	const key_1 = requireKey$2();
 	const role_1 = requireRole();
 	const utils_1 = requireUtils();
 	/**
@@ -137480,7 +138205,7 @@ function requireDist$4 () {
 		var file_1 = requireFile();
 		Object.defineProperty(exports, "MetaFile", { enumerable: true, get: function () { return file_1.MetaFile; } });
 		Object.defineProperty(exports, "TargetFile", { enumerable: true, get: function () { return file_1.TargetFile; } });
-		var key_1 = requireKey$1();
+		var key_1 = requireKey$2();
 		Object.defineProperty(exports, "Key", { enumerable: true, get: function () { return key_1.Key; } });
 		var metadata_1 = requireMetadata();
 		Object.defineProperty(exports, "Metadata", { enumerable: true, get: function () { return metadata_1.Metadata; } });
@@ -139173,6 +139898,7 @@ function requireTrust () {
 		function createCertAuthority(ca) {
 		    /* istanbul ignore next */
 		    return {
+		        uri: ca.uri,
 		        certChain: ca.certChain.certificates.map((cert) => {
 		            return core_1.X509Certificate.parse(Buffer.from(cert.rawBytes));
 		        }),
@@ -139207,7 +139933,7 @@ function requireTrust () {
 
 var verifier = {};
 
-var key = {};
+var key$1 = {};
 
 var certificate = {};
 
@@ -139218,10 +139944,58 @@ function requireCertificate () {
 	hasRequiredCertificate = 1;
 	Object.defineProperty(certificate, "__esModule", { value: true });
 	certificate.CertificateChainVerifier = void 0;
+	certificate.verifySigningCertificateProfile = verifySigningCertificateProfile;
 	certificate.verifyCertificateChain = verifyCertificateChain;
+	/*
+	Copyright 2023 The Sigstore Authors.
+
+	Licensed under the Apache License, Version 2.0 (the "License");
+	you may not use this file except in compliance with the License.
+	You may obtain a copy of the License at
+
+	    http://www.apache.org/licenses/LICENSE-2.0
+
+	Unless required by applicable law or agreed to in writing, software
+	distributed under the License is distributed on an "AS IS" BASIS,
+	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+	See the License for the specific language governing permissions and
+	limitations under the License.
+	*/
+	const core_1 = requireDist$7();
 	const error_1 = requireError();
 	const trust_1 = requireTrust();
-	function verifyCertificateChain(timestamp, leaf, certificateAuthorities) {
+	const EXTENSION_OID_EXTENDED_KEY_USAGE = '2.5.29.37';
+	const EKU_OID_CODE_SIGNING = '1.3.6.1.5.5.7.3.3';
+	// Extensions which are understood by this verifier. Any critical extension
+	// not in this list causes the certificate to be rejected (RFC 5280 4.2).
+	const SUPPORTED_CRITICAL_EXTENSIONS = new Set([
+	    '2.5.29.14', // Subject Key Identifier
+	    '2.5.29.15', // Key Usage
+	    '2.5.29.17', // Subject Alternative Name
+	    '2.5.29.19', // Basic Constraints
+	    EXTENSION_OID_EXTENDED_KEY_USAGE,
+	    core_1.EXTENSION_OID_SCT,
+	]);
+	// Verifies that the leaf certificate conforms to the Sigstore signing
+	// certificate profile: KeyUsage must include digitalSignature and
+	// ExtendedKeyUsage must include id-kp-codeSigning.
+	function verifySigningCertificateProfile(leaf) {
+	    if (!leaf.extKeyUsage?.digitalSignature) {
+	        throw new error_1.VerificationError({
+	            code: 'CERTIFICATE_ERROR',
+	            message: 'signing certificate is missing digitalSignature key usage',
+	        });
+	    }
+	    const eku = leaf.extension(EXTENSION_OID_EXTENDED_KEY_USAGE);
+	    const ekuOIDs = (eku?.valueObj.subs[0]?.subs || []).map((sub) => sub.toOID());
+	    if (!ekuOIDs.includes(EKU_OID_CODE_SIGNING)) {
+	        throw new error_1.VerificationError({
+	            code: 'CERTIFICATE_ERROR',
+	            message: 'signing certificate is missing codeSigning extended key usage',
+	        });
+	    }
+	}
+	function verifyCertificateChain(timestamp, leaf, certificateAuthorities, purpose) {
 	    // Filter list of trusted CAs to those which are valid for the given
 	    // timestamp
 	    const cas = (0, trust_1.filterCertAuthorities)(certificateAuthorities, timestamp);
@@ -139233,6 +140007,7 @@ function requireCertificate () {
 	                trustedCerts: ca.certChain,
 	                untrustedCert: leaf,
 	                timestamp,
+	                purpose,
 	            });
 	            return verifier.verify();
 	        }
@@ -139253,6 +140028,7 @@ function requireCertificate () {
 	    trustedCerts;
 	    localCerts;
 	    timestamp;
+	    purpose;
 	    constructor(opts) {
 	        this.untrustedCert = opts.untrustedCert;
 	        this.trustedCerts = opts.trustedCerts;
@@ -139261,6 +140037,7 @@ function requireCertificate () {
 	            opts.untrustedCert,
 	        ]);
 	        this.timestamp = opts.timestamp;
+	        this.purpose = opts.purpose;
 	    }
 	    verify() {
 	        // Construct certificate path from leaf to root
@@ -139376,6 +140153,98 @@ function requireCertificate () {
 	            throw new error_1.VerificationError({
 	                code: 'CERTIFICATE_ERROR',
 	                message: 'certificate chain must contain at least one certificate',
+	            });
+	        }
+	        const requiredEKU = this.purpose === 'timestamping'
+	            ? '1.3.6.1.5.5.7.3.8'
+	            : this.purpose === 'code-signing'
+	                ? EKU_OID_CODE_SIGNING
+	                : undefined;
+	        for (const [index, cert] of path.entries()) {
+	            const seen = new Set();
+	            for (const extension of cert.extensions) {
+	                if ((extension.subs.length !== 2 && extension.subs.length !== 3) ||
+	                    !extension.subs[extension.subs.length - 1].tag.isOctetString()) {
+	                    throw new error_1.VerificationError({
+	                        code: 'CERTIFICATE_ERROR',
+	                        message: 'invalid certificate extension',
+	                    });
+	                }
+	                const oid = extension.subs[0].toOID();
+	                if (seen.has(oid)) {
+	                    throw new error_1.VerificationError({
+	                        code: 'CERTIFICATE_ERROR',
+	                        message: `duplicate certificate extension: ${oid}`,
+	                    });
+	                }
+	                seen.add(oid);
+	                const critical = extension.subs.length === 3 && extension.subs[1].toBoolean();
+	                if (critical && !SUPPORTED_CRITICAL_EXTENSIONS.has(oid)) {
+	                    throw new error_1.VerificationError({
+	                        code: 'CERTIFICATE_ERROR',
+	                        message: `unsupported critical certificate extension: ${oid}`,
+	                    });
+	                }
+	            }
+	            const eku = cert.extension(EXTENSION_OID_EXTENDED_KEY_USAGE);
+	            if (eku) {
+	                if (!requiredEKU && eku.critical) {
+	                    throw new error_1.VerificationError({
+	                        code: 'CERTIFICATE_ERROR',
+	                        message: 'cannot verify critical extended key usage without a purpose',
+	                    });
+	                }
+	                const sequence = eku.valueObj.subs[0];
+	                if (!sequence ||
+	                    !sequence.tag.isUniversal() ||
+	                    sequence.tag.number !== 16 ||
+	                    sequence.subs.length === 0) {
+	                    throw new error_1.VerificationError({
+	                        code: 'CERTIFICATE_ERROR',
+	                        message: 'invalid extended key usage',
+	                    });
+	                }
+	                const usages = sequence.subs.map((usage) => usage.toOID());
+	                if (requiredEKU &&
+	                    !usages.includes(requiredEKU) &&
+	                    !usages.includes('2.5.29.37.0')) {
+	                    throw new error_1.VerificationError({
+	                        code: 'CERTIFICATE_ERROR',
+	                        message: 'certificate extended key usage does not permit this purpose',
+	                    });
+	                }
+	                if (index === 0 &&
+	                    this.purpose === 'timestamping' &&
+	                    (!eku.critical || usages.length !== 1 || usages[0] !== requiredEKU)) {
+	                    throw new error_1.VerificationError({
+	                        code: 'CERTIFICATE_ERROR',
+	                        message: 'invalid timestamping extended key usage',
+	                    });
+	                }
+	            }
+	            else if (index === 0 && this.purpose === 'timestamping') {
+	                throw new error_1.VerificationError({
+	                    code: 'CERTIFICATE_ERROR',
+	                    message: 'missing timestamping extended key usage',
+	                });
+	            }
+	        }
+	        const leafKeyUsage = path[0].extKeyUsage;
+	        if (this.purpose &&
+	            leafKeyUsage &&
+	            !leafKeyUsage.digitalSignature &&
+	            !(this.purpose === 'timestamping' &&
+	                leafKeyUsage.valueObj.subs[0].toBitString()[1] === 1)) {
+	            throw new error_1.VerificationError({
+	                code: 'CERTIFICATE_ERROR',
+	                message: 'certificate key usage does not permit digital signatures',
+	            });
+	        }
+	        // The leaf must not be a CA unless it is itself the trust anchor
+	        if (path.length > 1 && path[0].extBasicConstraints?.isCA) {
+	            throw new error_1.VerificationError({
+	                code: 'CERTIFICATE_ERROR',
+	                message: 'leaf certificate must not be a CA',
 	            });
 	        }
 	        // Ensure that all certificates beyond the leaf are CAs
@@ -139521,14 +140390,14 @@ function requireSct () {
 	return sct;
 }
 
-var hasRequiredKey;
+var hasRequiredKey$1;
 
-function requireKey () {
-	if (hasRequiredKey) return key;
-	hasRequiredKey = 1;
-	Object.defineProperty(key, "__esModule", { value: true });
-	key.verifyPublicKey = verifyPublicKey;
-	key.verifyCertificate = verifyCertificate;
+function requireKey$1 () {
+	if (hasRequiredKey$1) return key$1;
+	hasRequiredKey$1 = 1;
+	Object.defineProperty(key$1, "__esModule", { value: true });
+	key$1.verifyPublicKey = verifyPublicKey;
+	key$1.verifyCertificate = verifyCertificate;
 	/*
 	Copyright 2023 The Sigstore Authors.
 
@@ -139563,10 +140432,11 @@ function requireKey () {
 	    return { key: key.publicKey };
 	}
 	function verifyCertificate(leaf, timestamps, trustMaterial) {
+	    (0, certificate_1.verifySigningCertificateProfile)(leaf);
 	    // Check that leaf certificate chains to a trusted CA
 	    let path = [];
 	    timestamps.forEach((timestamp) => {
-	        path = (0, certificate_1.verifyCertificateChain)(timestamp, leaf, trustMaterial.certificateAuthorities);
+	        path = (0, certificate_1.verifyCertificateChain)(timestamp, leaf, trustMaterial.certificateAuthorities, 'code-signing');
 	    });
 	    return {
 	        scts: (0, sct_1.verifySCTs)(path[0], path[1], trustMaterial.ctlogs),
@@ -139600,7 +140470,7 @@ function requireKey () {
 	        identity,
 	    };
 	}
-	return key;
+	return key$1;
 }
 
 var policy = {};
@@ -139641,7 +140511,9 @@ function requirePolicy () {
 	function verifyOIDs(policyOIDs, signerOIDs = []) {
 	    for (const policyOID of policyOIDs) {
 	        const match = signerOIDs.find((signerOID) => oidEquals(policyOID.oid?.id, signerOID.oid?.id) &&
-	            policyOID.value.equals(signerOID.value));
+	            (policyOID.value.equals(signerOID.value) ||
+	                (isFulcioV2OID(policyOID.oid?.id) &&
+	                    encodeUTF8String(policyOID.value).equals(signerOID.value))));
 	        if (!match) {
 	            const oid = policyOID.oid?.id.join('.') ?? '<unknown>';
 	            throw new error_1.PolicyError({
@@ -139650,6 +140522,26 @@ function requirePolicy () {
 	            });
 	        }
 	    }
+	}
+	function isFulcioV2OID(oid) {
+	    const prefix = [1, 3, 6, 1, 4, 1, 57264, 1];
+	    return (oid !== undefined &&
+	        oid.length === prefix.length + 1 &&
+	        prefix.every((part, index) => oid[index] === part) &&
+	        oid[8] >= 8 &&
+	        oid[8] <= 22);
+	}
+	function encodeUTF8String(value) {
+	    let length = value.length;
+	    const lengthBytes = [];
+	    while (length > 0) {
+	        lengthBytes.unshift(length & 0xff);
+	        length = Math.floor(length / 256);
+	    }
+	    const encodedLength = value.length < 128
+	        ? Buffer.from([value.length])
+	        : Buffer.from([0x80 | lengthBytes.length, ...lengthBytes]);
+	    return Buffer.concat([Buffer.from([0x0c]), encodedLength, value]);
 	}
 	function oidEquals(a, b) {
 	    if (a === undefined || b === undefined) {
@@ -139686,7 +140578,7 @@ function requireTsa () {
 	    });
 	    // Check that we can verify the timestamp with AT LEAST ONE of the remaining
 	    // CAs
-	    const verified = timestampAuthorities.some((ca) => {
+	    const verified = timestampAuthorities.find((ca) => {
 	        try {
 	            verifyTimestampForCA(timestamp, data, ca);
 	            return true;
@@ -139701,6 +140593,7 @@ function requireTsa () {
 	            message: 'timestamp could not be verified',
 	        });
 	    }
+	    return verified;
 	}
 	function verifyTimestampForCA(timestamp, data, ca) {
 	    const [leaf, ...cas] = ca.certChain;
@@ -139712,6 +140605,7 @@ function requireTsa () {
 	            untrustedCert: leaf,
 	            trustedCerts: cas,
 	            timestamp: signingTime,
+	            purpose: 'timestamping',
 	        }).verify();
 	    }
 	    catch (e) {
@@ -139744,10 +140638,10 @@ function requireTimestamp () {
 	timestamp.getTLogTimestamp = getTLogTimestamp;
 	const tsa_1 = requireTsa();
 	function getTSATimestamp(timestamp, data, timestampAuthorities) {
-	    (0, tsa_1.verifyRFC3161Timestamp)(timestamp, data, timestampAuthorities);
+	    const authority = (0, tsa_1.verifyRFC3161Timestamp)(timestamp, data, timestampAuthorities);
 	    return {
 	        type: 'timestamp-authority',
-	        logID: timestamp.signerSerialNumber,
+	        uri: authority.uri || '',
 	        timestamp: timestamp.signingTime,
 	    };
 	}
@@ -139768,6 +140662,102 @@ function requireTimestamp () {
 var tlog = {};
 
 var dsse = {};
+
+var key = {};
+
+var hasRequiredKey;
+
+function requireKey () {
+	if (hasRequiredKey) return key;
+	hasRequiredKey = 1;
+	Object.defineProperty(key, "__esModule", { value: true });
+	key.verifyTLogKey = verifyTLogKey;
+	key.rekorV1KeyToDER = rekorV1KeyToDER;
+	key.rekorV2VerifierToDER = rekorV2VerifierToDER;
+	/*
+	Copyright 2026 The Sigstore Authors.
+
+	Licensed under the Apache License, Version 2.0 (the "License");
+	you may not use this file except in compliance with the License.
+	You may obtain a copy of the License at
+
+	    http://www.apache.org/licenses/LICENSE-2.0
+
+	Unless required by applicable law or agreed to in writing, software
+	distributed under the License is distributed on an "AS IS" BASIS,
+	WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+	See the License for the specific language governing permissions and
+	limitations under the License.
+	*/
+	const core_1 = requireDist$7();
+	const error_1 = requireError();
+	// A PEM block whose BEGIN and END labels match and whose body contains only
+	// base64 lines. Leading and separating text is limited to line breaks so that
+	// the blocks found here are the same ones Rekor finds with Go's pem.Decode.
+	const PEM_BLOCK = /[\r\n]*-----BEGIN ([A-Z0-9 ]+)-----\r?\n((?:[A-Za-z0-9+/=]+\r?\n)+)-----END \1-----/y;
+	const CERTIFICATE = 'CERTIFICATE';
+	// Ensures that the key recorded in the tlog entry is the same certificate or
+	// public key that was used to verify the bundle's signature.
+	function verifyTLogKey(entryKey, signingKey) {
+	    if (!entryKey || !compareKey(entryKey, signingKey)) {
+	        throw new error_1.VerificationError({
+	            code: 'TLOG_BODY_ERROR',
+	            message: 'key mismatch',
+	        });
+	    }
+	}
+	function compareKey(entryKey, signingKey) {
+	    switch (signingKey.$case) {
+	        case 'certificate':
+	            return core_1.crypto.bufferEqual(entryKey, signingKey.certificate.root.toDER());
+	        case 'public-key':
+	            try {
+	                return core_1.crypto.createPublicKey(entryKey).equals(signingKey.key);
+	            }
+	            catch {
+	                return false;
+	            }
+	    }
+	}
+	// Rekor v1 entries record the certificate or public key as a base64-encoded
+	// PEM string. Returns the DER bytes of the first PEM block. Anything other than
+	// a single PEM block or a chain of certificates is rejected.
+	function rekorV1KeyToDER(value) {
+	    if (!value) {
+	        return undefined;
+	    }
+	    const text = Buffer.from(value, 'base64').toString('utf8').trimEnd();
+	    const blocks = [];
+	    PEM_BLOCK.lastIndex = 0;
+	    while (PEM_BLOCK.lastIndex < text.length) {
+	        const match = PEM_BLOCK.exec(text);
+	        if (!match) {
+	            return undefined;
+	        }
+	        blocks.push({
+	            type: match[1],
+	            der: Buffer.from(match[2].replace(/\s/g, ''), 'base64'),
+	        });
+	    }
+	    if (blocks.length === 0 ||
+	        (blocks.length > 1 && blocks.some((b) => b.type !== CERTIFICATE))) {
+	        return undefined;
+	    }
+	    return blocks[0].der;
+	}
+	// Rekor v2 entries record the certificate or public key as DER bytes.
+	function rekorV2VerifierToDER(verifier) {
+	    switch (verifier?.verifier?.$case) {
+	        case 'publicKey':
+	            return verifier.verifier.publicKey.rawBytes;
+	        case 'x509Certificate':
+	            return verifier.verifier.x509Certificate.rawBytes;
+	        default:
+	            return undefined;
+	    }
+	}
+	return key;
+}
 
 var hasRequiredDsse;
 
@@ -139795,12 +140785,13 @@ function requireDsse () {
 		limitations under the License.
 		*/
 		const error_1 = requireError();
+		const key_1 = requireKey();
 		exports.DSSE_API_VERSION_V1 = '0.0.1';
 		// Compare the given dsse tlog entry to the given bundle
-		function verifyDSSETLogBody(tlogEntry, content) {
+		function verifyDSSETLogBody(tlogEntry, content, signingKey) {
 		    switch (tlogEntry.apiVersion) {
 		        case exports.DSSE_API_VERSION_V1:
-		            return verifyDSSE001TLogBody(tlogEntry, content);
+		            return verifyDSSE001TLogBody(tlogEntry, content, signingKey);
 		        default:
 		            throw new error_1.VerificationError({
 		                code: 'TLOG_BODY_ERROR',
@@ -139810,7 +140801,7 @@ function requireDsse () {
 		}
 		// Compare the given dsse tlog entry to the given bundle. This function is
 		// specifically for Rekor V2 entries.
-		function verifyDSSETLogBodyV2(tlogEntry, content) {
+		function verifyDSSETLogBodyV2(tlogEntry, content, signingKey) {
 		    const spec = tlogEntry.spec?.spec;
 		    if (!spec) {
 		        throw new error_1.VerificationError({
@@ -139820,7 +140811,7 @@ function requireDsse () {
 		    }
 		    switch (spec.$case) {
 		        case 'dsseV002':
-		            return verifyDSSE002TLogBody(spec.dsseV002, content);
+		            return verifyDSSE002TLogBody(spec.dsseV002, content, signingKey);
 		        default:
 		            throw new error_1.VerificationError({
 		                code: 'TLOG_BODY_ERROR',
@@ -139829,7 +140820,7 @@ function requireDsse () {
 		    }
 		}
 		// Compare the given dsse v0.0.1 tlog entry to the given DSSE envelope.
-		function verifyDSSE001TLogBody(tlogEntry, content) {
+		function verifyDSSE001TLogBody(tlogEntry, content, signingKey) {
 		    // Ensure the bundle's DSSE only contains a single signature
 		    if (tlogEntry.spec.signatures?.length !== 1) {
 		        throw new error_1.VerificationError({
@@ -139853,9 +140844,11 @@ function requireDsse () {
 		            message: 'DSSE payload hash mismatch',
 		        });
 		    }
+		    // Ensure that the bundle's signing key matches the tlog entry
+		    (0, key_1.verifyTLogKey)((0, key_1.rekorV1KeyToDER)(tlogEntry.spec.signatures[0].verifier), signingKey);
 		}
 		// Compare the given dsse v0.0.2 tlog entry to the given DSSE envelope.
-		function verifyDSSE002TLogBody(spec, content) {
+		function verifyDSSE002TLogBody(spec, content, signingKey) {
 		    // Ensure the bundle's DSSE only contains a single signature
 		    if (spec.signatures?.length !== 1) {
 		        throw new error_1.VerificationError({
@@ -139879,6 +140872,8 @@ function requireDsse () {
 		            message: 'DSSE payload hash mismatch',
 		        });
 		    }
+		    // Ensure that the bundle's signing key matches the tlog entry
+		    (0, key_1.verifyTLogKey)((0, key_1.rekorV2VerifierToDER)(spec.signatures[0].verifier), signingKey);
 		} 
 	} (dsse));
 	return dsse;
@@ -139912,12 +140907,13 @@ function requireHashedrekord () {
 		limitations under the License.
 		*/
 		const error_1 = requireError();
+		const key_1 = requireKey();
 		exports.HASHEDREKORD_API_VERSION_V1 = '0.0.1';
 		// Compare the given hashedrekord tlog entry to the given bundle
-		function verifyHashedRekordTLogBody(tlogEntry, content) {
+		function verifyHashedRekordTLogBody(tlogEntry, content, signingKey) {
 		    switch (tlogEntry.apiVersion) {
 		        case exports.HASHEDREKORD_API_VERSION_V1:
-		            return verifyHashedrekord001TLogBody(tlogEntry, content);
+		            return verifyHashedrekord001TLogBody(tlogEntry, content, signingKey);
 		        default:
 		            throw new error_1.VerificationError({
 		                code: 'TLOG_BODY_ERROR',
@@ -139927,7 +140923,7 @@ function requireHashedrekord () {
 		}
 		// Compare the given hashedrekor tlog entry to the given bundle. This function is
 		// specifically for Rekor V2 entries.
-		function verifyHashedRekordTLogBodyV2(tlogEntry, content) {
+		function verifyHashedRekordTLogBodyV2(tlogEntry, content, signingKey) {
 		    const spec = tlogEntry.spec?.spec;
 		    if (!spec) {
 		        throw new error_1.VerificationError({
@@ -139937,7 +140933,7 @@ function requireHashedrekord () {
 		    }
 		    switch (spec.$case) {
 		        case 'hashedRekordV002':
-		            return verifyHashedrekord002TLogBody(spec.hashedRekordV002, content);
+		            return verifyHashedrekord002TLogBody(spec.hashedRekordV002, content, signingKey);
 		        default:
 		            throw new error_1.VerificationError({
 		                code: 'TLOG_BODY_ERROR',
@@ -139947,7 +140943,7 @@ function requireHashedrekord () {
 		}
 		// Compare the given hashedrekord v0.0.1 tlog entry to the given message
 		// signature
-		function verifyHashedrekord001TLogBody(tlogEntry, content) {
+		function verifyHashedrekord001TLogBody(tlogEntry, content, signingKey) {
 		    // Ensure that the bundles message signature matches the tlog entry
 		    const tlogSig = tlogEntry.spec.signature.content || '';
 		    if (!content.compareSignature(Buffer.from(tlogSig, 'base64'))) {
@@ -139964,10 +140960,12 @@ function requireHashedrekord () {
 		            message: 'digest mismatch',
 		        });
 		    }
+		    // Ensure that the bundle's signing key matches the tlog entry
+		    (0, key_1.verifyTLogKey)((0, key_1.rekorV1KeyToDER)(tlogEntry.spec.signature.publicKey?.content), signingKey);
 		}
 		// Compare the given hashedrekord v0.0.2 tlog entry to the given message
 		// signature
-		function verifyHashedrekord002TLogBody(spec, content) {
+		function verifyHashedrekord002TLogBody(spec, content, signingKey) {
 		    // Ensure that the bundles message signature matches the tlog entry
 		    const tlogSig = spec.signature?.content || Buffer.from('');
 		    if (!content.compareSignature(tlogSig)) {
@@ -139984,6 +140982,8 @@ function requireHashedrekord () {
 		            message: 'digest mismatch',
 		        });
 		    }
+		    // Ensure that the bundle's signing key matches the tlog entry
+		    (0, key_1.verifyTLogKey)((0, key_1.rekorV2VerifierToDER)(spec.signature?.verifier), signingKey);
 		} 
 	} (hashedrekord));
 	return hashedrekord;
@@ -140014,11 +141014,12 @@ function requireIntoto () {
 	limitations under the License.
 	*/
 	const error_1 = requireError();
+	const key_1 = requireKey();
 	// Compare the given intoto tlog entry to the given bundle
-	function verifyIntotoTLogBody(tlogEntry, content) {
+	function verifyIntotoTLogBody(tlogEntry, content, signingKey) {
 	    switch (tlogEntry.apiVersion) {
 	        case '0.0.2':
-	            return verifyIntoto002TLogBody(tlogEntry, content);
+	            return verifyIntoto002TLogBody(tlogEntry, content, signingKey);
 	        default:
 	            throw new error_1.VerificationError({
 	                code: 'TLOG_BODY_ERROR',
@@ -140027,7 +141028,7 @@ function requireIntoto () {
 	    }
 	}
 	// Compare the given intoto v0.0.2 tlog entry to the given DSSE envelope.
-	function verifyIntoto002TLogBody(tlogEntry, content) {
+	function verifyIntoto002TLogBody(tlogEntry, content, signingKey) {
 	    // Ensure the bundle's DSSE contains a single signature
 	    if (tlogEntry.spec.content.envelope.signatures?.length !== 1) {
 	        throw new error_1.VerificationError({
@@ -140053,6 +141054,8 @@ function requireIntoto () {
 	            message: 'DSSE payload hash mismatch',
 	        });
 	    }
+	    // Ensure that the bundle's signing key matches the tlog entry
+	    (0, key_1.verifyTLogKey)((0, key_1.rekorV1KeyToDER)(tlogEntry.spec.content.envelope.signatures[0].publicKey), signingKey);
 	}
 	function base64Decode(str) {
 	    return Buffer.from(str, 'base64').toString('utf-8');
@@ -140097,6 +141100,9 @@ function requireCheckpoint () {
 	// - <key_hint+signature_bytes> is the first 4 bytes of the SHA256 hash of the
 	//   associated public key followed by the signature bytes.
 	const SIGNATURE_REGEX = /\u2014 (\S+) (\S+)\n/g;
+	// Maximum number of signature lines accepted in a checkpoint. Matches the
+	// limit applied by golang.org/x/mod/sumdb/note.
+	const MAX_CHECKPOINT_SIGNATURES = 100;
 	// Verifies the checkpoint value in the given tlog entry. There are two steps
 	// to the verification:
 	// 1. Verify that all signatures in the checkpoint can be verified against a
@@ -140120,21 +141126,28 @@ function requireCheckpoint () {
 	// Verifies the signatures in the SignedNote. For each signature, the
 	// corresponding transparency log is looked up by the key hint and the
 	// signature is verified against the public key in the transparency log.
-	// Throws an error if any of the signatures are invalid.
+	// Signatures from unknown signers are ignored, and only the first signature
+	// from each transparency log is checked. Returns false if any checked
+	// signature is invalid or if no signature from a trusted log is found.
 	function verifySignedNote(signedNote, tlogs) {
 	    const data = Buffer.from(signedNote.note, 'utf-8');
-	    return signedNote.signatures.some((signature) => {
+	    const checked = new Set();
+	    for (const signature of signedNote.signatures) {
 	        // Find the transparency log instance with the matching key hint
 	        const tlog = tlogs.find((tlog) => core_1.crypto.bufferEqual(tlog.logID.subarray(0, 4), signature.keyHint) &&
 	            // Match the signature name to the base URL of the tlog. The name is
 	            // attacker-controlled, so it MUST be compared as a literal substring
 	            // and never coerced into a RegExp (as String.prototype.match would).
 	            tlog.baseURL.includes(signature.name));
-	        if (!tlog) {
+	        if (!tlog || checked.has(tlog)) {
+	            continue;
+	        }
+	        if (!core_1.crypto.verify(data, tlog.publicKey, signature.signature)) {
 	            return false;
 	        }
-	        return core_1.crypto.verify(data, tlog.publicKey, signature.signature);
-	    });
+	        checked.add(tlog);
+	    }
+	    return checked.size > 0;
 	}
 	// SignedNote represents a signed note from a transparency log checkpoint. Consists
 	// of a body (or note) and one more signatures calculated over the body. See
@@ -140158,13 +141171,18 @@ function requireCheckpoint () {
 	        const split = envelope.indexOf(CHECKPOINT_SEPARATOR);
 	        const header = envelope.slice(0, split + 1);
 	        const data = envelope.slice(split + CHECKPOINT_SEPARATOR.length);
-	        // Find all the signature lines in the data portion
-	        const matches = data.matchAll(SIGNATURE_REGEX);
-	        // Parse each of the matched signature lines into the name and signature.
-	        // The first four bytes of the signature are the key hint (should match the
-	        // first four bytes of the log ID), and the rest is the signature itself.
-	        const signatures = Array.from(matches, (match) => {
-	            const [, name, signature] = match;
+	        // Parse each of the signature lines in the data portion into the name and
+	        // signature. The first four bytes of the signature are the key hint
+	        // (should match the first four bytes of the log ID), and the rest is the
+	        // signature itself.
+	        const signatures = [];
+	        for (const [, name, signature] of data.matchAll(SIGNATURE_REGEX)) {
+	            if (signatures.length >= MAX_CHECKPOINT_SIGNATURES) {
+	                throw new error_1.VerificationError({
+	                    code: 'TLOG_INCLUSION_PROOF_ERROR',
+	                    message: 'too many checkpoint signatures',
+	                });
+	            }
 	            const sigBytes = Buffer.from(signature, 'base64');
 	            if (sigBytes.length < 5) {
 	                throw new error_1.VerificationError({
@@ -140172,12 +141190,12 @@ function requireCheckpoint () {
 	                    message: 'malformed checkpoint signature',
 	                });
 	            }
-	            return {
+	            signatures.push({
 	                name,
 	                keyHint: sigBytes.subarray(0, 4),
 	                signature: sigBytes.subarray(4),
-	            };
-	        });
+	            });
+	        }
 	        if (signatures.length === 0) {
 	            throw new error_1.VerificationError({
 	                code: 'TLOG_INCLUSION_PROOF_ERROR',
@@ -140461,8 +141479,9 @@ function requireTlog () {
 	const checkpoint_1 = requireCheckpoint();
 	const merkle_1 = requireMerkle();
 	const set_1 = requireSet();
-	// Verifies that the given tlog entry matches the supplied signature content.
-	function verifyTLogBody(entry, sigContent) {
+	// Verifies that the given tlog entry matches the supplied signature content
+	// and signing key.
+	function verifyTLogBody(entry, sigContent, signingKey) {
 	    const { kind, version } = entry.kindVersion;
 	    // The canonicalized body is attacker-controlled; parse defensively so
 	    // malformed JSON yields a VerificationError rather than an uncaught
@@ -140488,22 +141507,22 @@ function requireTlog () {
 	        case 'dsse':
 	            // Rekor V1 and V2 use incompatible types so we need to branch here based on version
 	            if (version == dsse_1.DSSE_API_VERSION_V1) {
-	                return (0, dsse_1.verifyDSSETLogBody)(body, sigContent);
+	                return (0, dsse_1.verifyDSSETLogBody)(body, sigContent, signingKey);
 	            }
 	            else {
 	                const entryRekorV2 = v2_1.Entry.fromJSON(body);
-	                return (0, dsse_1.verifyDSSETLogBodyV2)(entryRekorV2, sigContent);
+	                return (0, dsse_1.verifyDSSETLogBodyV2)(entryRekorV2, sigContent, signingKey);
 	            }
 	        case 'intoto':
-	            return (0, intoto_1.verifyIntotoTLogBody)(body, sigContent);
+	            return (0, intoto_1.verifyIntotoTLogBody)(body, sigContent, signingKey);
 	        case 'hashedrekord':
 	            // Rekor V1 and V2 use incompatible types so we need to branch here based on version
 	            if (version == hashedrekord_1.HASHEDREKORD_API_VERSION_V1) {
-	                return (0, hashedrekord_1.verifyHashedRekordTLogBody)(body, sigContent);
+	                return (0, hashedrekord_1.verifyHashedRekordTLogBody)(body, sigContent, signingKey);
 	            }
 	            else {
 	                const entryRekorV2 = v2_1.Entry.fromJSON(body);
-	                return (0, hashedrekord_1.verifyHashedRekordTLogBodyV2)(entryRekorV2, sigContent);
+	                return (0, hashedrekord_1.verifyHashedRekordTLogBodyV2)(entryRekorV2, sigContent, signingKey);
 	            }
 	        /* istanbul ignore next */
 	        default:
@@ -140567,10 +141586,14 @@ function requireVerifier () {
 	*/
 	const util_1 = require$$0__default;
 	const error_1 = requireError();
-	const key_1 = requireKey();
+	const key_1 = requireKey$1();
 	const policy_1 = requirePolicy();
 	const timestamp_1 = requireTimestamp();
 	const tlog_1 = requireTlog();
+	// Upper bounds on the number of transparency log entries and signed
+	// timestamps accepted for a single signed entity.
+	const MAX_TLOG_ENTRIES = 32;
+	const MAX_TSA_TIMESTAMPS = 32;
 	class Verifier {
 	    trustMaterial;
 	    options;
@@ -140584,14 +141607,40 @@ function requireVerifier () {
 	        };
 	    }
 	    verify(entity, policy) {
+	        this.verifyLimits(entity);
 	        const timestamps = this.verifyTimestamps(entity);
 	        const signer = this.verifySigningKey(entity, timestamps);
-	        this.verifyTLogs(entity);
+	        this.verifyTLogs(entity, signer);
 	        this.verifySignature(entity, signer);
 	        if (policy) {
 	            this.verifyPolicy(policy, signer.identity || {});
 	        }
 	        return signer;
+	    }
+	    // Checks the number of tlog entries and timestamps in the entity before any
+	    // of them are verified
+	    verifyLimits({ tlogEntries, timestamps }) {
+	        const tlogTimestamps = timestamps.filter((t) => t.$case === 'transparency-log');
+	        if (tlogEntries.length > MAX_TLOG_ENTRIES ||
+	            tlogTimestamps.length > MAX_TLOG_ENTRIES) {
+	            throw new error_1.VerificationError({
+	                code: 'TLOG_ERROR',
+	                message: `too many tlog entries (max ${MAX_TLOG_ENTRIES})`,
+	            });
+	        }
+	        const tsaTimestamps = timestamps.flatMap((t) => t.$case === 'timestamp-authority' ? [t.timestamp] : []);
+	        if (tsaTimestamps.length > MAX_TSA_TIMESTAMPS) {
+	            throw new error_1.VerificationError({
+	                code: 'TIMESTAMP_ERROR',
+	                message: `too many signed timestamps (max ${MAX_TSA_TIMESTAMPS})`,
+	            });
+	        }
+	        if (containsDupes(tsaTimestamps.map((t) => t.root.toDER()))) {
+	            throw new error_1.VerificationError({
+	                code: 'TIMESTAMP_ERROR',
+	                message: 'duplicate timestamp',
+	            });
+	        }
 	    }
 	    // Checks that all of the timestamps in the entity are valid and returns them
 	    verifyTimestamps(entity) {
@@ -140617,10 +141666,21 @@ function requireVerifier () {
 	                message: 'duplicate timestamp',
 	            });
 	        }
-	        if (timestamps.length < this.options.timestampThreshold) {
+	        const distinctTimestamps = timestamps.filter((timestamp, index) => !timestamps.slice(0, index).some((other) => {
+	            if (timestamp.type === 'timestamp-authority' &&
+	                other.type === 'timestamp-authority') {
+	                return timestamp.uri === other.uri;
+	            }
+	            if (timestamp.type === 'transparency-log' &&
+	                other.type === 'transparency-log') {
+	                return timestamp.logID.equals(other.logID);
+	            }
+	            return false;
+	        }));
+	        if (distinctTimestamps.length < this.options.timestampThreshold) {
 	            throw new error_1.VerificationError({
 	                code: 'TIMESTAMP_ERROR',
-	                message: `expected ${this.options.timestampThreshold} timestamps, got ${timestamps.length}`,
+	                message: `expected ${this.options.timestampThreshold} timestamps, got ${distinctTimestamps.length}`,
 	            });
 	        }
 	        return timestamps.map((t) => t.timestamp);
@@ -140651,27 +141711,30 @@ function requireVerifier () {
 	            }
 	        }
 	    }
-	    // Checks that the tlog entries are valid for the supplied content
-	    verifyTLogs({ signature: content, tlogEntries }) {
-	        const entryIDs = [];
-	        tlogEntries.forEach((entry) => {
-	            (0, tlog_1.verifyTLogInclusion)(entry, this.trustMaterial.tlogs);
-	            (0, tlog_1.verifyTLogBody)(entry, content);
-	            entryIDs.push({
-	                logID: entry.logId.keyId,
-	                body: entry.canonicalizedBody,
-	            });
-	        });
+	    // Checks that the tlog entries are valid for the supplied content and signer
+	    verifyTLogs({ signature: content, key, tlogEntries }, signer) {
+	        const entryIDs = tlogEntries.map((entry) => ({
+	            logID: entry.logId.keyId,
+	            body: entry.canonicalizedBody,
+	        }));
+	        const signingKey = key.$case === 'certificate'
+	            ? { $case: 'certificate', certificate: key.certificate }
+	            : { $case: 'public-key', key: signer.key };
 	        // Check for duplicate entries so that repeated copies of a single entry
 	        // cannot be counted more than once toward the threshold. Inclusion
 	        // verification authenticates the log ID and body, but a proof does not
-	        // authenticate the top-level log index.
+	        // authenticate the top-level log index. Duplicates are rejected before
+	        // verification so that repeated entries are not verified more than once.
 	        if (containsDupes(entryIDs)) {
 	            throw new error_1.VerificationError({
 	                code: 'TLOG_ERROR',
 	                message: 'duplicate tlog entry',
 	            });
 	        }
+	        tlogEntries.forEach((entry) => {
+	            (0, tlog_1.verifyTLogInclusion)(entry, this.trustMaterial.tlogs);
+	            (0, tlog_1.verifyTLogBody)(entry, content, signingKey);
+	        });
 	        if (entryIDs.length < this.options.tlogThreshold) {
 	            throw new error_1.VerificationError({
 	                code: 'TLOG_ERROR',
@@ -145232,9 +146295,10 @@ async function mapConcurrently(
 		let skippedCount = 0;
 		let isResolved = false;
 		let isIterableDone = false;
-		const pendingIndexes = new Set();
 		let doneIndex = Number.POSITIVE_INFINITY;
 		let currentIndex = 0;
+		// The number of elements at the start that have finished. An element below `doneIndex` has finished once its value is in `result` or its error is in `errors`, so this only moves up.
+		let finishedCount = 0;
 		const iterator = getIterator(iterable);
 
 		const signalListener = () => {
@@ -145281,17 +146345,19 @@ async function mapConcurrently(
 				return;
 			}
 
-			for (const index of pendingIndexes) {
-				if (index < doneIndex) {
-					return;
-				}
+			while (finishedCount < doneIndex && (Object.hasOwn(result, finishedCount) || Object.hasOwn(errors, finishedCount))) {
+				finishedCount++;
+			}
+
+			if (finishedCount < doneIndex) {
+				return;
 			}
 
 			if (!stopOnError) {
 				const collectedErrors = [];
 
 				for (let index = 0; index < Math.min(doneIndex, errors.length); index++) {
-					if (index in errors) {
+					if (Object.hasOwn(errors, index)) {
 						collectedErrors.push(errors[index]);
 					}
 				}
@@ -145332,14 +146398,11 @@ async function mapConcurrently(
 			// Take the index when the pull starts, not when it resolves, so a source that settles
 			// its `next()` calls out of call order still gets the right position.
 			const index = currentIndex++;
-			pendingIndexes.add(index);
 
 			let nextItem;
 			try {
 				nextItem = await pull();
 			} catch (error) {
-				pendingIndexes.delete(index);
-
 				if (index < doneIndex) {
 					throw error;
 				}
@@ -145349,7 +146412,6 @@ async function mapConcurrently(
 			}
 
 			if (nextItem.done) {
-				pendingIndexes.delete(index);
 				doneIndex = Math.min(doneIndex, index);
 				isIterableDone = true;
 				settleIfFinished();
@@ -145395,7 +146457,6 @@ async function mapConcurrently(
 						errors[index] = error;
 					}
 				} finally {
-					pendingIndexes.delete(index);
 					settleIfFinished();
 				}
 
