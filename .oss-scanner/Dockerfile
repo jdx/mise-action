@@ -21,10 +21,10 @@ RUN curl -fsSL https://github.com/jdx/mise/releases/latest/download/install.sh \
 COPY . /src
 WORKDIR /src
 
-# node, aube and jactionlint (whose local runner runs the action) at the versions and checksums in
+# node, aube and arbitre (whose local runner runs the action) at the versions and checksums in
 # mise.lock, as CI installs them.
-RUN mise trust /src/mise.toml && mise install --locked node aube jactionlint \
-    && node --version && aube --version && jactionlint --version
+RUN mise trust /src/mise.toml && mise install --locked node aube arbitre \
+    && node --version && aube --version && arbitre --version
 # Fetch every dependency now, because the audit has no network.
 RUN aube install --frozen-lockfile
 # Rebuild the bundle the action runs (dist/index.js) from src/.
