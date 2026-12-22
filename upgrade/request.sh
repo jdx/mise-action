@@ -7,6 +7,12 @@ if [ -n "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" != true ]; then
   echo "::error::app_client_id is set but app_private_key is empty" >&2
   exit 1
 fi
+# Falling back to the workflow's token would open pull requests that start no
+# other workflows, with nothing to say why.
+if [ -z "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" = true ]; then
+  echo "::error::app_private_key is set but app_client_id is empty" >&2
+  exit 1
+fi
 
 case "$GITHUB_EVENT_NAME" in
 issue_comment) ;;
@@ -22,7 +28,8 @@ schedule | workflow_dispatch)
 esac
 
 # The box counts when a person ticks it in a comment by the pull request's own
-# author, which is what mise writes. mise checks the box again.
+# author, which is what mise writes. mise checks the box again, and by the same
+# rule, so accepting another author's here would rebase nothing.
 number=$(jq -r '
   "- [x] <!-- mise rebase -->" as $ticked
   | select(.action == "edited"

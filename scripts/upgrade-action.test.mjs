@@ -134,6 +134,17 @@ test('an app without its key fails', { skip }, async () => {
   assert.match(stderr, /app_private_key is empty/)
 })
 
+test('a key without its app fails', { skip }, async () => {
+  const { code, output, stderr } = await run('request.sh', {
+    GITHUB_EVENT_NAME: 'schedule',
+    APP_CLIENT_ID: '',
+    HAS_APP_PRIVATE_KEY: 'true'
+  })
+  assert.equal(code, 1)
+  assert.equal(output, '')
+  assert.match(stderr, /app_client_id is empty/)
+})
+
 async function upgrade(env, today = 'Tuesday') {
   const result = await run(
     'upgrade.sh',
