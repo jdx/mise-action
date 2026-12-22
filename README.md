@@ -585,9 +585,11 @@ What goes into each pull request, and whether it merges by itself, is set by
   comment; mise releases up to 2026.12.15 put it in the description, which this
   action does not read. Every other comment edit in the repository starts a run
   that ends after its first step. Set `branch_prefix` if you changed
-  `upgrade_prs.branch_prefix`. Only a box commented by the account that opened
-  the pull request counts, so after switching to a GitHub App, run the workflow
-  by hand to redo the pull requests opened before.
+  `upgrade_prs.branch_prefix`. The box works only on pull requests to the
+  repository's default branch, because the run installs the tools of the base
+  branch's `mise.toml` in the job that holds the app's token. Only a box
+  commented by the account that opened the pull request counts, so after
+  switching to a GitHub App, it does nothing on the pull requests opened before.
 - **Installed tools.** The action installs the tools in `mise.toml` first,
   because dependency upgrades run package managers such as npm or cargo.
 

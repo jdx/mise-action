@@ -51,6 +51,7 @@ function edit(change = {}) {
     comment: { user: { id: 1 }, body: TICKED },
     changes: { body: { from: UNTICKED } },
     sender: { type: 'User' },
+    repository: { default_branch: 'main' },
     ...change
   }
 }
@@ -78,7 +79,10 @@ async function request(event, pull, env = {}) {
   }
 }
 
-const pull = (repo, ref) => ({ head: { ref, repo: { full_name: repo } }, base: { ref: 'main' } })
+const pull = (repo, ref, base = 'main') => ({
+  head: { ref, repo: { full_name: repo } },
+  base: { ref: base }
+})
 
 test('a ticked rebase box runs from the base branch', { skip }, async () => {
   const { output, seen } = await request(edit(), pull('acme/app', 'mise/upgrade-node'))
@@ -112,6 +116,23 @@ test('a box on a fork or on another branch is refused', { skip }, async () => {
     assert.equal(code, 1)
     assert.equal(output, '')
     assert.match(stderr, /#7 is not from a mise\/upgrade\* branch/)
+  }
+})
+
+test('a box on a pull request to another base branch is refused', { skip }, async () => {
+  const cases = [
+    [edit(), 'someone/base'],
+    [edit({ repository: { default_branch: 'trunk' } }), 'main'],
+    [edit({ repository: undefined }), 'main']
+  ]
+  for (const [event, base] of cases) {
+    const { code, output, stderr } = await request(
+      event,
+      pull('acme/app', 'mise/upgrade-node', base)
+    )
+    assert.equal(code, 1)
+    assert.equal(output, '')
+    assert.match(stderr, /works only on pull requests to the default branch/)
   }
 })
 

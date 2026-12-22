@@ -55,6 +55,14 @@ if [ -z "$base" ]; then
   echo "::error::pull request #$number is not from a $BRANCH_PREFIX* branch of $GITHUB_REPOSITORY, so it was not rebased" >&2
   exit 1
 fi
+# The later steps run the base branch's mise.toml in a job that holds the
+# publishing token and can write the default branch's cache. Whoever opens a
+# pull request picks its base, so only the default branch is accepted.
+default=$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")
+if [ -z "$default" ] || [ "$base" != "$default" ]; then
+  echo "::error::pull request #$number targets $base, and a rebase box works only on pull requests to the default branch${default:+, $default}" >&2
+  exit 1
+fi
 {
   echo "run=true"
   echo "rebase=$number"
