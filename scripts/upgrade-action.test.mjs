@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import process from 'node:process'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const script = name => fileURLToPath(new URL(`../upgrade/${name}`, import.meta.url))
+const skip = process.platform === 'win32'
+const TICKED = '- [x] <!-- mise rebase --> Rebase'
+const UNTICKED = '- [ ] <!-- mise rebase --> Rebase'
+
+async function run(name, { event, ...vars }, stubs = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'mise-upgrade-'))
+  try {
+    for (const [bin, body] of Object.entries(stubs)) {
+      writeFileSync(join(dir, bin), `#!/bin/sh\n${body}\n`)
+      chmodSync(join(dir, bin), 0o755)
+    }
+    const output = join(dir, 'output')
+    writeFileSync(output, '')
+    if (event) writeFileSync(join(dir, 'event.json'), JSON.stringify(event))
+    const child = spawn('bash', [script(name)], {
+      env: {
+        PATH: `${dir}${delimiter}${process.env.PATH}`,
+        GITHUB_OUTPUT: output,
+        GITHUB_EVENT_PATH: join(dir, 'event.json'),
+        GITHUB_REPOSITORY: 'acme/app',
+        ...vars
+      }
+    })
+    let stdout = ''
+    let stderr = ''
+    child.stdout.on('data', data => (stdout += data))
+    child.stderr.on('data', data => (stderr += data))
+    const [code] = await once(child, 'close')
+    return { code, stdout, stderr, output: readFileSync(output, 'utf8') }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function edit(change = {}) {
+  return {
+    action: 'edited',
+    issue: { number: 7, user: { id: 1 }, pull_request: {} },
+    comment: { user: { id: 1 }, body: TICKED },
+    changes: { body: { from: UNTICKED } },
+    sender: { type: 'User' },
+    ...change
+  }
+}
+
+async function request(event, pull, env = {}) {
+  const seen = []
+  const server = createServer((req, res) => {
+    seen.push(req.url)
+    res.end(JSON.stringify(pull))
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  try {
+    const result = await run('request.sh', {
+      GITHUB_EVENT_NAME: 'issue_comment',
+      GITHUB_API_URL: `http://127.0.0.1:${server.address().port}`,
+      TOKEN: 't',
+      BRANCH_PREFIX: 'mise/upgrade',
+      event,
+      ...env
+    })
+    return { ...result, seen }
+  } finally {
+    server.close()
+  }
+}
+
+const pull = (repo, ref) => ({ head: { ref, repo: { full_name: repo } }, base: { ref: 'main' } })
+
+test('a ticked rebase box runs from the base branch', { skip }, async () => {
+  const { output, seen } = await request(edit(), pull('acme/app', 'mise/upgrade-node'))
+  assert.equal(output, 'run=true\nrebase=7\nref=refs/heads/main\n')
+  assert.deepEqual(seen, ['/repos/acme/app/pulls/7'])
+})
+
+test('any other comment edit does nothing', { skip }, async () => {
+  const edits = {
+    'an issue': edit({ issue: { number: 7, user: { id: 1 } } }),
+    "someone else's comment": edit({ comment: { user: { id: 2 }, body: TICKED } }),
+    'a bot': edit({ sender: { type: 'Bot' } }),
+    'a box left unticked': edit({ comment: { user: { id: 1 }, body: UNTICKED } }),
+    'a box that was already ticked': edit({ changes: { body: { from: TICKED } } }),
+    'an edit that kept the body': edit({ changes: {} }),
+    'a new comment': edit({ action: 'created' })
+  }
+  await Promise.all(
+    Object.entries(edits).map(async ([name, event]) => {
+      const { code, output, seen } = await request(event, {})
+      assert.equal(code, 0, name)
+      assert.equal(output, 'run=false\n', name)
+      assert.deepEqual(seen, [], name)
+    })
+  )
+})
+
+test('a box on a fork or on another branch is refused', { skip }, async () => {
+  for (const other of [pull('evil/app', 'mise/upgrade'), pull('acme/app', 'feature')]) {
+    const { code, output, stderr } = await request(edit(), other)
+    assert.equal(code, 1)
+    assert.equal(output, '')
+    assert.match(stderr, /#7 is not from a mise\/upgrade\* branch/)
+  }
+})
+
+test('schedules and manual runs go ahead, other events fail', { skip }, async () => {
+  for (const name of ['schedule', 'workflow_dispatch']) {
+    assert.equal((await run('request.sh', { GITHUB_EVENT_NAME: name })).output, 'run=true\n')
+  }
+  const other = await run('request.sh', { GITHUB_EVENT_NAME: 'pull_request_target' })
+  assert.equal(other.code, 1)
+  assert.match(other.stderr, /not pull_request_target/)
+})
+
+test('an app without its key fails', { skip }, async () => {
+  const { code, stderr } = await run('request.sh', {
+    GITHUB_EVENT_NAME: 'schedule',
+    APP_CLIENT_ID: 'Iv1',
+    HAS_APP_PRIVATE_KEY: 'false'
+  })
+  assert.equal(code, 1)
+  assert.match(stderr, /app_private_key is empty/)
+})
+
+async function upgrade(env, today = 'Tuesday') {
+  const result = await run(
+    'upgrade.sh',
+    { GITHUB_EVENT_NAME: 'schedule', WEEKLY_DAY: 'monday', ...env },
+    { mise: 'printf "%s|" "$@"', date: `echo ${today}` }
+  )
+  return { ...result, args: result.stdout.split('|').slice(0, -1) }
+}
+
+test('picks the groups to run', { skip }, async () => {
+  const all = ['upgrade', '--pr']
+  const daily = [...all, '--group', 'aube', '--group', 'cargo-*']
+  const DAILY_GROUPS = 'aube, cargo-*'
+  assert.deepEqual((await upgrade({})).args, all)
+  assert.deepEqual((await upgrade({ DAILY_GROUPS })).args, daily)
+  assert.deepEqual((await upgrade({ DAILY_GROUPS }, 'Monday')).args, all)
+  assert.deepEqual((await upgrade({ DAILY_GROUPS, WEEKLY_DAY: 'Tuesday' })).args, all)
+  assert.deepEqual((await upgrade({ DAILY_GROUPS, GITHUB_EVENT_NAME: 'workflow_dispatch' })).args, all)
+  assert.deepEqual((await upgrade({ DAILY_GROUPS, GROUPS_INPUT: 'npm' }, 'Monday')).args, [...all, '--group', 'npm'])
+  assert.deepEqual((await upgrade({ DAILY_GROUPS, REBASE: '7', ARGS: '--bump  --deps' })).args, [
+    ...all, '--bump', '--deps', '--pr-rebase', '7'
+  ])
+})
+
+test('refuses inputs that name nothing', { skip }, async () => {
+  assert.match((await upgrade({ GROUPS_INPUT: ' , ' })).stderr, /groups names no group/)
+  assert.match((await upgrade({ DAILY_GROUPS: 'a', WEEKLY_DAY: '2' })).stderr, /weekly_day must be/)
+})

@@ -529,6 +529,67 @@ When a repo mise lock file is present, the action automatically runs
 `bootstrap: true`; use `bootstrap_skip` and `bootstrap_args` for bootstrap
 customization.
 
+## Upgrade pull requests (unreleased)
+
+`jdx/mise-action/upgrade` runs [`mise upgrade --pr`](https://mise.jdx.dev/dev-tools/upgrade-prs.html),
+which keeps your tools and dependencies current with pull requests. It checks
+out the repository, installs mise, creates the publishing token, and redoes a
+pull request when someone ticks its rebase box, including one with merge
+conflicts. This is the whole workflow:
+
+```yaml
+name: mise-upgrade
+on:
+  schedule:
+    - cron: "21 13 * * 1"
+  # Someone ticked the rebase box of an upgrade pull request.
+  issue_comment:
+    types: [edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+# One run at a time, without dropping a rebase that is waiting.
+concurrency:
+  group: mise-upgrade
+  queue: max
+
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: jdx/mise-action/upgrade@v5
+        with:
+          app_client_id: ${{ vars.APP_CLIENT_ID }}
+          app_private_key: ${{ secrets.APP_PRIVATE_KEY }}
+```
+
+What goes into each pull request, and whether it merges by itself, is set by
+`[upgrade_prs]` in `mise.toml`. Without `[upgrade_prs]` groups, pass
+`args: --bump` to also move the versions `mise.toml` asks for.
+
+- **Token.** The [GitHub App](https://docs.github.com/en/apps/creating-github-apps)
+  needs read and write access to contents and pull requests, and to workflows if
+  you set `update_workflows: true` so mise can update the actions in
+  `.github/workflows`. Without an app, the action publishes with the workflow's
+  own token: give the workflow `contents: write` and `pull-requests: write`, and
+  allow GitHub Actions to create pull requests in the repository settings. Pull
+  requests opened that way do not start your other workflows.
+- **Some groups daily, the rest weekly.** Schedule the workflow every day
+  (`cron: "21 13 * * *"`) and set `daily_groups: aube,cargo-mine`. The other
+  groups run on `weekly_day`, which is `monday` by default. The day is read in
+  UTC when the job starts, so keep the schedule away from midnight UTC.
+- **Rebase box.** Ticking it needs a mise release that posts the box as a
+  comment; mise releases up to 2026.12.15 put it in the description, which this
+  action does not read. Every other comment edit in the repository starts a run
+  that ends after its first step. Set `branch_prefix` if you changed
+  `upgrade_prs.branch_prefix`.
+
+The action runs on `schedule`, `workflow_dispatch` and `issue_comment`, and
+fails on other events. It is not available on GitHub Enterprise Server.
+
 ## Alternative Installation
 
 Alternatively, mise is easy to use in GitHub Actions even without this:

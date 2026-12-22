@@ -1,0 +1,90 @@
+name: mise upgrade pull requests
+description: Open and update mise's upgrade pull requests, and redo one when its rebase box is ticked
+author: Jeff Dickey <@jdx>
+branding:
+  icon: arrow-up-circle
+  color: purple
+inputs:
+  app_client_id:
+    required: false
+    description: Client ID of a GitHub App to publish the pull requests with. The app needs read and write access to contents and pull requests. Pull requests published with the default `token` do not start other workflows.
+  app_private_key:
+    required: false
+    description: Private key of the GitHub App in `app_client_id`.
+  update_workflows:
+    required: false
+    default: "false"
+    description: if true, the app token may also change files in .github/workflows, which GitHub Actions updates need. The app must have the workflows permission.
+  token:
+    required: false
+    default: ${{ github.token }}
+    description: The token to publish with when `app_client_id` is not set.
+  groups:
+    required: false
+    description: Comma-separated `[upgrade_prs]` groups to run, such as `cargo,npm-*`. Every group runs when empty. A ticked rebase box ignores it.
+  daily_groups:
+    required: false
+    description: Comma-separated `[upgrade_prs]` groups to run on every scheduled run. The other groups then run only on `weekly_day`. Needs a schedule that starts the workflow every day.
+  weekly_day:
+    required: false
+    default: monday
+    description: The UTC day whose scheduled run takes every group when `daily_groups` is set.
+  args:
+    required: false
+    description: More arguments for `mise upgrade --pr`, split on whitespace, such as `--bump` in a repository without `[upgrade_prs]` groups.
+  branch_prefix:
+    required: false
+    default: mise/upgrade
+    description: What the branches of upgrade pull requests start with. A rebase box on another branch's pull request is refused. Set it to match `upgrade_prs.branch_prefix`.
+  version:
+    required: false
+    description: The version of mise to use, as in jdx/mise-action.
+  min_version:
+    required: false
+    default: 2026.12.15
+    description: The oldest mise to accept when `version` is not set, as in jdx/mise-action.
+runs:
+  using: composite
+  steps:
+    # Decides whether this event asks for anything. The later steps are skipped
+    # for a comment edit that did not tick a rebase box.
+    - id: request
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/request.sh"
+      env:
+        TOKEN: ${{ github.token }}
+        BRANCH_PREFIX: ${{ inputs.branch_prefix }}
+        APP_CLIENT_ID: ${{ inputs.app_client_id }}
+        HAS_APP_PRIVATE_KEY: ${{ inputs.app_private_key != '' }}
+    # mise pushes with the publishing token, and a credential the checkout kept
+    # would be used instead.
+    - if: steps.request.outputs.run == 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ steps.request.outputs.ref }}
+        persist-credentials: false
+    - if: steps.request.outputs.run == 'true'
+      uses: $/
+      with:
+        version: ${{ inputs.version }}
+        min_version: ${{ inputs.min_version }}
+    - id: app
+      if: steps.request.outputs.run == 'true' && inputs.app_client_id != ''
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        client-id: ${{ inputs.app_client_id }}
+        private-key: ${{ inputs.app_private_key }}
+        permission-contents: write
+        permission-pull-requests: write
+        permission-workflows: ${{ inputs.update_workflows == 'true' && 'write' || '' }}
+    - if: steps.request.outputs.run == 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/upgrade.sh"
+      env:
+        MISE_EXPERIMENTAL: "1"
+        GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.token }}
+        REBASE: ${{ steps.request.outputs.rebase }}
+        GROUPS_INPUT: ${{ inputs.groups }}
+        DAILY_GROUPS: ${{ inputs.daily_groups }}
+        WEEKLY_DAY: ${{ inputs.weekly_day }}
+        ARGS: ${{ inputs.args }}
