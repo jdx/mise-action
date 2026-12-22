@@ -552,12 +552,13 @@ permissions:
   pull-requests: read
 
 # One run at a time, without replacing a rebase that is waiting. Comment edits
-# with no ticked rebase box get a group of their own, so they never queue here.
+# that tick no rebase box get a group of their own, so they never queue here.
 concurrency:
   group: >-
     mise-upgrade${{ github.event_name == 'issue_comment' &&
     (github.event.comment.user.id != github.event.issue.user.id ||
-    !contains(github.event.comment.body, '- [x] <!-- mise rebase -->')) &&
+    !contains(github.event.comment.body, '- [x] <!-- mise rebase -->') ||
+    contains(github.event.changes.body.from, '- [x] <!-- mise rebase -->')) &&
     format('-{0}', github.run_id) || '' }}
   queue: max
 
