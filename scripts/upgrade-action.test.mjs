@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url'
 const script = name => fileURLToPath(new URL(`../upgrade/${name}`, import.meta.url))
 const skip = process.platform === 'win32'
 const TICKED = '- [x] <!-- mise rebase --> Rebase'
+const TICKED_UPPER = TICKED.replace('[x]', '[X]')
 const UNTICKED = '- [ ] <!-- mise rebase --> Rebase'
 
 async function run(name, { event, ...vars }, stubs = {}) {
@@ -85,9 +86,12 @@ const pull = (repo, ref, base = 'main') => ({
 })
 
 test('a ticked rebase box runs from the base branch', { skip }, async () => {
-  const { output, seen } = await request(edit(), pull('acme/app', 'mise/upgrade-node'))
-  assert.equal(output, 'run=true\nrebase=7\nref=refs/heads/main\n')
-  assert.deepEqual(seen, ['/repos/acme/app/pulls/7'])
+  for (const body of [TICKED, TICKED_UPPER]) {
+    const event = edit({ comment: { user: { id: 1 }, body } })
+    const { output, seen } = await request(event, pull('acme/app', 'mise/upgrade-node'))
+    assert.equal(output, 'run=true\nrebase=7\nref=refs/heads/main\n')
+    assert.deepEqual(seen, ['/repos/acme/app/pulls/7'])
+  }
 })
 
 test('any other comment edit does nothing', { skip }, async () => {
@@ -97,6 +101,7 @@ test('any other comment edit does nothing', { skip }, async () => {
     'a bot': edit({ sender: { type: 'Bot' } }),
     'a box left unticked': edit({ comment: { user: { id: 1 }, body: UNTICKED } }),
     'a box that was already ticked': edit({ changes: { body: { from: TICKED } } }),
+    'a tick that only changed case': edit({ changes: { body: { from: TICKED_UPPER } } }),
     'an edit that kept the body': edit({ changes: {} }),
     'a new comment': edit({ action: 'created' })
   }

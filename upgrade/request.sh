@@ -29,7 +29,8 @@ esac
 
 # The box counts when a person ticks it in a comment by the pull request's own
 # author, which is what mise writes. mise checks the box again, and by the same
-# rule, so accepting another author's here would rebase nothing.
+# rule, so accepting another author's here would rebase nothing. Case is ignored,
+# as it is by mise and by `contains` in the workflow's concurrency group.
 number=$(jq -r '
   "- [x] <!-- mise rebase -->" as $ticked
   | select(.action == "edited"
@@ -37,8 +38,8 @@ number=$(jq -r '
       and .comment.user.id == .issue.user.id
       and .sender.type != "Bot"
       and .changes.body.from != null
-      and (.comment.body | contains($ticked))
-      and (.changes.body.from | contains($ticked) | not))
+      and (.comment.body | ascii_downcase | contains($ticked))
+      and (.changes.body.from | ascii_downcase | contains($ticked) | not))
   | .issue.number' "$GITHUB_EVENT_PATH")
 if [ -z "$number" ]; then
   echo "This comment edit did not tick a rebase box; nothing to do."
