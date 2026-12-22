@@ -836,10 +836,13 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     timeout-minutes: 15
     runs-on: ubuntu-latest
+    env:
+      # Loads mise.upgrade-test.toml, which has the group to plan.
+      MISE_ENV: upgrade-test
     steps:
       - uses: $/upgrade
         with:
-          args: --bump --dry-run
+          args: --dry-run
 
   final:
     needs:
