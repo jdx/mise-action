@@ -1,0 +1,4 @@
+# Loaded only by the `upgrade` job in .github/workflows/test.yml, through
+# MISE_ENV: `mise upgrade --pr --dry-run` needs a group to plan.
+[upgrade_prs.groups.tools]
+tools = ["*"]

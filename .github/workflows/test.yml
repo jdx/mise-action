@@ -830,6 +830,20 @@ jobs:
           ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
 
+  # The upgrade action refuses pull_request and push, so this runs only by hand.
+  # A dry run publishes nothing.
+  upgrade:
+    if: github.event_name == 'workflow_dispatch'
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    env:
+      # Loads mise.upgrade-test.toml, which has the group to plan.
+      MISE_ENV: upgrade-test
+    steps:
+      - uses: $/upgrade
+        with:
+          args: --dry-run
+
   final:
     needs:
       - build
