@@ -1,7 +1,20 @@
 # Changelog
 
 ---
-## [5.6.2](https://github.com/jdx/mise-action/compare/v5.6.1..v5.6.2) - 2026-12-14
+## [5.7.0](https://github.com/jdx/mise-action/compare/v5.6.2..v5.7.0) - 2026-12-23
+
+### 🚀 Features
+
+- add an upgrade action for mise upgrade pull requests (#792) by [@jdx](https://github.com/jdx) in [#792](https://github.com/jdx/mise-action/pull/792)
+
+### ⚙️ Miscellaneous Tasks
+
+- replace jactionlint with arbitre (#787) by [@jdx](https://github.com/jdx) in [#787](https://github.com/jdx/mise-action/pull/787)
+- use the hk arbitre builtin (#789) by [@jdx](https://github.com/jdx) in [#789](https://github.com/jdx/mise-action/pull/789)
+- set minimum_release_age = "0s" for arbitre (#791) by [@jdx](https://github.com/jdx) in [#791](https://github.com/jdx/mise-action/pull/791)
+
+---
+## [5.6.2](https://github.com/jdx/mise-action/compare/v5.6.1..v5.6.2) - 2026-12-16
 
 ### 🐛 Bug Fixes
 
