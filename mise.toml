@@ -1,5 +1,5 @@
 [tools]
-jq = "1.7.1"
+jq = "1.8.2"
 
 [upgrade_prs.groups.apptest]
 tools = ["*"]
