@@ -587,9 +587,9 @@ What goes into each pull request, and whether it merges by itself, is set by
   (`cron: "21 13 * * *"`) and set `daily_groups: aube,cargo-mine`. The other
   groups run on `weekly_day`, which is `monday` by default. The day is read in
   UTC when the job starts, so keep the schedule away from midnight UTC.
-- **Rebase box.** Ticking it needs a mise release that posts the box as a
-  comment; mise releases up to 2026.12.15 put it in the description, which this
-  action does not read. Every other comment edit in the repository starts a run
+- **Rebase box.** mise 2026.12.16 and newer post the box as a comment. The
+  action does not read the box older releases put in the description, so an
+  earlier `version` has no working box. Every other comment edit in the repository starts a run
   that ends after its first step. Set `branch_prefix` if you changed
   `upgrade_prs.branch_prefix`. The box works only on pull requests to the
   repository's default branch, because the run installs the tools of the base

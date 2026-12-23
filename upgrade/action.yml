@@ -41,7 +41,7 @@ inputs:
     description: The version of mise to use, as in jdx/mise-action.
   min_version:
     required: false
-    default: 2026.12.15
+    default: 2026.12.16
     description: The oldest mise to accept when `version` is not set, as in jdx/mise-action.
 runs:
   using: composite
