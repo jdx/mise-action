@@ -25,6 +25,10 @@ jobs:
     env:
       MISE_DATA_DIR: /opt/mise
       MISE_CACHE_DIR: /opt/mise/cache
+      # Steps don't inherit the image's environment, so the Dockerfile's setting
+      # doesn't reach them. Without it, `mise install` tries to download the
+      # skill aube declares, which fails offline.
+      MISE_SKILLS_FETCH: "false"
     steps:
       # arbitre's runner already works in a copy of the checkout, so this step does nothing there.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
