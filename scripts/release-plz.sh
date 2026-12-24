@@ -79,7 +79,7 @@ if [ -n "$latest_release_version" ] && [ "$cur_pkg_version" = "$latest_release_v
 	if gh pr create --title "chore: release $version" --body "$changelog" --label "release"; then
 		echo "Created new release PR"
 	else
-		gh pr edit --title "chore: release $version" --body "$changelog"
+		gh pr edit --title "chore: release $version" --body "$changelog" --add-label "release"
 		echo "Updated existing release PR"
 	fi
 elif [ -n "$cur_pkg_version" ] && [ "$cur_pkg_version" != "$latest_release_version" ]; then
