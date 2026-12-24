@@ -83,6 +83,7 @@ runs:
       env:
         MISE_EXPERIMENTAL: "1"
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.token }}
+        READ_TOKEN: ${{ github.token }}
         REBASE: ${{ steps.request.outputs.rebase }}
         GROUPS_INPUT: ${{ inputs.groups }}
         DAILY_GROUPS: ${{ inputs.daily_groups }}

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
@@ -198,4 +198,59 @@ test('picks the groups to run', { skip }, async () => {
 test('refuses inputs that name nothing', { skip }, async () => {
   assert.match((await upgrade({ GROUPS_INPUT: ' , ' })).stderr, /groups names no group/)
   assert.match((await upgrade({ DAILY_GROUPS: 'a', WEEKLY_DAY: '2' })).stderr, /weekly_day must be/)
+})
+
+test('gives the tools the read-only token when another one publishes', { skip }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mise-upgrade-gh-'))
+  const stubs = {
+    gh: 'echo "gh $* token=$(cat) vars=$GITHUB_TOKEN$GH_TOKEN" >"$GH_CONFIG_DIR/login"',
+    mise: '[ -z "$GH_CONFIG_DIR" ] || cat "$GH_CONFIG_DIR/login"; echo "mise read=$READ_TOKEN publish=$GITHUB_TOKEN"'
+  }
+  const vars = {
+    GITHUB_EVENT_NAME: 'schedule',
+    GITHUB_SERVER_URL: 'https://github.com',
+    RUNNER_TEMP: dir,
+    READ_TOKEN: 'reads'
+  }
+  try {
+    const own = await run('upgrade.sh', { ...vars, GITHUB_TOKEN: 'publishes' }, stubs)
+    assert.equal(own.code, 0)
+    assert.equal(
+      own.stdout,
+      'gh auth login --hostname github.com --with-token --insecure-storage token=reads vars=\n' +
+        'mise read= publish=publishes\n'
+    )
+    assert.doesNotMatch(own.stderr, /reads|publishes/)
+    assert.deepEqual(readdirSync(dir), [])
+
+    // The login goes when mise fails too, and the step still fails.
+    const failed = await run(
+      'upgrade.sh',
+      { ...vars, GITHUB_TOKEN: 'publishes' },
+      { ...stubs, mise: 'exit 3' }
+    )
+    assert.equal(failed.code, 3)
+    assert.deepEqual(readdirSync(dir), [])
+
+    // Without a login of its own, the run keeps the one the runner has.
+    const kept = { ...vars, GITHUB_TOKEN: 'publishes', GH_CONFIG_DIR: '/runner/gh' }
+    const mise = 'echo "gh=$GH_CONFIG_DIR read=$READ_TOKEN"'
+    for (const [env, gh] of [
+      [kept, 'exit 1'],
+      [{ ...kept, RUNNER_TEMP: join(dir, 'missing') }, stubs.gh]
+    ]) {
+      const fallback = await run('upgrade.sh', env, { gh, mise })
+      assert.equal(fallback.code, 0)
+      assert.match(fallback.stdout, /::warning::gh could not log in/)
+      assert.match(fallback.stdout, /^gh=\/runner\/gh read=$/m)
+      assert.deepEqual(readdirSync(dir), [])
+    }
+
+    // The workflow's own token publishes, so no tool may see it.
+    const same = await run('upgrade.sh', { ...vars, GITHUB_TOKEN: 'reads' }, stubs)
+    assert.equal(same.code, 0)
+    assert.equal(same.stdout, 'mise read= publish=reads\n')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
