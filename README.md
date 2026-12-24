@@ -582,7 +582,13 @@ What goes into each pull request, and whether it merges by itself, is set by
   `.github/workflows`. Without an app, the action publishes with the workflow's
   own token: give the workflow `contents: write` and `pull-requests: write`, and
   allow GitHub Actions to create pull requests in the repository settings. Pull
-  requests opened that way do not start your other workflows.
+  requests opened that way do not start your other workflows. To publish with a
+  personal access token instead, pass it as `token`.
+- **What the tools can read.** mise keeps the token that publishes away from the
+  tools it runs. When you publish with an app or a token of your own, the action
+  gives those tools the workflow's own token through `gh`, because arbitre and
+  gh-actions-lock ask GitHub about releases. Keep the workflow's `permissions`
+  at `read`, as above, so that token cannot change anything.
 - **Some groups daily, the rest weekly.** Schedule the workflow every day
   (`cron: "21 13 * * *"`) and set `daily_groups: aube,cargo-mine`. The other
   groups run on `weekly_day`, which is `monday` by default. The day is read in

@@ -199,3 +199,34 @@ test('refuses inputs that name nothing', { skip }, async () => {
   assert.match((await upgrade({ GROUPS_INPUT: ' , ' })).stderr, /groups names no group/)
   assert.match((await upgrade({ DAILY_GROUPS: 'a', WEEKLY_DAY: '2' })).stderr, /weekly_day must be/)
 })
+
+test('gives the tools the read-only token when another one publishes', { skip }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mise-upgrade-gh-'))
+  const stubs = {
+    gh: 'echo "gh $* token=$(cat) vars=$GITHUB_TOKEN$GH_TOKEN" >"$GH_CONFIG_DIR/login"',
+    mise: '[ -z "$GH_CONFIG_DIR" ] || cat "$GH_CONFIG_DIR/login"; echo "mise read=$READ_TOKEN publish=$GITHUB_TOKEN"'
+  }
+  const vars = {
+    GITHUB_EVENT_NAME: 'schedule',
+    GITHUB_SERVER_URL: 'https://github.com',
+    RUNNER_TEMP: dir,
+    READ_TOKEN: 'reads'
+  }
+  try {
+    const own = await run('upgrade.sh', { ...vars, GITHUB_TOKEN: 'publishes' }, stubs)
+    assert.equal(own.code, 0)
+    assert.equal(
+      own.stdout,
+      'gh auth login --hostname github.com --with-token --insecure-storage token=reads vars=\n' +
+        'mise read= publish=publishes\n'
+    )
+    assert.doesNotMatch(own.stderr, /reads|publishes/)
+
+    // The workflow's own token publishes, so no tool may see it.
+    const same = await run('upgrade.sh', { ...vars, GITHUB_TOKEN: 'reads' }, stubs)
+    assert.equal(same.code, 0)
+    assert.equal(same.stdout, 'mise read= publish=reads\n')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
