@@ -31859,7 +31859,7 @@ function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTo
 }
 
 const MAX_PATTERN_LENGTH = 1024 * 64;
-const assertValidPattern$1 = (pattern) => {
+const assertValidPattern = (pattern) => {
     if (typeof pattern !== 'string') {
         throw new TypeError('invalid pattern');
     }
@@ -31900,7 +31900,7 @@ const rangesToString = (ranges) => ranges.join('');
 // consumed to parse the character class.
 // This also removes out of order ranges, and returns ($.) if the
 // entire class just no good.
-const parseClass$1 = (glob, position) => {
+const parseClass = (glob, position) => {
     const pos = position;
     /* c8 ignore start */
     if (glob.charAt(pos) !== '[') {
@@ -32866,7 +32866,7 @@ class AST {
                 continue;
             }
             if (c === '[') {
-                const [src, needUflag, consumed, magic] = parseClass$1(glob, i);
+                const [src, needUflag, consumed, magic] = parseClass(glob, i);
                 if (consumed) {
                     re += src;
                     uflag = uflag || needUflag;
@@ -32914,7 +32914,7 @@ const escape$1 = (s, { windowsPathsNoEscape = false, magicalBraces = false, } = 
 };
 
 const minimatch = (p, pattern, options = {}) => {
-    assertValidPattern$1(pattern);
+    assertValidPattern(pattern);
     // shortcut: comments match nothing.
     if (!options.nocomment && pattern.charAt(0) === '#') {
         return false;
@@ -33051,7 +33051,7 @@ minimatch.defaults = defaults;
 // a{2..}b -> a{2..}b
 // a{b}c -> a{b}c
 const braceExpand = (pattern, options = {}) => {
-    assertValidPattern$1(pattern);
+    assertValidPattern(pattern);
     // Thanks to Yeting Li <https://github.com/yetingli> for
     // improving this regexp to avoid a ReDOS vulnerability.
     if (options.nobrace || !/\{(?:(?!\{).)*\}/.test(pattern)) {
@@ -33106,7 +33106,7 @@ class Minimatch {
     maxGlobstarRecursion;
     regexp;
     constructor(pattern, options = {}) {
-        assertValidPattern$1(pattern);
+        assertValidPattern(pattern);
         options = options || {};
         this.options = options;
         this.maxGlobstarRecursion = options.maxGlobstarRecursion ?? 200;
@@ -33799,7 +33799,7 @@ class Minimatch {
         return braceExpand(this.pattern, this.options);
     }
     parse(pattern) {
-        assertValidPattern$1(pattern);
+        assertValidPattern(pattern);
         const options = this.options;
         // shortcuts
         if (pattern === '**')
@@ -50803,8 +50803,9 @@ const HTML_PATTERNS = [
   {
     id: 'html-inline-event-handler',
     description: 'Inline event handler attributes: onclick=, onerror=, onload=, etc.',
-    // \bon ensures we match a word boundary so "phonetic=" is not caught
-    pattern: /\bon\w{1,30}\s*=/i,
+    // Attribute position only: start of input, whitespace, `/`, a closing quote, or an entity for one.
+    // `\b` alone also matches after `?`/`&` in URLs.
+    pattern: /(?:^|[\s"'/<]|&(?:quot|apos|sol);?)on\w{1,30}\s*=/i,
   },
   {
     id: 'html-entity-obfuscated-script',
@@ -50988,12 +50989,13 @@ const SVG_PATTERNS = [
   {
     id: 'svg-event-handler',
     description: 'SVG-specific event handler attributes: onload=, onerror=, onactivate=, etc.',
-    pattern: /\bon(?:load|error|activate|begin|end|repeat|focus|blur|click|mouse\w{1,20}|key\w{1,20})\s*=/i,
+    // Attribute position only, including &quot; &apos; &sol; before on*=.
+    pattern: /(?:^|[\s"'/<]|&(?:quot|apos|sol);?)on(?:load|error|activate|begin|end|repeat|focus|blur|click|mouse\w{1,20}|key\w{1,20})\s*=/i,
   },
   {
     id: 'svg-handler-generic',
     description: 'Generic on* handler catch-all for SVG attributes',
-    pattern: /\bon\w{1,30}\s*=/i,
+    pattern: /(?:^|[\s"'/<]|&(?:quot|apos|sol);?)on\w{1,30}\s*=/i,
   },
   {
     id: 'svg-filter-feimage',
@@ -53160,6 +53162,7 @@ function getRawContent(arr, options, depth = 0) {
         const tagName = propName(item);
 
         if (tagName === options.textNodeName) {
+            if (item[tagName] === undefined || item[tagName] === null) continue;
             // Raw text content - NO processing, NO entity replacement
             content += valToStr(item[tagName]);
         } else if (tagName === options.cdataPropName) {
@@ -53391,7 +53394,7 @@ function Builder(options) {
  * Returns '1.0' if no declaration is found.
  */
 function detectXmlVersionFromObj(jObj, options) {
-  const decl = jObj['?xml'];
+  const decl = jObj && jObj['?xml'];
   if (decl && typeof decl === 'object') {
     // attributesGroupName path e.g. { '$$': { '@_version': '1.1' } }
     if (options.attributesGroupName && decl[options.attributesGroupName]) {
@@ -53409,7 +53412,7 @@ Builder.prototype.build = function (jObj) {
   if (this.options.preserveOrder) {
     return toXml(jObj, this.options);
   } else {
-    if (Array.isArray(jObj) && this.options.arrayNodeName && this.options.arrayNodeName.length > 1) {
+    if (Array.isArray(jObj) && this.options.arrayNodeName) {
       jObj = {
         [this.options.arrayNodeName]: jObj
       };
@@ -53441,11 +53444,16 @@ Builder.prototype.j2x = function (jObj, level, matcher, qNameValidator) {
     // Special keys (textNodeName, cdataPropName, commentPropName, attributeNamePrefix,
     // attributesGroupName, "?" PI tags) are exempt — they are builder-internal conventions,
     // not user-supplied XML names.
+    // A prefixed key is an attribute only if its value can be written as one.
+    // Objects (including Date) and arrays are written as tags, so check them as tag names.
+    const value = jObj[key];
+    const canBeAttribute = value === null || typeof value !== 'object';
+
     const isSpecialKey = key === this.options.textNodeName
       || key === this.options.cdataPropName
       || key === this.options.commentPropName
       || (this.options.attributesGroupName && key === this.options.attributesGroupName)
-      || this.isAttribute(key);
+      || (canBeAttribute && this.isAttribute(key));
     //|| key[0] === '?';
 
     const resolvedKey = isSpecialKey
@@ -53509,9 +53517,12 @@ Builder.prototype.j2x = function (jObj, level, matcher, qNameValidator) {
       for (let j = 0; j < arrLen; j++) {
         const item = jObj[key][j];
         if (typeof item === 'undefined') ; else if (item === null) {
-          if (resolvedKey[0] === "?") val += this.indentate(level) + '<' + resolvedKey + '?' + this.tagEndChar;
-          else val += this.indentate(level) + '<' + resolvedKey + '/' + this.tagEndChar;
-        } else if (typeof item === 'object') {
+          // Keep null entries in array order
+          const nullTag = this.indentate(level) + '<' + resolvedKey
+            + (resolvedKey[0] === "?" ? '?' : '/') + this.tagEndChar;
+          if (this.options.oneListGroup) val += nullTag;
+          else listTagVal += nullTag;
+        } else if (typeof item === 'object' && !(item instanceof Date)) {
           if (this.options.oneListGroup) {
             // Push tag to matcher before recursive call
             matcher.push(resolvedKey);
@@ -53562,9 +53573,12 @@ Builder.prototype.j2x = function (jObj, level, matcher, qNameValidator) {
         const Ks = Object.keys(jObj[key]);
         const L = Ks.length;
         for (let j = 0; j < L; j++) {
+          const attrValue = jObj[key][Ks[j]];
+          if (attrValue == null) continue;
+
           // Resolve attribute names inside attributesGroupName
           const resolvedAttr = resolveName(Ks[j], true, this.options, matcher, qNameValidator);
-          attrStr += this.buildAttrPairStr(resolvedAttr, valToStr(jObj[key][Ks[j]]), isCurrentStopNode);
+          attrStr += this.buildAttrPairStr(resolvedAttr, valToStr(attrValue), isCurrentStopNode);
         }
       } else {
         val += this.processTextOrObjNode(jObj[key], resolvedKey, level, matcher, qNameValidator);
@@ -53666,7 +53680,8 @@ Builder.prototype.buildRawContent = function (obj, depth = 0) {
 
   // Check if this is a stopNode data from parser: { "#text": "raw xml", "@_attr": "val" }
   if (obj[this.options.textNodeName] !== undefined) {
-    return obj[this.options.textNodeName]; // Return raw text without encoding
+    const text = obj[this.options.textNodeName];
+    return text === null ? '' : valToStr(text); // Return raw text without encoding
   }
 
   // Build raw XML from nested structure
@@ -53680,6 +53695,11 @@ Builder.prototype.buildRawContent = function (obj, depth = 0) {
     if (this.options.attributesGroupName && key === this.options.attributesGroupName) continue;
 
     const value = obj[key];
+    if (value === undefined) continue;
+    if (value === null && key !== this.options.textNodeName) {
+      content += `<${key}/>`;
+      continue;
+    }
 
     if (key === this.options.textNodeName) {
       content += value; // Raw text
@@ -100110,17 +100130,17 @@ function requireLib$b () {
 
 var lib$a = {exports: {}};
 
-var commonjs$6 = {};
+var commonjs$2 = {};
 
-var commonjs$5 = {};
+var commonjs$1 = {};
 
-var hasRequiredCommonjs$6;
+var hasRequiredCommonjs$2;
 
-function requireCommonjs$6 () {
-	if (hasRequiredCommonjs$6) return commonjs$5;
-	hasRequiredCommonjs$6 = 1;
+function requireCommonjs$2 () {
+	if (hasRequiredCommonjs$2) return commonjs$1;
+	hasRequiredCommonjs$2 = 1;
 	(function (exports) {
-		var __importDefault = (commonjs$5 && commonjs$5.__importDefault) || function (mod) {
+		var __importDefault = (commonjs$1 && commonjs$1.__importDefault) || function (mod) {
 		    return (mod && mod.__esModule) ? mod : { "default": mod };
 		};
 		Object.defineProperty(exports, "__esModule", { value: true });
@@ -101157,8 +101177,8 @@ function requireCommonjs$6 () {
 		}
 		exports.Minipass = Minipass;
 		
-	} (commonjs$5));
-	return commonjs$5;
+	} (commonjs$1));
+	return commonjs$1;
 }
 
 var constants$3 = {};
@@ -101293,13 +101313,13 @@ function requireConstants$3 () {
 	return constants$3;
 }
 
-var hasRequiredCommonjs$5;
+var hasRequiredCommonjs$1;
 
-function requireCommonjs$5 () {
-	if (hasRequiredCommonjs$5) return commonjs$6;
-	hasRequiredCommonjs$5 = 1;
+function requireCommonjs$1 () {
+	if (hasRequiredCommonjs$1) return commonjs$2;
+	hasRequiredCommonjs$1 = 1;
 	(function (exports) {
-		var __createBinding = (commonjs$6 && commonjs$6.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+		var __createBinding = (commonjs$2 && commonjs$2.__createBinding) || (Object.create ? (function(o, m, k, k2) {
 		    if (k2 === undefined) k2 = k;
 		    var desc = Object.getOwnPropertyDescriptor(m, k);
 		    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
@@ -101310,12 +101330,12 @@ function requireCommonjs$5 () {
 		    if (k2 === undefined) k2 = k;
 		    o[k2] = m[k];
 		}));
-		var __setModuleDefault = (commonjs$6 && commonjs$6.__setModuleDefault) || (Object.create ? (function(o, v) {
+		var __setModuleDefault = (commonjs$2 && commonjs$2.__setModuleDefault) || (Object.create ? (function(o, v) {
 		    Object.defineProperty(o, "default", { enumerable: true, value: v });
 		}) : function(o, v) {
 		    o["default"] = v;
 		});
-		var __importStar = (commonjs$6 && commonjs$6.__importStar) || (function () {
+		var __importStar = (commonjs$2 && commonjs$2.__importStar) || (function () {
 		    var ownKeys = function(o) {
 		        ownKeys = Object.getOwnPropertyNames || function (o) {
 		            var ar = [];
@@ -101332,14 +101352,14 @@ function requireCommonjs$5 () {
 		        return result;
 		    };
 		})();
-		var __importDefault = (commonjs$6 && commonjs$6.__importDefault) || function (mod) {
+		var __importDefault = (commonjs$2 && commonjs$2.__importDefault) || function (mod) {
 		    return (mod && mod.__esModule) ? mod : { "default": mod };
 		};
 		Object.defineProperty(exports, "__esModule", { value: true });
 		exports.ZstdDecompress = exports.ZstdCompress = exports.BrotliDecompress = exports.BrotliCompress = exports.Unzip = exports.InflateRaw = exports.DeflateRaw = exports.Gunzip = exports.Gzip = exports.Inflate = exports.Deflate = exports.Zlib = exports.ZlibError = exports.constants = void 0;
 		const assert_1 = __importDefault(assert$1);
 		const buffer_1 = require$$0__default$2;
-		const minipass_1 = requireCommonjs$6();
+		const minipass_1 = requireCommonjs$2();
 		const realZlib = __importStar(require$$0$g);
 		const constants_js_1 = requireConstants$3();
 		var constants_js_2 = requireConstants$3();
@@ -101710,20 +101730,20 @@ function requireCommonjs$5 () {
 		}
 		exports.ZstdDecompress = ZstdDecompress;
 		
-	} (commonjs$6));
-	return commonjs$6;
+	} (commonjs$2));
+	return commonjs$2;
 }
 
-var commonjs$4 = {};
+var commonjs = {};
 
-var hasRequiredCommonjs$4;
+var hasRequiredCommonjs;
 
-function requireCommonjs$4 () {
-	if (hasRequiredCommonjs$4) return commonjs$4;
-	hasRequiredCommonjs$4 = 1;
-	Object.defineProperty(commonjs$4, "__esModule", { value: true });
-	commonjs$4.MinipassSized = commonjs$4.SizeError = void 0;
-	const minipass_1 = requireCommonjs$6();
+function requireCommonjs () {
+	if (hasRequiredCommonjs) return commonjs;
+	hasRequiredCommonjs = 1;
+	Object.defineProperty(commonjs, "__esModule", { value: true });
+	commonjs.MinipassSized = commonjs.SizeError = void 0;
+	const minipass_1 = requireCommonjs$2();
 	const isBufferEncoding = (enc) => typeof enc === 'string';
 	class SizeError extends Error {
 	    expect;
@@ -101739,7 +101759,7 @@ function requireCommonjs$4 () {
 	        return 'SizeError';
 	    }
 	}
-	commonjs$4.SizeError = SizeError;
+	commonjs.SizeError = SizeError;
 	class MinipassSized extends minipass_1.Minipass {
 	    found = 0;
 	    expect;
@@ -101787,9 +101807,9 @@ function requireCommonjs$4 () {
 	        return super.emit(ev, ...args);
 	    }
 	}
-	commonjs$4.MinipassSized = MinipassSized;
+	commonjs.MinipassSized = MinipassSized;
 	
-	return commonjs$4;
+	return commonjs;
 }
 
 var blob;
@@ -101798,7 +101818,7 @@ var hasRequiredBlob;
 function requireBlob () {
 	if (hasRequiredBlob) return blob;
 	hasRequiredBlob = 1;
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const TYPE = Symbol('type');
 	const BUFFER = Symbol('buffer');
 
@@ -113218,8 +113238,8 @@ var hasRequiredBody;
 function requireBody () {
 	if (hasRequiredBody) return body;
 	hasRequiredBody = 1;
-	const { Minipass } = requireCommonjs$6();
-	const { MinipassSized } = requireCommonjs$4();
+	const { Minipass } = requireCommonjs$2();
+	const { MinipassSized } = requireCommonjs();
 
 	const Blob = requireBlob();
 	const { BUFFER } = Blob;
@@ -113964,7 +113984,7 @@ function requireRequest () {
 	if (hasRequiredRequest) return request;
 	hasRequiredRequest = 1;
 	const { URL } = require$$0$f;
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const Headers = requireHeaders();
 	const { exportNodeCompatibleHeaders } = Headers;
 	const Body = requireBody();
@@ -114281,8 +114301,8 @@ function requireLib$9 () {
 	const { URL } = require$$0$f;
 	const http = http__default;
 	const https = https__default;
-	const zlib = requireCommonjs$5();
-	const { Minipass } = requireCommonjs$6();
+	const zlib = requireCommonjs$1();
+	const { Minipass } = requireCommonjs$2();
 
 	const Body = requireBody();
 	const { writeToStream, getTotalBytes } = Body;
@@ -116746,7 +116766,7 @@ function requireLib$8 () {
 	hasRequiredLib$8 = 1;
 
 	const crypto = crypto__default;
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 
 	const SPEC_ALGORITHMS = ['sha512', 'sha384', 'sha256'];
 	const DEFAULT_ALGORITHMS = ['sha512'];
@@ -118202,7 +118222,7 @@ var hasRequiredMinipassCollect;
 function requireMinipassCollect () {
 	if (hasRequiredMinipassCollect) return minipassCollect.exports;
 	hasRequiredMinipassCollect = 1;
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const _data = Symbol('_data');
 	const _length = Symbol('_length');
 	class Collect extends Minipass {
@@ -120055,7 +120075,7 @@ function requireEntryIndex () {
 	  rm,
 	  writeFile,
 	} = require$$0$h;
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const path = path__default$1;
 	const ssri = requireLib$8();
 	const { tmpName } = requireTmp();
@@ -120388,16 +120408,18 @@ function requireEntryIndex () {
 
 var memoization = {exports: {}};
 
-var index_min$1 = {};
+var index_min$2 = {};
 
-var hasRequiredIndex_min$1;
+var hasRequiredIndex_min$2;
 
-function requireIndex_min$1 () {
-	if (hasRequiredIndex_min$1) return index_min$1;
-	hasRequiredIndex_min$1 = 1;
-var U=(u,t)=>()=>(t||u((t={exports:{}}).exports,t),t.exports);var P=U(D=>{Object.defineProperty(D,"__esModule",{value:true});D.tracing=D.metrics=void 0;var I={hasSubscribers:false};D.metrics=I;D.tracing=I;});var G=U(L=>{Object.defineProperty(L,"__esModule",{value:true});L.defaultPerf=void 0;L.defaultPerf=typeof performance=="object"&&performance&&typeof performance.now=="function"?performance:Date;});Object.defineProperty(index_min$1,"__esModule",{value:true});index_min$1.LRUCache=void 0;var S=P(),H=G(),C=()=>S.metrics.hasSubscribers||S.tracing.hasSubscribers,V=new Set,k=typeof process=="object"&&process?process:{},N=(u,t,i,e)=>{typeof k.emitWarning=="function"?k.emitWarning(u,t,i,e):console.error(`[${i}] ${t}: ${u}`);},q=u=>!V.has(u);var z=u=>!!u&&u===Math.floor(u)&&u>0&&isFinite(u),B=u=>z(u)?u<=Math.pow(2,8)?Uint8Array:u<=Math.pow(2,16)?Uint16Array:u<=Math.pow(2,32)?Uint32Array:u<=Number.MAX_SAFE_INTEGER?R:null:null,R=class extends Array{constructor(t){super(t),this.fill(0);}},x=class u{heap;length;static#l=false;static create(t){let i=B(t);if(!i)return [];u.#l=true;let e=new u(t,i);return u.#l=false,e}constructor(t,i){if(!u.#l)throw new TypeError("instantiate Stack using Stack.create(n)");this.heap=new i(t),this.length=0;}push(t){this.heap[this.length++]=t;}pop(){return this.heap[--this.length]}},j=class u{#l;#f;#p;#R;#b;#U;#I;#S;get perf(){return this.#S}ttl;ttlResolution;ttlAutopurge;updateAgeOnGet;updateAgeOnHas;allowStale;noDisposeOnSet;noUpdateTTL;maxEntrySize;sizeCalculation;noDeleteOnFetchRejection;noDeleteOnStaleGet;allowStaleOnFetchAbort;allowStaleOnFetchRejection;ignoreFetchAbort;staleFetchTimeout;backgroundFetchSize;#n;#w=0;#_;#s;#i;#t;#c;#u;#o;#h;#y;#r;#F;#T;#d;#g;#v;#P;#a;#L;static unsafeExposeInternals(t){return {starts:t.#T,ttls:t.#d,autopurgeTimers:t.#g,sizes:t.#F,keyMap:t.#s,keyList:t.#i,valList:t.#t,next:t.#c,prev:t.#u,get head(){return t.#o},get tail(){return t.#h},free:t.#y,isBackgroundFetch:i=>t.#e(i),backgroundFetch:(i,e,s,n)=>t.#k(i,e,s,n),moveToTail:i=>t.#j(i),indexes:i=>t.#A(i),rindexes:i=>t.#E(i),isStale:i=>t.#m(i)}}get max(){return this.#l}get maxSize(){return this.#f}get calculatedSize(){return this.#_}get size(){return this.#n}get fetchMethod(){return this.#U}get memoMethod(){return this.#I}get dispose(){return this.#p}get onInsert(){return this.#R}get disposeAfter(){return this.#b}constructor(t){let{max:i=0,ttl:e,ttlResolution:s=1,ttlAutopurge:n,updateAgeOnGet:h,updateAgeOnHas:l,allowStale:r,dispose:o,onInsert:c,disposeAfter:d,noDisposeOnSet:y,noUpdateTTL:f,maxSize:b=0,maxEntrySize:_=0,sizeCalculation:A,fetchMethod:v,memoMethod:E,noDeleteOnFetchRejection:O,noDeleteOnStaleGet:a,allowStaleOnFetchRejection:m,allowStaleOnFetchAbort:p,ignoreFetchAbort:w,staleFetchTimeout:F,backgroundFetchSize:T=1,perf:g}=t;if(T!==0&&!z(T))throw new TypeError("backgroundFetchSize must be a nonnegative integer");if(this.backgroundFetchSize=T,g!==void 0&&typeof g?.now!="function")throw new TypeError("perf option must have a now() method if specified");if(this.#S=g??H.defaultPerf,i!==0&&!z(i))throw new TypeError("max option must be a nonnegative integer");let W=i?B(i):Array;if(!W)throw new Error("invalid max value: "+i);if(this.#l=i,this.#f=b,this.maxEntrySize=_||this.#f,this.sizeCalculation=A,this.sizeCalculation){if(!this.#f&&!this.maxEntrySize)throw new TypeError("cannot set sizeCalculation without setting maxSize or maxEntrySize");if(typeof this.sizeCalculation!="function")throw new TypeError("sizeCalculation set to non-function")}if(E!==void 0&&typeof E!="function")throw new TypeError("memoMethod must be a function if defined");if(this.#I=E,v!==void 0&&typeof v!="function")throw new TypeError("fetchMethod must be a function if specified");if(this.#U=v,this.#P=!!v,this.#s=new Map,this.#i=Array.from({length:i}).fill(void 0),this.#t=Array.from({length:i}).fill(void 0),this.#c=new W(i),this.#u=new W(i),this.#o=0,this.#h=0,this.#y=x.create(i),this.#n=0,this.#_=0,typeof o=="function"&&(this.#p=o),typeof c=="function"&&(this.#R=c),typeof d=="function"?(this.#b=d,this.#r=[]):(this.#b=void 0,this.#r=void 0),this.#v=!!this.#p,this.#L=!!this.#R,this.#a=!!this.#b,this.noDisposeOnSet=!!y,this.noUpdateTTL=!!f,this.noDeleteOnFetchRejection=!!O,this.allowStaleOnFetchRejection=!!m,this.allowStaleOnFetchAbort=!!p,this.ignoreFetchAbort=!!w,this.staleFetchTimeout=F||0,this.staleFetchTimeout&&!z(this.staleFetchTimeout))throw new TypeError("staleFetchTimeout must be a positive integer if specified");if(this.maxEntrySize!==0){if(this.#f!==0&&!z(this.#f))throw new TypeError("maxSize must be a positive integer if specified");if(!z(this.maxEntrySize))throw new TypeError("maxEntrySize must be a positive integer if specified");if(this.#f!==0&&this.maxEntrySize>this.#f)throw new TypeError("maxEntrySize cannot be larger than maxSize");this.#Y();}if(this.allowStale=!!r,this.noDeleteOnStaleGet=!!a,this.updateAgeOnGet=!!h,this.updateAgeOnHas=!!l,this.ttlResolution=z(s)||s===0?s:1,this.ttlAutopurge=!!n,this.ttl=e||0,this.ttl){if(!z(this.ttl))throw new TypeError("ttl must be a positive integer if specified");this.#V();}if(this.#l===0&&this.ttl===0&&this.#f===0)throw new TypeError("At least one of max, maxSize, or ttl is required");if(!this.ttlAutopurge&&!this.#l&&!this.#f){let M="LRU_CACHE_UNBOUNDED";q(M)&&(V.add(M),N("TTL caching without ttlAutopurge, max, or maxSize can result in unbounded memory consumption.","UnboundedCacheWarning",M,u));}}getRemainingTTL(t){return this.#s.has(t)?1/0:0}#V(){let t=new R(this.#l),i=new R(this.#l);this.#d=t,this.#T=i;let e=this.ttlAutopurge?Array.from({length:this.#l}):void 0;this.#g=e,this.#B=(r,o,c=this.#S.now())=>{i[r]=o!==0?c:0,t[r]=o,s(r,o);},this.#M=r=>{i[r]=t[r]!==0?this.#S.now():0,s(r,t[r]);};let s=this.ttlAutopurge?(r,o)=>{if(e?.[r]&&(clearTimeout(e[r]),e[r]=void 0),o&&o!==0&&e){let c=Math.min(o+1,2147483647),d=setTimeout(()=>{this.#m(r)?(this.#z(this.#i[r],"expire"),e[r]=void 0):s(r,l(r)||1);},c);d.unref&&d.unref(),e[r]=d;}}:()=>{};this.#O=(r,o)=>{if(t[o]){let c=t[o],d=i[o];if(!c||!d)return;r.ttl=c,r.start=d,r.now=n||h();let y=r.now-d;r.remainingTTL=c-y;}};let n=0,h=()=>{let r=this.#S.now();if(this.ttlResolution>0){n=r;let o=setTimeout(()=>n=0,this.ttlResolution);o.unref&&o.unref();}return r};this.getRemainingTTL=r=>{let o=this.#s.get(r);return o===void 0?0:l(o)};let l=r=>{let o=t[r],c=i[r];if(!o||!c)return 1/0;let d=(n||h())-c;return o-d};this.#m=r=>{let o=i[r],c=t[r];return !!c&&!!o&&(n||h())-o>c};}#M=()=>{};#O=()=>{};#B=()=>{};#m=()=>false;#Y(){let t=new R(this.#l);this.#_=0,this.#F=t,this.#W=i=>{this.#_-=t[i],t[i]=0;},this.#H=(i,e,s,n)=>{if(!z(s)){if(this.#e(e))return this.backgroundFetchSize;if(n){if(typeof n!="function")throw new TypeError("sizeCalculation must be a function");if(s=n(e,i),!z(s))throw new TypeError("sizeCalculation return invalid (expect positive integer)")}else throw new TypeError("invalid size value (must be positive integer). When maxSize or maxEntrySize is used, sizeCalculation or size must be set.")}return s},this.#C=(i,e,s)=>{if(t[i]=e,this.#f){let n=this.#f-t[i];for(;this.#_>n;)this.#G(true);}this.#_+=t[i],s&&(s.entrySize=e,s.totalCalculatedSize=this.#_);};}#W=t=>{};#C=(t,i,e)=>{};#H=(t,i,e,s)=>{if(e||s)throw new TypeError("cannot set size without setting maxSize or maxEntrySize on cache");return 0};*#A({allowStale:t=this.allowStale,once:i=true}={}){if(this.#n){let e=this.#w,s=[],n;for(let h=this.#h;this.#N(h);){let l=false;if(i&&(n===void 0&&e!==this.#w&&(n=new Set(s)),n===void 0?s.push(h):n.has(h)?l=true:n.add(h)),!l&&(t||!this.#m(h))&&(yield h),h===this.#o)break;h=this.#u[h];}}}*#E({allowStale:t=this.allowStale,once:i=true}={}){if(this.#n){let e=this.#w,s=[],n;for(let h=this.#o;this.#N(h);){let l=false;i&&(n===void 0&&e!==this.#w&&(n=new Set(s)),n===void 0?s.push(h):n.has(h)?l=true:n.add(h));let r=h===this.#h;if(!l&&(t||!this.#m(h))&&(yield h),h!==this.#h)h=this.#c[h];else {if(r||!i)break;h=this.#o;}}}}#N(t){return t!==void 0&&this.#s.get(this.#i[t])===t}*entries(){for(let t of this.#A())this.#t[t]!==void 0&&this.#i[t]!==void 0&&!this.#e(this.#t[t])&&(yield [this.#i[t],this.#t[t]]);}*rentries(){for(let t of this.#E())this.#t[t]!==void 0&&this.#i[t]!==void 0&&!this.#e(this.#t[t])&&(yield [this.#i[t],this.#t[t]]);}*keys(){for(let t of this.#A()){let i=this.#i[t];i!==void 0&&!this.#e(this.#t[t])&&(yield i);}}*rkeys(){for(let t of this.#E()){let i=this.#i[t];i!==void 0&&!this.#e(this.#t[t])&&(yield i);}}*values(){for(let t of this.#A())this.#t[t]!==void 0&&!this.#e(this.#t[t])&&(yield this.#t[t]);}*rvalues(){for(let t of this.#E())this.#t[t]!==void 0&&!this.#e(this.#t[t])&&(yield this.#t[t]);}[Symbol.iterator](){return this.entries()}[Symbol.toStringTag]="LRUCache";find(t,i={}){for(let e of this.#A()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;if(n!==void 0&&t(n,this.#i[e],this))return this.#x(this.#i[e],i)}}forEach(t,i=this){for(let e of this.#A()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;n!==void 0&&t.call(i,n,this.#i[e],this);}}rforEach(t,i=this){for(let e of this.#E()){let s=this.#t[e],n=this.#e(s)?s.__staleWhileFetching:s;n!==void 0&&t.call(i,n,this.#i[e],this);}}purgeStale(){let t=false;for(let i of this.#E({allowStale:true,once:false}))this.#m(i)&&(this.#z(this.#i[i],"expire"),t=true);return t}info(t){let i=this.#s.get(t);if(i===void 0)return;let e=this.#t[i],s=this.#e(e)?e.__staleWhileFetching:e;if(s===void 0)return;let n={value:s};if(this.#d&&this.#T){let h=this.#d[i],l=this.#T[i];if(h&&l){let r=h-(this.#S.now()-l);n.ttl=r,n.start=Date.now();}}return this.#F&&(n.size=this.#F[i]),n}dump(){let t=[];for(let i of this.#A({allowStale:true})){let e=this.#i[i],s=this.#t[i],n=this.#e(s)?s.__staleWhileFetching:s;if(n===void 0||e===void 0)continue;let h={value:n};if(this.#d&&this.#T){h.ttl=this.#d[i];let l=this.#S.now()-this.#T[i];h.start=Math.floor(Date.now()-l);}this.#F&&(h.size=this.#F[i]),t.unshift([e,h]);}return t}load(t){this.clear();for(let[i,e]of t){let s={...e};if(s.start){let n=Date.now()-s.start;s.start=this.#S.now()-n;}this.#D(i,e.value,s);}}set(t,i,e={}){let{status:s=S.metrics.hasSubscribers?{}:void 0}=e;s&&(s.op="set",s.key=t,i!==void 0&&(s.value=i),s.cache=this);let n=this.#D(t,i,e,void 0,s);return s&&S.metrics.hasSubscribers&&S.metrics.publish(s),n}#D(t,i,e,s,n=e.status){let{ttl:h=this.ttl,start:l,noDisposeOnSet:r=this.noDisposeOnSet,sizeCalculation:o=this.sizeCalculation}=e,c=this.#e(i);if(i===void 0)return n&&(n.set="deleted"),this.delete(t),this;let{noUpdateTTL:d=this.noUpdateTTL}=e;n&&!c&&(n.value=i);let y=this.#H(t,i,e.size||0,o,n);if(this.maxEntrySize&&y>this.maxEntrySize)return this.#z(t,"set"),n&&(n.set="miss",n.maxEntrySizeExceeded=true),this;let f=this.#n===0?void 0:this.#s.get(t);if(f===void 0)f=this.#n===0?this.#h:this.#y.length!==0?this.#y.pop():this.#n===this.#l?this.#G(false):this.#n,this.#i[f]=t,this.#t[f]=i,this.#s.set(t,f),this.#c[this.#h]=f,this.#u[f]=this.#h,this.#h=f,this.#n++,this.#C(f,y,n),n&&(n.set="add"),d=false,this.#L&&!c&&this.#R?.(i,t,"add");else {this.#j(f);let b=this.#t[f];if(i!==b){if(this.#e(b)){if(b!==s&&b.__abortController.abort(new Error("replaced")),!r){let{__staleWhileFetching:_}=b;_!==void 0&&_!==i&&(this.#v&&this.#p?.(_,t,"set"),this.#a&&this.#r?.push([_,t,"set"]));}}else r||(this.#v&&this.#p?.(b,t,"set"),this.#a&&this.#r?.push([b,t,"set"]));if(this.#W(f),this.#C(f,y,n),this.#t[f]=i,!c){let _=b&&this.#e(b)?b.__staleWhileFetching:b,A=_===void 0?"add":i!==_?"replace":"update";n&&(n.set=A,_!==void 0&&(n.oldValue=_)),this.#L&&this.onInsert?.(i,t,A);}}else c||(this.#W(f),this.#C(f,y,n),n&&(n.set="update"),this.#L&&this.onInsert?.(i,t,"update"));}if(h!==0&&!this.#d&&this.#V(),this.#d&&(d||this.#B(f,h,l),n&&this.#O(n,f)),this.#a&&this.#r){let b=this.#r,_;for(;_=b?.shift();)this.#b?.(..._);}return this}pop(){try{for(;this.#n;){let t=this.#t[this.#o];if(this.#G(!0),this.#e(t)){if(t.__staleWhileFetching!==void 0)return t.__staleWhileFetching}else if(t!==void 0)return t}}finally{if(this.#a&&this.#r){let t=this.#r,i;for(;i=t?.shift();)this.#b?.(...i);}}}#G(t){let i=this.#o;this.#w++;let e=this.#i[i],s=this.#t[i],n=this.#e(s);n&&s.__abortController.abort(new Error("evicted"));let h=n?s.__staleWhileFetching:s;return (this.#v||this.#a)&&h!==void 0&&(this.#v&&this.#p?.(h,e,"evict"),this.#a&&this.#r?.push([h,e,"evict"])),this.#W(i),this.#g?.[i]&&(clearTimeout(this.#g[i]),this.#g[i]=void 0),t&&(this.#i[i]=void 0,this.#t[i]=void 0,this.#y.push(i)),this.#n===1?(this.#o=this.#h=0,this.#y.length=0):this.#o=this.#c[i],this.#s.delete(e),this.#n--,i}has(t,i={}){let{status:e=S.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="has",e.key=t,e.cache=this);let s=this.#J(t,i,e);return S.metrics.hasSubscribers&&S.metrics.publish(e),s}#J(t,i={},e=i.status){let{updateAgeOnHas:s=this.updateAgeOnHas}=i,n=this.#s.get(t);if(n!==void 0){let h=this.#t[n];if(this.#e(h)&&h.__staleWhileFetching===void 0)return  false;if(this.#m(n))e&&(e.has="stale",this.#O(e,n));else return s&&this.#M(n),e&&(e.has="hit",this.#O(e,n)),true}else e&&(e.has="miss");return  false}peek(t,i={}){let{status:e=C()?{}:void 0}=i;e&&(e.op="peek",e.key=t,e.cache=this);let s=this.#K(t,i,e);return S.metrics.hasSubscribers&&S.metrics.publish(e),s}#K(t,i,e=i.status){let{allowStale:s=this.allowStale}=i,n=this.#s.get(t);if(n===void 0||!s&&this.#m(n)){e&&(e.peek=n===void 0?"miss":"stale");return}let h=this.#t[n],l=this.#e(h)?h.__staleWhileFetching:h;return e&&(l!==void 0?(e.peek="hit",e.value=l):e.peek="miss"),l}#k(t,i,e,s){let n=i===void 0?void 0:this.#t[i];if(this.#e(n))return n;let h=new AbortController,{signal:l}=e,r=()=>h.abort(l?.reason),o,c=()=>{l?.removeEventListener("abort",r),o&&h.signal.removeEventListener("abort",o);};l?.aborted?h.abort(l.reason):l?.addEventListener("abort",r);let d={signal:h.signal,options:e,context:s},y=false,f,b=(a,m=false)=>{if(!f)return queueMicrotask(()=>b(a,m)),a;if(y&&!m)return e.status&&(e.status.fetchTimedOut=true,e.status.returnedStale=true),f.__staleWhileFetching;c();let{aborted:p}=h.signal,w=e.ignoreFetchAbort&&a!==void 0,F=e.ignoreFetchAbort||!!(e.allowStaleOnFetchAbort&&a!==void 0);if(e.status&&(p&&!m?(e.status.fetchAborted=true,e.status.fetchError=h.signal.reason,w&&(e.status.fetchAbortIgnored=true)):e.status.fetchResolved=true),p&&!w&&!m)return A(h.signal.reason,F);let T=f,g=this.#t[i];return (g===f||g===void 0&&w&&m)&&(a===void 0?T.__staleWhileFetching!==void 0?this.#t[i]=T.__staleWhileFetching:this.#z(t,"fetch"):(e.status&&(e.status.fetchUpdated=true),this.#D(t,a,d.options,T))),a},_=a=>(c(),e.status&&(e.status.fetchRejected=true,e.status.fetchError=a),A(a,false)),A=(a,m)=>{let{aborted:p}=h.signal,w=p&&e.allowStaleOnFetchAbort,F=w||e.allowStaleOnFetchRejection,T=F||e.noDeleteOnFetchRejection,g=f;if(this.#t[i]===f&&(!T||g.__staleWhileFetching===void 0&&!(m&&w)?this.#z(t,"fetch"):w||(this.#t[i]=g.__staleWhileFetching)),F)return e.status&&g.__staleWhileFetching!==void 0&&(e.status.returnedStale=true),g.__staleWhileFetching;if(g.__returned===g)throw a},v=()=>{if(c(),this.#t[i]!==f)return;let a=f;(e.noDeleteOnFetchRejection||e.allowStaleOnFetchRejection)&&a.__staleWhileFetching!==void 0?this.#t[i]=a.__staleWhileFetching:this.#z(t,"fetch");},E=(a,m)=>{let p=this.#U?.(t,n,d),w,{staleFetchTimeout:F}=e;F&&n!==void 0&&p instanceof Promise&&(w=setTimeout(()=>{y=true,a(void 0),a=g=>b(g,true),m=v;},F),w.unref&&w.unref()),o=()=>{c(),!y&&(!e.ignoreFetchAbort||e.allowStaleOnFetchAbort)&&(clearTimeout(w),a(void 0),e.allowStaleOnFetchAbort&&(a=g=>b(g,true),m=v));};let T=o;h.signal.addEventListener("abort",T),h.signal.aborted&&T(),p&&p instanceof Promise?p.then(g=>{clearTimeout(w),a(g===void 0?void 0:g);},g=>{clearTimeout(w),m(g);}):a(p===void 0?void 0:p);};e.status&&(e.status.fetchDispatched=true),f=new Promise(E).then(b,_);let O=Object.assign(f,{__abortController:h,__staleWhileFetching:n,__returned:void 0});return i===void 0?(this.#D(t,O,{...d.options,status:void 0}),i=this.#s.get(t)):this.#t[i]=O,O}#e(t){if(!this.#P)return  false;let i=t;return !!i&&i instanceof Promise&&Object.hasOwn(i,"__staleWhileFetching")&&i.__abortController instanceof AbortController}fetch(t,i={}){let e=S.tracing.hasSubscribers,{status:s=C()?{}:void 0}=i;s&&i.context&&(s.context=i.context);let n=this.#q(t,i,s);return s&&e&&(s.trace=true,S.tracing.tracePromise(()=>n,s).catch(()=>{})),n}async#q(t,i={},e=i.status){let{allowStale:s=this.allowStale,updateAgeOnGet:n=this.updateAgeOnGet,noDeleteOnStaleGet:h=this.noDeleteOnStaleGet,ttl:l=this.ttl,noDisposeOnSet:r=this.noDisposeOnSet,size:o=0,sizeCalculation:c=this.sizeCalculation,noUpdateTTL:d=this.noUpdateTTL,noDeleteOnFetchRejection:y=this.noDeleteOnFetchRejection,allowStaleOnFetchRejection:f=this.allowStaleOnFetchRejection,ignoreFetchAbort:b=this.ignoreFetchAbort,allowStaleOnFetchAbort:_=this.allowStaleOnFetchAbort,staleFetchTimeout:A=this.staleFetchTimeout,context:v,forceRefresh:E=false,signal:O}=i;if(e&&(e.op="fetch",e.key=t,E&&(e.forceRefresh=true),e.cache=this),!this.#P)return e&&(e.fetch="get"),this.#x(t,{allowStale:s,updateAgeOnGet:n,noDeleteOnStaleGet:h,status:e});let a={allowStale:s,updateAgeOnGet:n,noDeleteOnStaleGet:h,ttl:l,noDisposeOnSet:r,size:o,sizeCalculation:c,noUpdateTTL:d,noDeleteOnFetchRejection:y,allowStaleOnFetchRejection:f,allowStaleOnFetchAbort:_,ignoreFetchAbort:b,staleFetchTimeout:A,status:e,signal:O},m=this.#s.get(t);if(m===void 0){e&&(e.fetch="miss");let p=this.#k(t,m,a,v);return p.__returned=p}else {let p=this.#t[m];if(this.#e(p)){let W=s&&p.__staleWhileFetching!==void 0;return e&&(e.fetch="inflight",W&&(e.returnedStale=true)),W?p.__staleWhileFetching:p.__returned=p}let w=this.#m(m);if(!E&&!w)return e&&(e.fetch="hit"),this.#j(m),n&&this.#M(m),e&&this.#O(e,m),p;let F=this.#k(t,m,a,v),g=F.__staleWhileFetching!==void 0&&s;return e&&(e.fetch=w?"stale":"refresh",g&&w&&(e.returnedStale=true)),g?F.__staleWhileFetching:F.__returned=F}}forceFetch(t,i={}){let e=S.tracing.hasSubscribers,{status:s=C()?{}:void 0}=i;s&&i.context&&(s.context=i.context);let n=this.#Q(t,i,s);return s&&e&&(s.trace=true,S.tracing.tracePromise(()=>n,s).catch(()=>{})),n}async#Q(t,i={},e=i.status){let s=await this.#q(t,i,e);if(s===void 0)throw new Error("fetch() returned undefined");return s}memo(t,i={}){let{status:e=S.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="memo",e.key=t,i.context&&(e.context=i.context),e.cache=this);let s=this.#Z(t,i,e);return e&&(e.value=s),S.metrics.hasSubscribers&&S.metrics.publish(e),s}#Z(t,i={},e=i.status){let s=this.#I;if(!s)throw new Error("no memoMethod provided to constructor");let{context:n,status:h=e,forceRefresh:l,...r}=i;h&&l&&(h.forceRefresh=true);let o=this.#x(t,r),c=l||o===void 0;if(h&&(h.memo=c?"miss":"hit",c||(h.value=o)),!c)return o;let d=s(t,o,{options:r,context:n});return h&&(h.value=d),this.#D(t,d,r),d}get(t,i={}){let{status:e=S.metrics.hasSubscribers?{}:void 0}=i;e&&(e.op="get",e.key=t,e.cache=this);let s=this.#x(t,i,e);return e&&(s!==void 0&&(e.value=s),S.metrics.hasSubscribers&&S.metrics.publish(e)),s}#x(t,i={},e=i.status){let{allowStale:s=this.allowStale,updateAgeOnGet:n=this.updateAgeOnGet,noDeleteOnStaleGet:h=this.noDeleteOnStaleGet}=i,l=this.#s.get(t);if(l===void 0){e&&(e.get="miss");return}let r=this.#t[l],o=this.#e(r);return e&&this.#O(e,l),this.#m(l)?o?(e&&(e.get="stale-fetching"),s&&r.__staleWhileFetching!==void 0?(e&&(e.returnedStale=true),r.__staleWhileFetching):void 0):(h||this.#z(t,"expire"),e&&(e.get="stale"),s?(e&&(e.returnedStale=true),r):void 0):(e&&(e.get=o?"fetching":"hit"),this.#j(l),n&&this.#M(l),o?r.__staleWhileFetching:r)}#$(t,i){this.#u[i]=t,this.#c[t]=i;}#j(t){t!==this.#h&&(this.#w++,t===this.#o?this.#o=this.#c[t]:this.#$(this.#u[t],this.#c[t]),this.#$(this.#h,t),this.#h=t);}delete(t){return this.#z(t,"delete")}#z(t,i){S.metrics.hasSubscribers&&S.metrics.publish({op:"delete",delete:i,key:t,cache:this});let e=false;if(this.#n!==0){let s=this.#s.get(t);if(s!==void 0)if(this.#g?.[s]&&(clearTimeout(this.#g[s]),this.#g[s]=void 0),e=true,this.#w++,this.#n===1)this.#X(i);else {this.#W(s);let n=this.#t[s],h=this.#e(n);h&&n.__abortController.abort(new Error("deleted"));let l=h?n.__staleWhileFetching:n;if(l!==void 0&&(this.#v||this.#a)&&(this.#v&&this.#p?.(l,t,i),this.#a&&this.#r?.push([l,t,i])),this.#s.delete(t),this.#i[s]=void 0,this.#t[s]=void 0,s===this.#h)this.#h=this.#u[s];else if(s===this.#o)this.#o=this.#c[s];else {let r=this.#u[s];this.#c[r]=this.#c[s];let o=this.#c[s];this.#u[o]=this.#u[s];}this.#n--,this.#y.push(s);}}if(this.#a&&this.#r?.length){let s=this.#r,n;for(;n=s?.shift();)this.#b?.(...n);}return e}clear(){return this.#X("delete")}#X(t){this.#w++;for(let i of this.#E({allowStale:true})){let e=this.#t[i],s=this.#e(e);s&&e.__abortController.abort(new Error("deleted"));let n=s?e.__staleWhileFetching:e;if(n!==void 0){let h=this.#i[i];this.#v&&this.#p?.(n,h,t),this.#a&&this.#r?.push([n,h,t]);}}if(this.#s.clear(),this.#t.fill(void 0),this.#i.fill(void 0),this.#d&&this.#T){this.#d.fill(0),this.#T.fill(0);for(let i of this.#g??[])i!==void 0&&clearTimeout(i);this.#g?.fill(void 0);}if(this.#F&&this.#F.fill(0),this.#o=0,this.#h=0,this.#y.length=0,this.#_=0,this.#n=0,this.#a&&this.#r){let i=this.#r,e;for(;e=i?.shift();)this.#b?.(...e);}}};index_min$1.LRUCache=j;
-	
-	return index_min$1;
+function requireIndex_min$2 () {
+	if (hasRequiredIndex_min$2) return index_min$2;
+	hasRequiredIndex_min$2 = 1;
+	(function (exports) {
+var e=(e,t)=>()=>(t||(e((t={exports:{}}).exports,t,t.exports),e=null),t.exports),t=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.tracing=e.metrics=void 0;let t={hasSubscribers:false};e.metrics=t,e.tracing=t;})),n=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.defaultPerf=void 0,e.defaultPerf=typeof performance==`object`&&performance&&typeof performance.now==`function`?performance:Date;}));Object.defineProperty(exports,"__esModule",{value:true}),exports.LRUCache=void 0;const r=t(),i=n(),a=()=>r.metrics.hasSubscribers||r.tracing.hasSubscribers,o=Object.freeze({}),s=/* @__PURE__ */ new Set,c=typeof process==`object`&&process?process:{},l=(e,t,n,r)=>{typeof c.emitWarning==`function`?c.emitWarning(e,t,n,r):console.error(`[${n}] ${t}: ${e}`);},u=e=>!s.has(e),d=e=>!!e&&e===Math.floor(e)&&e>0&&isFinite(e),f=e=>d(e)?e<=256?Uint8Array:e<=2**16?Uint16Array:e<=2**32?Uint32Array:e<=2**53-1?p:null:null;var p=class extends Array{constructor(e){super(e),this.fill(0);}},m=class e{heap;length;static#e=false;static create(t){let n=f(t);if(!n)return [];e.#e=true;let r=new e(t,n);return e.#e=false,r}constructor(t,n){if(!e.#e)throw TypeError(`instantiate Stack using Stack.create(n)`);this.heap=new n(t),this.length=0;}push(e){this.heap[this.length++]=e;}pop(){return this.heap[--this.length]}},h=class e{#e;#t;#n;#r;#i;#a;#o;#s;get perf(){return this.#s}ttl;ttlResolution;ttlAutopurge;updateAgeOnGet;updateAgeOnHas;allowStale;noDisposeOnSet;noUpdateTTL;maxEntrySize;sizeCalculation;noDeleteOnFetchRejection;noDeleteOnStaleGet;allowStaleOnFetchAbort;allowStaleOnFetchRejection;ignoreFetchAbort;staleFetchTimeout;backgroundFetchSize;#c;#l=0;#u;#d;#f;#p;#m;#h;#g;#_;#v;#y;#b;#x;#S;#C;#w;#T;#E;#D;static unsafeExposeInternals(e){return {starts:e.#x,ttls:e.#S,autopurgeTimers:e.#C,sizes:e.#b,keyMap:e.#d,keyList:e.#f,valList:e.#p,next:e.#m,prev:e.#h,get head(){return e.#g},get tail(){return e.#_},free:e.#v,isBackgroundFetch:t=>e.#G(t),backgroundFetch:(t,n,r,i)=>e.#W(t,n,r,i),moveToTail:t=>e.#Z(t),indexes:t=>e.#L(t),rindexes:t=>e.#R(t),isStale:t=>e.#M(t)}}get max(){return this.#e}get maxSize(){return this.#t}get calculatedSize(){return this.#u}get size(){return this.#c}get fetchMethod(){return this.#a}get memoMethod(){return this.#o}get dispose(){return this.#n}get onInsert(){return this.#r}get disposeAfter(){return this.#i}constructor(t){let{max:n=0,ttl:r=0,ttlResolution:a=1,ttlAutopurge:o,updateAgeOnGet:c,updateAgeOnHas:p,allowStale:h,dispose:g,onInsert:_,disposeAfter:v,noDisposeOnSet:y,noUpdateTTL:b,maxSize:x=0,maxEntrySize:S=0,sizeCalculation:C,fetchMethod:w,memoMethod:T,noDeleteOnFetchRejection:E,noDeleteOnStaleGet:D,allowStaleOnFetchRejection:O,allowStaleOnFetchAbort:k,ignoreFetchAbort:A,staleFetchTimeout:j=0,backgroundFetchSize:M=1,perf:N}=t;if(M!==0&&!d(M))throw TypeError(`backgroundFetchSize must be a nonnegative integer`);if(this.backgroundFetchSize=M,N!==void 0&&typeof N?.now!=`function`)throw TypeError(`perf option must have a now() method if specified`);if(this.#s=N??i.defaultPerf,n!==0&&!d(n))throw TypeError(`max option must be a nonnegative integer`);let P=n?f(n):Array;if(!P)throw Error(`invalid max value: `+n);if(this.#e=n,this.#t=x,this.maxEntrySize=S===0?this.#t:S,this.sizeCalculation=C,this.sizeCalculation){if(!this.#t&&!this.maxEntrySize)throw TypeError(`cannot set sizeCalculation without setting maxSize or maxEntrySize`);if(typeof this.sizeCalculation!=`function`)throw TypeError(`sizeCalculation set to non-function`)}if(T!==void 0&&typeof T!=`function`)throw TypeError(`memoMethod must be a function if defined`);if(this.#o=T,w!==void 0&&typeof w!=`function`)throw TypeError(`fetchMethod must be a function if specified`);this.#a=w,this.#T=!!w,this.#d=/* @__PURE__ */ new Map;let F=[];if(F.length=n,F.fill(void 0),this.#f=F,this.#p=F.slice(),this.#m=new P(n),this.#h=new P(n),this.#g=0,this.#_=0,this.#v=m.create(n),this.#c=0,this.#u=0,typeof g==`function`&&(this.#n=g),typeof _==`function`&&(this.#r=_),typeof v==`function`?(this.#i=v,this.#y=[]):(this.#i=void 0,this.#y=void 0),this.#w=!!this.#n,this.#D=!!this.#r,this.#E=!!this.#i,this.noDisposeOnSet=!!y,this.noUpdateTTL=!!b,this.noDeleteOnFetchRejection=!!E,this.allowStaleOnFetchRejection=!!O,this.allowStaleOnFetchAbort=!!k,this.ignoreFetchAbort=!!A,this.staleFetchTimeout=j,j!==0&&!d(j))throw TypeError(`staleFetchTimeout must be a positive integer if specified`);if(this.maxEntrySize!==0){if(this.#t!==0&&!d(this.#t))throw TypeError(`maxSize must be a positive integer if specified`);if(!d(this.maxEntrySize))throw TypeError(`maxEntrySize must be a positive integer if specified`);if(this.#t!==0&&this.maxEntrySize>this.#t)throw TypeError(`maxEntrySize cannot be larger than maxSize`);this.#N();}if(this.allowStale=!!h,this.noDeleteOnStaleGet=!!D,this.updateAgeOnGet=!!c,this.updateAgeOnHas=!!p,this.ttlResolution=d(a)||a===0?a:1,this.ttlAutopurge=!!o,this.ttl=r,r!==0){if(!d(r))throw TypeError(`ttl must be a positive integer if specified`);this.#O();}if(this.#e===0&&this.ttl===0&&this.#t===0)throw TypeError(`At least one of max, maxSize, or ttl is required`);if(!this.ttlAutopurge&&!this.#e&&!this.#t){let t=`LRU_CACHE_UNBOUNDED`;u(t)&&(s.add(t),l(`TTL caching without ttlAutopurge, max, or maxSize can result in unbounded memory consumption.`,`UnboundedCacheWarning`,t,e));}}getRemainingTTL(e){return this.#d.has(e)?1/0:0}#O(){let e=new p(this.#e),t=new p(this.#e);this.#S=e,this.#x=t;let n=this.ttlAutopurge?Array.from({length:this.#e}):void 0;this.#C=n,this.#j=(n,i,a=this.#s.now())=>{t[n]=i===0?0:a,e[n]=i,r(n,i);},this.#k=n=>{t[n]=e[n]===0?0:this.#s.now(),r(n,e[n]);};let r=this.ttlAutopurge?(e,t)=>{if(n?.[e]&&(clearTimeout(n[e]),n[e]=void 0),t&&t!==0&&n){let i=Math.min(t+1,2**31-1),a=setTimeout(()=>{this.#M(e)?(this.#Q(e),n[e]=void 0):r(e,o(e)||1);},i);a.unref&&a.unref(),n[e]=a;}}:()=>{};this.#A=(n,r)=>{if(e[r]){let o=e[r],s=t[r];n.ttl=o,n.start=s,n.now=i||a(),n.remainingTTL=o-(n.now-s);}};let i=0,a=()=>{let e=this.#s.now();if(this.ttlResolution>0){i=e;let t=setTimeout(()=>i=0,this.ttlResolution);t.unref&&t.unref();}return e};this.getRemainingTTL=e=>{let t=this.#d.get(e);return t===void 0?0:o(t)};let o=n=>{let r=e[n];if(!r)return 1/0;let o=t[n];return r-((i||a())-o)};this.#M=n=>{let r=t[n],o=e[n];return !!o&&(i||a())-r>o};}#k=()=>{};#A=()=>{};#j=()=>{};#M=()=>false;#N(){let e=new p(this.#e);this.#u=0,this.#b=e,this.#P=t=>{this.#u-=e[t],e[t]=0;},this.#I=(e,t,n,r)=>{if(!d(n)){if(this.#G(t))return this.backgroundFetchSize;if(r){if(typeof r!=`function`)throw TypeError(`sizeCalculation must be a function`);if(n=r(t,e),!d(n))throw TypeError(`sizeCalculation return invalid (expect positive integer)`)}else throw TypeError(`invalid size value (must be positive integer). When maxSize or maxEntrySize is used, sizeCalculation or size must be set.`)}return n},this.#F=(t,n,r)=>{if(e[t]=n,this.#t){let n=this.#t-e[t];for(;this.#u>n;)this.#V(true);}this.#u+=e[t],r&&(r.entrySize=n,r.totalCalculatedSize=this.#u);};}#P=e=>{};#F=(e,t,n)=>{};#I=(e,t,n,r)=>{if(n||r)throw TypeError(`cannot set size without setting maxSize or maxEntrySize on cache`);return 0};*#L({allowStale:e=this.allowStale,once:t=true}={}){if(this.#c){let n=this.#l,r=[],i;for(let a=this.#_;this.#z(a);){let o=false;if(t&&(i===void 0&&n!==this.#l&&(i=new Set(r)),i===void 0?r.push(a):i.has(a)?o=true:i.add(a)),o||!e&&this.#M(a)||(yield a),a===this.#g)break;a=this.#h[a];}}}*#R({allowStale:e=this.allowStale,once:t=true}={}){if(this.#c){let n=this.#l,r=[],i;for(let a=this.#g;this.#z(a);){let o=false;t&&(i===void 0&&n!==this.#l&&(i=new Set(r)),i===void 0?r.push(a):i.has(a)?o=true:i.add(a));let s=a===this.#_;if(o||!e&&this.#M(a)||(yield a),a!==this.#_)a=this.#m[a];else if(s||!t)break;else a=this.#g;}}}#z(e){return e!==void 0&&this.#d.get(this.#f[e])===e}*entries(){for(let e of this.#L())this.#p[e]!==void 0&&this.#f[e]!==void 0&&!this.#G(this.#p[e])&&(yield [this.#f[e],this.#p[e]]);}*rentries(){for(let e of this.#R())this.#p[e]!==void 0&&this.#f[e]!==void 0&&!this.#G(this.#p[e])&&(yield [this.#f[e],this.#p[e]]);}*keys(){for(let e of this.#L()){let t=this.#f[e];t!==void 0&&!this.#G(this.#p[e])&&(yield t);}}*rkeys(){for(let e of this.#R()){let t=this.#f[e];t!==void 0&&!this.#G(this.#p[e])&&(yield t);}}*values(){for(let e of this.#L())this.#p[e]!==void 0&&!this.#G(this.#p[e])&&(yield this.#p[e]);}*rvalues(){for(let e of this.#R())this.#p[e]!==void 0&&!this.#G(this.#p[e])&&(yield this.#p[e]);}[Symbol.iterator](){return this.entries()}[Symbol.toStringTag]=`LRUCache`;find(e,t={}){for(let n of this.#L()){let r=this.#p[n],i=this.#G(r)?r.__staleWhileFetching:r;if(i!==void 0&&e(i,this.#f[n],this))return this.#Y(this.#f[n],t)}}forEach(e,t=this){if(!this.#c)return;let n=this.allowStale,r=this.#l,i=[],a;for(let o=this.#_;this.#z(o);){let s=false;if(a===void 0&&r!==this.#l&&(a=new Set(i)),a===void 0?i.push(o):a.has(o)?s=true:a.add(o),!s&&(n||!this.#M(o))){let n=this.#p[o],r=this.#G(n)?n.__staleWhileFetching:n;r!==void 0&&e.call(t,r,this.#f[o],this);}if(o===this.#g)break;o=this.#h[o];}}rforEach(e,t=this){if(!this.#c)return;let n=this.allowStale,r=this.#l,i=[],a;for(let o=this.#g;this.#z(o);){let s=false;a===void 0&&r!==this.#l&&(a=new Set(i)),a===void 0?i.push(o):a.has(o)?s=true:a.add(o);let c=o===this.#_;if(!s&&(n||!this.#M(o))){let n=this.#p[o],r=this.#G(n)?n.__staleWhileFetching:n;r!==void 0&&e.call(t,r,this.#f[o],this);}if(o!==this.#_)o=this.#m[o];else if(c)break;else o=this.#g;}}purgeStale(){let e=false;for(let t of this.#R({allowStale:true,once:false}))this.#M(t)&&(this.#Q(t),e=true);return e}info(e){let t=this.#d.get(e);if(t===void 0)return;let n=this.#p[t],r=this.#G(n)?n.__staleWhileFetching:n;if(r===void 0)return;let i={value:r};if(this.#S&&this.#x){let e=this.#S[t];if(e){let n=this.#x[t];i.ttl=e-(this.#s.now()-n),i.start=Date.now();}}return this.#b&&(i.size=this.#b[t]),i}dump(){let e=[];for(let t of this.#L({allowStale:true})){let n=this.#f[t],r=this.#p[t],i=this.#G(r)?r.__staleWhileFetching:r;if(i===void 0||n===void 0)continue;let a={value:i};if(this.#S&&this.#x){a.ttl=this.#S[t];let e=this.#s.now()-this.#x[t];a.start=Math.floor(Date.now()-e);}this.#b&&(a.size=this.#b[t]),e.unshift([n,a]);}return e}load(e){this.clear();for(let[t,n]of e){let e={...n};if(e.start){let t=Date.now()-e.start;e.start=this.#s.now()-t;}this.#B(t,n.value,e);}}set(e,t,n=o){let{status:i=r.metrics.hasSubscribers?{}:void 0}=n;i&&(i.op=`set`,i.key=e,t!==void 0&&(i.value=t),i.cache=this);let a=this.#B(e,t,n,void 0,i);return i&&r.metrics.hasSubscribers&&r.metrics.publish(i),a}#B(e,t,n,r,i=n.status){let{ttl:a=this.ttl,start:o,noDisposeOnSet:s=this.noDisposeOnSet,sizeCalculation:c=this.sizeCalculation}=n,l=this.#G(t);if(t===void 0)return i&&(i.set=`deleted`),this.delete(e),this;let{noUpdateTTL:u=this.noUpdateTTL}=n;i&&!l&&(i.value=t);let d=this.#I(e,t,n.size||0,c,i);if(this.maxEntrySize&&d>this.maxEntrySize)return this.#$(e,`set`),i&&(i.set=`miss`,i.maxEntrySizeExceeded=true),this;let f=this.#c===0?void 0:this.#d.get(e);if(f===void 0)f=this.#c===0?this.#_:this.#v.length===0?this.#c===this.#e?this.#V(false):this.#c:this.#v.pop(),this.#f[f]=e,this.#p[f]=t,this.#d.set(e,f),this.#m[this.#_]=f,this.#h[f]=this.#_,this.#_=f,this.#c++,this.#F(f,d,i),i&&(i.set=`add`),u=false,this.#D&&!l&&this.#r?.(t,e,`add`);else {this.#Z(f);let n=this.#p[f];if(t!==n){if(this.#G(n)){if(n!==r&&n.__abortController.abort(/* @__PURE__ */ Error(`replaced`)),n.__staleWhileFetching===void 0&&(u=false),!s){let{__staleWhileFetching:r}=n;r!==void 0&&r!==t&&(this.#w&&this.#n?.(r,e,`set`),this.#E&&this.#y?.push([r,e,`set`]));}}else s||(this.#w&&this.#n?.(n,e,`set`),this.#E&&this.#y?.push([n,e,`set`]));if(this.#P(f),this.#F(f,d,i),this.#p[f]=t,!l){let r=n&&this.#G(n)?n.__staleWhileFetching:n,a=r===void 0?`add`:t===r?`update`:`replace`;i&&(i.set=a,r!==void 0&&(i.oldValue=r)),this.#D&&this.onInsert?.(t,e,a);}}else l||(this.#P(f),this.#F(f,d,i),i&&(i.set=`update`),this.#D&&this.onInsert?.(t,e,`update`));}if(a!==0&&!this.#S&&this.#O(),this.#S&&(u||this.#j(f,a,o),i&&this.#A(i,f)),this.#E&&this.#y){let e=this.#y,t;for(;t=e?.shift();)this.#i?.(...t);}return this}pop(){try{for(;this.#c;){let e=this.#p[this.#g];if(this.#V(!0),this.#G(e)){if(e.__staleWhileFetching!==void 0)return e.__staleWhileFetching}else if(e!==void 0)return e}}finally{if(this.#E&&this.#y){let e=this.#y,t;for(;t=e?.shift();)this.#i?.(...t);}}}#V(e){let t=this.#g;this.#l++;let n=this.#f[t],r=this.#p[t],i=this.#G(r);i&&r.__abortController.abort(/* @__PURE__ */ Error(`evicted`));let a=i?r.__staleWhileFetching:r;return (this.#w||this.#E)&&a!==void 0&&(this.#w&&this.#n?.(a,n,`evict`),this.#E&&this.#y?.push([a,n,`evict`])),this.#P(t),this.#C?.[t]&&(clearTimeout(this.#C[t]),this.#C[t]=void 0),e&&(this.#f[t]=void 0,this.#p[t]=void 0,this.#v.push(t)),this.#c===1?(this.#g=this.#_=0,this.#v.length=0):this.#g=this.#m[t],this.#d.delete(n),this.#c--,t}has(e,t={}){let{status:n=r.metrics.hasSubscribers?{}:void 0}=t;n&&(n.op=`has`,n.key=e,n.cache=this);let i=this.#H(e,t,n);return r.metrics.hasSubscribers&&r.metrics.publish(n),i}#H(e,t={},n=t.status){let{updateAgeOnHas:r=this.updateAgeOnHas}=t,i=this.#d.get(e);if(i!==void 0){let e=this.#p[i];if(this.#G(e)&&e.__staleWhileFetching===void 0)return  false;if(this.#M(i))n&&(n.has=`stale`,this.#A(n,i));else return r&&this.#k(i),n&&(n.has=`hit`,this.#A(n,i)),true}else n&&(n.has=`miss`);return  false}peek(e,t={}){let{status:n=a()?{}:void 0}=t;n&&(n.op=`peek`,n.key=e,n.cache=this);let i=this.#U(e,t,n);return r.metrics.hasSubscribers&&r.metrics.publish(n),i}#U(e,t,n=t.status){let{allowStale:r=this.allowStale}=t,i=this.#d.get(e);if(i===void 0||!r&&this.#M(i)){n&&(n.peek=i===void 0?`miss`:`stale`);return}let a=this.#p[i],o=this.#G(a)?a.__staleWhileFetching:a;return n&&(o===void 0?n.peek=`miss`:(n.peek=`hit`,n.value=o)),o}#W(e,t,n,r){let i=t===void 0?void 0:this.#p[t];if(this.#G(i))return i;let a=new AbortController,{signal:o}=n,s=()=>a.abort(o?.reason),c,l=()=>{o?.removeEventListener(`abort`,s),c&&a.signal.removeEventListener(`abort`,c);};o?.aborted?a.abort(o.reason):o?.addEventListener(`abort`,s);let u={signal:a.signal,options:n,context:r},d=false,f,p=(r,i=false)=>{if(!f)return queueMicrotask(()=>p(r,i)),r;if(d&&!i)return n.status&&(n.status.fetchTimedOut=true,n.status.returnedStale=true),f.__staleWhileFetching;l();let{aborted:o}=a.signal,s=n.ignoreFetchAbort&&r!==void 0,c=n.ignoreFetchAbort||!!(n.allowStaleOnFetchAbort&&r!==void 0);if(n.status&&(o&&!i?(n.status.fetchAborted=true,n.status.fetchError=a.signal.reason,s&&(n.status.fetchAbortIgnored=true)):n.status.fetchResolved=true),o&&!s&&!i)return h(a.signal.reason,c);let m=f,g=this.#p[t];return (g===f||g===void 0&&s&&i)&&(r===void 0?m.__staleWhileFetching===void 0?this.#$(e,`fetch`):this.#p[t]=m.__staleWhileFetching:(n.status&&(n.status.fetchUpdated=true),this.#B(e,r,u.options,m))),r},m=e=>(l(),n.status&&(n.status.fetchRejected=true,n.status.fetchError=e),h(e,false)),h=(r,i)=>{let{aborted:o}=a.signal,s=o&&n.allowStaleOnFetchAbort,c=s||n.allowStaleOnFetchRejection,l=c||n.noDeleteOnFetchRejection,u=f;if(this.#p[t]===f&&(!l||u.__staleWhileFetching===void 0&&!(i&&s)?this.#$(e,`fetch`):s||(this.#p[t]=u.__staleWhileFetching)),c)return n.status&&u.__staleWhileFetching!==void 0&&(n.status.returnedStale=true),u.__staleWhileFetching;if(u.__returned===u)throw r},g=()=>{if(l(),this.#p[t]!==f)return;let r=f;(n.noDeleteOnFetchRejection||n.allowStaleOnFetchRejection)&&r.__staleWhileFetching!==void 0?this.#p[t]=r.__staleWhileFetching:this.#$(e,`fetch`);},_=(t,r)=>{let o=this.#a?.(e,i,u),s,{staleFetchTimeout:f}=n;f&&i!==void 0&&o instanceof Promise&&(s=setTimeout(()=>{d=true,t(void 0),t=e=>p(e,true),r=g;},f)).unref&&s.unref(),c=()=>{l(),d||(!n.ignoreFetchAbort||n.allowStaleOnFetchAbort)&&(clearTimeout(s),t(void 0),n.allowStaleOnFetchAbort&&(t=e=>p(e,true),r=g));};let m=c;a.signal.addEventListener(`abort`,m),a.signal.aborted&&m(),o&&o instanceof Promise?o.then(e=>{clearTimeout(s),t(e===void 0?void 0:e);},e=>{clearTimeout(s),r(e);}):t(o===void 0?void 0:o);};n.status&&(n.status.fetchDispatched=true),f=new Promise(_).then(p,m);let v=Object.assign(f,{__abortController:a,__staleWhileFetching:i,__returned:void 0});return t===void 0?(this.#B(e,v,{...u.options,status:void 0,ttl:0}),t=this.#d.get(e)):this.#p[t]=v,v}#G(e){if(!this.#T)return  false;let t=e;return !!t&&t instanceof Promise&&Object.hasOwn(t,`__staleWhileFetching`)&&t.__abortController instanceof AbortController}fetch(e,t={}){let n=r.tracing.hasSubscribers,{status:i=a()?{}:void 0}=t;i&&t.context!==void 0&&(i.context=t.context);let o=this.#K(e,t,i);return i&&n&&(i.trace=true,r.tracing.tracePromise(()=>o,i).catch(()=>{})),o}async#K(e,t={},n=t.status){let{allowStale:r=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:a=this.noDeleteOnStaleGet,ttl:o=this.ttl,noDisposeOnSet:s=this.noDisposeOnSet,size:c=0,sizeCalculation:l=this.sizeCalculation,noUpdateTTL:u=this.noUpdateTTL,noDeleteOnFetchRejection:d=this.noDeleteOnFetchRejection,allowStaleOnFetchRejection:f=this.allowStaleOnFetchRejection,ignoreFetchAbort:p=this.ignoreFetchAbort,allowStaleOnFetchAbort:m=this.allowStaleOnFetchAbort,staleFetchTimeout:h=this.staleFetchTimeout,context:g,forceRefresh:_=false,signal:v}=t;if(n&&(n.op=`fetch`,n.key=e,_&&(n.forceRefresh=true),n.cache=this),!this.#T)return n&&(n.fetch=`get`),this.#Y(e,{allowStale:r,updateAgeOnGet:i,noDeleteOnStaleGet:a,status:n});let y={allowStale:r,updateAgeOnGet:i,noDeleteOnStaleGet:a,ttl:o,noDisposeOnSet:s,size:c,sizeCalculation:l,noUpdateTTL:u,noDeleteOnFetchRejection:d,allowStaleOnFetchRejection:f,allowStaleOnFetchAbort:m,ignoreFetchAbort:p,staleFetchTimeout:h,status:n,signal:v},b=this.#d.get(e);if(b===void 0){n&&(n.fetch=`miss`);let t=this.#W(e,b,y,g);return t.__returned=t}{let t=this.#p[b];if(this.#G(t)){let e=r&&t.__staleWhileFetching!==void 0;return n&&(n.fetch=`inflight`,e&&(n.returnedStale=true)),e?t.__staleWhileFetching:t.__returned=t}let a=this.#M(b);if(!_&&!a)return n&&(n.fetch=`hit`),this.#Z(b),i&&this.#k(b),n&&this.#A(n,b),t;let o=this.#W(e,b,y,g),s=o.__staleWhileFetching!==void 0&&r;return n&&(n.fetch=a?`stale`:`refresh`,s&&a&&(n.returnedStale=true)),s?o.__staleWhileFetching:o.__returned=o}}forceFetch(e,t={}){let n=r.tracing.hasSubscribers,{status:i=a()?{}:void 0}=t;i&&t.context!==void 0&&(i.context=t.context);let o=this.#q(e,t,i);return i&&n&&(i.trace=true,r.tracing.tracePromise(()=>o,i).catch(()=>{})),o}async#q(e,t={},n=t.status){let r=await this.#K(e,t,n);if(r===void 0)throw Error(`fetch() returned undefined`);return r}memo(e,t={}){let{status:n=r.metrics.hasSubscribers?{}:void 0}=t;n&&(n.op=`memo`,n.key=e,t.context!==void 0&&(n.context=t.context),n.cache=this);let i=this.#J(e,t,n);return n&&(n.value=i),r.metrics.hasSubscribers&&r.metrics.publish(n),i}#J(e,t={},n=t.status){let r=this.#o;if(!r)throw Error(`no memoMethod provided to constructor`);let{context:i,status:a=n,forceRefresh:o,...s}=t;a&&o&&(a.forceRefresh=true);let c=this.#Y(e,s),l=o||c===void 0;if(a&&(a.memo=l?`miss`:`hit`,l||(a.value=c)),!l)return c;let u=r(e,c,{options:s,context:i});return a&&(a.value=u),this.#B(e,u,s),u}get(e,t=o){let{status:n=r.metrics.hasSubscribers?{}:void 0}=t;n&&(n.op=`get`,n.key=e,n.cache=this);let i=this.#Y(e,t,n);return n&&(i!==void 0&&(n.value=i),r.metrics.hasSubscribers&&r.metrics.publish(n)),i}#Y(e,t={},n=t.status){let{allowStale:r=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:a=this.noDeleteOnStaleGet}=t,o=this.#d.get(e);if(o===void 0){n&&(n.get=`miss`);return}let s=this.#p[o],c=this.#G(s);return n&&this.#A(n,o),this.#M(o)?c?(n&&(n.get=`stale-fetching`),r&&s.__staleWhileFetching!==void 0?(n&&(n.returnedStale=true),s.__staleWhileFetching):void 0):(a||this.#$(e,`expire`),n&&(n.get=`stale`),r?(n&&(n.returnedStale=true),s):void 0):(n&&(n.get=c?`fetching`:`hit`),this.#Z(o),i&&this.#k(o),c?s.__staleWhileFetching:s)}#X(e,t){this.#h[t]=e,this.#m[e]=t;}#Z(e){e!==this.#_&&(this.#l++,e===this.#g?this.#g=this.#m[e]:this.#X(this.#h[e],this.#m[e]),this.#X(this.#_,e),this.#_=e);}delete(e){return this.#$(e,`delete`)}#Q(e){let t=this.#f[e],n=this.#p[e];if(!this.#G(n)){this.#$(t,`expire`);return}let r=n.__staleWhileFetching;n.__staleWhileFetching=void 0,this.#j(e,0),this.#w&&this.#n?.(r,t,`expire`),this.#E&&this.#i?.(r,t,`expire`);}#$(e,t){r.metrics.hasSubscribers&&r.metrics.publish({op:`delete`,delete:t,key:e,cache:this});let n=false;if(this.#c!==0){let r=this.#d.get(e);if(r!==void 0){if(this.#C?.[r]&&(clearTimeout(this.#C[r]),this.#C[r]=void 0),n=true,this.#l++,this.#c===1)this.#ee(t);else {this.#P(r);let n=this.#p[r],i=this.#G(n);i&&n.__abortController.abort(/* @__PURE__ */ Error(`deleted`));let a=i?n.__staleWhileFetching:n;if(a!==void 0&&(this.#w||this.#E)&&(this.#w&&this.#n?.(a,e,t),this.#E&&this.#y?.push([a,e,t])),this.#d.delete(e),this.#f[r]=void 0,this.#p[r]=void 0,r===this.#_)this.#_=this.#h[r];else if(r===this.#g)this.#g=this.#m[r];else {let e=this.#h[r];this.#m[e]=this.#m[r];let t=this.#m[r];this.#h[t]=this.#h[r];}this.#c--,this.#v.push(r);}}}if(this.#E&&this.#y?.length){let e=this.#y,t;for(;t=e?.shift();)this.#i?.(...t);}return n}clear(){return this.#ee(`delete`)}#ee(e){this.#l++;for(let t of this.#R({allowStale:true})){let n=this.#p[t],r=this.#G(n);r&&n.__abortController.abort(/* @__PURE__ */ Error(`deleted`));let i=r?n.__staleWhileFetching:n;if(i!==void 0){let n=this.#f[t];this.#w&&this.#n?.(i,n,e),this.#E&&this.#y?.push([i,n,e]);}}if(this.#d.clear(),this.#p.fill(void 0),this.#f.fill(void 0),this.#S&&this.#x){this.#S.fill(0),this.#x.fill(0);for(let e of this.#C??[])e!==void 0&&clearTimeout(e);this.#C?.fill(void 0);}if(this.#b&&this.#b.fill(0),this.#g=0,this.#_=0,this.#v.length=0,this.#u=0,this.#c=0,this.#E&&this.#y){let e=this.#y,t;for(;t=e?.shift();)this.#i?.(...t);}}};exports.LRUCache=h;
+		
+	} (index_min$2));
+	return index_min$2;
 }
 
 var hasRequiredMemoization;
@@ -120407,7 +120429,7 @@ function requireMemoization () {
 	hasRequiredMemoization = 1;
 	(function (module) {
 
-		const { LRUCache } = /*@__PURE__*/ requireIndex_min$1();
+		const { LRUCache } = /*@__PURE__*/ requireIndex_min$2();
 
 		const MEMOIZED = new LRUCache({
 		  max: 500,
@@ -120490,7 +120512,7 @@ var hasRequiredLib$6;
 function requireLib$6 () {
 	if (hasRequiredLib$6) return lib$4;
 	hasRequiredLib$6 = 1;
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const EE = require$$0__default$1.EventEmitter;
 	const fs = fs__default$1;
 
@@ -121115,7 +121137,7 @@ function requireGet () {
 	(function (module) {
 
 		const Collect = requireMinipassCollect();
-		const { Minipass } = requireCommonjs$6();
+		const { Minipass } = requireCommonjs$2();
 		const Pipeline = requireMinipassPipeline();
 
 		const index = requireEntryIndex();
@@ -121301,7 +121323,7 @@ function requireWrite () {
 	const contentPath = requirePath();
 	const fs = require$$0$h;
 	const { moveFile } = requireLib$7();
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const Pipeline = requireMinipassPipeline();
 	const Flush = requireMinipassFlush();
 	const path = path__default$1;
@@ -121594,19 +121616,19 @@ function requirePut () {
 
 var rm = {exports: {}};
 
-var index_min = {};
+var index_min$1 = {};
 
-var hasRequiredIndex_min;
+var hasRequiredIndex_min$1;
 
-function requireIndex_min () {
-	if (hasRequiredIndex_min) return index_min;
-	hasRequiredIndex_min = 1;
+function requireIndex_min$1 () {
+	if (hasRequiredIndex_min$1) return index_min$1;
+	hasRequiredIndex_min$1 = 1;
 	(function (exports) {
 var M=(r,t)=>()=>{try{return t||r((t={exports:{}}).exports,t),t.exports}catch(e){throw t=0,e}};var ys=M(tt=>{"use strict";Object.defineProperty(tt,"__esModule",{value:!0});tt.range=tt.balanced=void 0;var Fi=(r,t,e)=>{let s=r instanceof RegExp?bs(r,e):r,i=t instanceof RegExp?bs(t,e):t,n=s!==null&&i!=null&&(0,tt.range)(s,i,e);return n&&{start:n[0],end:n[1],pre:e.slice(0,n[0]),body:e.slice(n[0]+s.length,n[1]),post:e.slice(n[1]+i.length)}};tt.balanced=Fi;var bs=(r,t)=>{let e=t.match(r);return e?e[0]:null},Ni=(r,t,e)=>{let s,i,n,o,h,a=e.indexOf(r),l=e.indexOf(t,a+1),c=a;if(a>=0&&l>0){if(r===t)return [a,l];for(s=[],n=e.length;c>=0&&!h;){if(c===a)s.push(c),a=e.indexOf(r,c+1);else if(s.length===1){let u=s.pop();u!==void 0&&(h=[u,l]);}else i=s.pop(),i!==void 0&&i<n&&(n=i,o=l),l=e.indexOf(t,c+1);c=a<l&&a>=0?a:l;}s.length&&o!==void 0&&(h=[n,o]);}return h};tt.range=Ni;});var xs=M(T=>{"use strict";Object.defineProperty(T,"__esModule",{value:!0});T.EXPANSION_MAX_REWRITES=T.EXPANSION_MAX_DEPTH=T.EXPANSION_MAX_LENGTH=T.EXPANSION_MAX=void 0;T.expand=Ki;var Ss=ys(),vs="\0SLASH"+Math.random()+"\0",_s="\0OPEN"+Math.random()+"\0",Me="\0CLOSE"+Math.random()+"\0",Es="\0COMMA"+Math.random()+"\0",Os="\0PERIOD"+Math.random()+"\0",ji=new RegExp(vs,"g"),Di=new RegExp(_s,"g"),Li=new RegExp(Me,"g"),Wi=new RegExp(Es,"g"),zi=new RegExp(Os,"g"),Bi=/\\\\/g,Gi=/\\{/g,Ii=/\\}/g,$i=/\\,/g,Ui=/\\\./g;T.EXPANSION_MAX=1e5;T.EXPANSION_MAX_LENGTH=4e6;T.EXPANSION_MAX_DEPTH=1e3;T.EXPANSION_MAX_REWRITES=1e3;function Ee(r){return isNaN(r)?r.charCodeAt(0):parseInt(r,10)}function qi(r){return r.replace(Bi,vs).replace(Gi,_s).replace(Ii,Me).replace($i,Es).replace(Ui,Os)}function Xi(r){return r.replace(ji,"\\").replace(Di,"{").replace(Li,"}").replace(Wi,",").replace(zi,".")}function Oe(r,t){for(let e=0;e<t.length;e++)r.push(t[e]);}function Hi(r){let t=[],e="";for(;;){let s=(0,Ss.balanced)("{","}",r);if(!s){let a=r.split(",");return a[0]=e+a[0],Oe(t,a),t}let{pre:i,body:n,post:o}=s,h=i.split(",");if(h[0]=e+h[0],h[h.length-1]+="{"+n+"}",!o.length)return Oe(t,h),t;e=h.pop(),Oe(t,h),r=o;}}function Ki(r,t={}){if(!r)return [];let{max:e=T.EXPANSION_MAX,maxLength:s=T.EXPANSION_MAX_LENGTH,maxDepth:i=T.EXPANSION_MAX_DEPTH,maxRewrites:n=T.EXPANSION_MAX_REWRITES}=t;return r.slice(0,2)==="{}"&&(r="\\{\\}"+r.slice(2)),xe(qi(r),e,s,i,0,n,!0).map(Xi)}function Vi(r){return "{"+r+"}"}function Ji(r){return /^-?0\d/.test(r)}function Yi(r,t){return r<=t}function Zi(r,t){return r>=t}function lt(r,t,e,s,i,n){let o=[],h=0;for(let a=0;a<r.length;a++)for(let l=0;l<e.length;l++){if(o.length>=s)return o;let c=r[a]+t+e[l];if(!(n&&!c)){if(h+c.length>i)return o;o.push(c),h+=c.length;}}return o}function Qi(r,t,e,s){let i=r.split(/\.\./),n=[];if(i[0]===void 0||i[1]===void 0)return n;let o=Ee(i[0]),h=Ee(i[1]),a=Math.max(i[0].length,i[1].length),l=i.length===3&&i[2]!==void 0?Math.max(Math.abs(Ee(i[2])),1):1,c=Yi;h<o&&(l*=-1,c=Zi);let f=i.some(Ji),d=0;for(let m=o;c(m,h)&&n.length<e;m+=l){let p;if(t)p=String.fromCharCode(m),p==="\\"&&(p="");else if(p=String(m),f){let b=a-p.length;if(b>0){let g=new Array(b+1).join("0");m<0?p="-"+g+p.slice(1):p=g+p;}}if(d+p.length>s)break;n.push(p),d+=p.length;}return n}function xe(r,t,e,s,i,n,o){if(i>s)return [r];let h=[""],a=0,l=!1,c=!0;for(;;){let u=(0,Ss.balanced)("{","}",r);if(!u)return lt(h,r,[""],t,e,l);let f=u.pre;if(/\$$/.test(f)){if(h=lt(h,f+"{"+u.body+"}",[""],t,e,l&&!u.post.length),c=!1,!u.post.length)break;r=u.post;continue}let d=/^-?\d+\.\.-?\d+(?:\.\.-?\d+)?$/.test(u.body),m=/^[a-zA-Z]\.\.[a-zA-Z](?:\.\.-?\d+)?$/.test(u.body),p=d||m,b=u.body.indexOf(",")>=0;if(!p&&!b){if(a<n&&u.post.match(/,(?!,).*\}/)){a++,r=u.pre+"{"+u.body+Me+u.post,o=!0;continue}return lt(h,f+"{"+u.body+"}"+u.post,[""],t,e,l)}c&&(l=o&&!p,c=!1);let g;if(p)g=Qi(u.body,m,t,e);else {let y=Hi(u.body);if(y.length===1&&y[0]!==void 0&&(y=xe(y[0],t,e,s,i+1,n,!1).map(Vi),y.length===1)){if(h=lt(h,f+y[0],[""],t,e,l&&!u.post.length),!u.post.length)break;r=u.post;continue}let _=l&&!u.post.length&&!f;for(let S=0;_&&S<h.length;S++)h[S]&&(_=!1);g=[];let v=0;t:for(let S=0;S<y.length;S++){let K=xe(y[S],t,e,s,i+1,n,!1);for(let B=0;B<K.length;B++){let U=K[B];if(!(_&&!U)){if(g.length>=t||v+U.length>e)break t;g.push(U),v+=U.length;}}}}if(h=lt(h,f,g,t,e,l&&!u.post.length),!u.post.length)break;r=u.post;}return h}});var ks=M(jt=>{"use strict";Object.defineProperty(jt,"__esModule",{value:!0});jt.numericRange=void 0;var Ae=(r,t)=>r===t?{t:"lit",ch:String(r)}:{t:"class",re:new RegExp(`^[${r}-${t}]$`)},ke=(r,t)=>t.map(e=>[Ae(r,r),...e]),ct=(r,t)=>{if(!r)return [[]];let e=+r[0],s=+t[0],i=r.slice(1),n=t.slice(1);if(e===s)return ke(e,ct(i,n));let o="0".repeat(i.length),h="9".repeat(i.length),a=[];i!==o&&a.push(...ke(e++,ct(i,h)));let l=n===h?[]:ke(s--,ct(o,n));return e<=s&&a.push([Ae(e,s),...Array.from(i,()=>Ae(0,9))]),a.push(...l),a},Ms=(r,t,e)=>{if(e)return ct(String(r).padStart(e,"0"),String(t).padStart(e,"0"));let s=[];for(let i=String(r).length;i<=String(t).length;i++){let n=Math.max(r,i===1?0:10**(i-1)),o=Math.min(t,10**i-1);s.push(...ct(String(n),String(o)));}return s},tn=(r,t)=>{let e=Number(r),s=Number(t);if(!Number.isSafeInteger(e)||!Number.isSafeInteger(s))return;e>s&&([e,s]=[s,e]);let n=/^-?0\d/.test(r)||/^-?0\d/.test(t)?Math.max(r.length,t.length):0,o=[];if(e<0){let h=Ms(Math.max(-s,1),-e,n&&n-1);o.push(...h.map(a=>[{t:"lit",ch:"-"},...a]));}return s>=0&&o.push(...Ms(Math.max(e,0),s,n)),o};jt.numericRange=tn;});var As=M(Dt=>{"use strict";Object.defineProperty(Dt,"__esModule",{value:!0});Dt.parseClass=void 0;var en={"[:alnum:]":["\\p{L}\\p{Nl}\\p{Nd}"],"[:alpha:]":["\\p{L}\\p{Nl}"],"[:ascii:]":["\\x00-\\x7f"],"[:blank:]":["\\p{Zs}\\t"],"[:cntrl:]":["\\p{Cc}"],"[:digit:]":["\\p{Nd}"],"[:graph:]":["\\p{Z}\\p{C}",!0],"[:lower:]":["\\p{Ll}"],"[:print:]":["\\p{C}",!0],"[:punct:]":["\\p{P}\\p{S}"],"[:space:]":["\\p{Z}\\t\\r\\n\\v\\f"],"[:upper:]":["\\p{Lu}"],"[:word:]":["\\p{L}\\p{Nl}\\p{Nd}\\p{Pc}"],"[:xdigit:]":["A-Fa-f0-9"]},ut=r=>r.replace(/[[\]\\-]/g,"\\$&"),Ce=/$./,sn=(r,t,e=!1,s)=>{let i=g=>{let y=s?g.normalize(s):g;return [...y].length===1?y:g},n=t;if(r.charAt(n)!=="[")throw new Error("not in a brace expression");let o=[],h=[],a=n+1,l=!1,c=!1,u=!1,f=n,d="";t:for(;a<r.length;){let g=String.fromCodePoint(r.codePointAt(a));if((g==="!"||g==="^")&&a===n+1){u=!0,a++;continue}if(g==="]"&&l&&!c){f=a+1;break}if(l=!0,g==="\\"&&!c){c=!0,a++;continue}if(g==="["&&!c){for(let[_,[v,S]]of Object.entries(en))if(r.startsWith(_,a)){if(d)return [Ce,r.length-n];a+=_.length,S?h.push(v):o.push(v);continue t}}c=!1;let y=i(g);if(d){y.codePointAt(0)>d.codePointAt(0)?o.push(ut(d)+"-"+ut(y)):y===d&&o.push(ut(y)),d="",a+=g.length;continue}if(r.startsWith("-]",a+g.length)){o.push(ut(y+"-")),a+=g.length+1;continue}if(r.startsWith("-",a+g.length)){d=y,a+=g.length+1;continue}o.push(ut(y)),a+=g.length;}if(f<a)return [Ce,0];if(!o.length&&!h.length)return [Ce,r.length-n];let m="["+(u?"^":"")+o.join("")+"]",p="["+(u?"":"^")+h.join("")+"]",b="^"+(o.length&&h.length?"("+m+"|"+p+")":o.length?m:p);return [new RegExp(b,e?"iu":"u"),f-n]};Dt.parseClass=sn;});var zs=M(zt=>{"use strict";Object.defineProperty(zt,"__esModule",{value:!0});zt.Matcher=void 0;var nn=ks(),rn=As(),Re={t:"match",id:0},on="!?+*@",et=r=>({t:"lit",ch:r}),hn=r=>r.replace(/[\\^$.*+?()[\]{}|/]/g,"\\$&"),Ts=r=>new RegExp(`^${hn(r)}$`,"iu"),Lt=new Map,Fs=r=>{let t=Lt.get(r);return t||(t=Ts(r),Lt.size>=1e3&&Lt.clear(),Lt.set(r,t)),t},Ne=(r,t)=>{if(t===r.ch)return !0;if(!r.re)return !1;let e=t.charCodeAt(0);if(e>=128)return r.re.test(t);let s=r.ascii??=new Uint8Array(128);return s[e]||=r.re.test(t)?1:2,s[e]===1},an=(r,t,e,s,i)=>{let n=[];for(let o=0;o<r.length;){let h=String.fromCodePoint(r.codePointAt(o));if(i){let a=h==="\\"&&r.startsWith(i,o+1)?1:0;if(a||h===i){let l=o+a+i.length,c=r.indexOf(i,l),u=/^(-?\d+)\.\.(-?\d+)$/.exec(r.slice(l,c)),f=c!==-1&&u&&(0,nn.numericRange)(u[1],u[2]);if(f){n.push({t:"ext",type:"@",alts:f}),o=c+i.length;continue}}}if(h==="\\"){let a=r.codePointAt(o+1),l=a===void 0?h:String.fromCodePoint(a);n.push(et(l)),o+=1+l.length;continue}if(h==="["){let[a,l]=(0,rn.parseClass)(r,o,t,s);if(l){n.push({t:"class",re:a}),o+=l;continue}}if(!e&&on.includes(h)&&r[o+1]==="("){n.push({t:"open",type:h}),o+=2;continue}n.push(!e&&h==="|"?{t:"bar"}:!e&&h===")"?{t:"close"}:h==="*"?{t:"star"}:h==="?"?{t:"any"}:et(h)),o+=h.length;}return n},ln=r=>{let t=new Map,e=[];return r.forEach((s,i)=>{s.t==="open"?e.push(i):s.t==="close"&&e.length&&t.set(e.pop(),i);}),t},Ns=(r,t,e,s,i)=>{let n=[],o=[n];for(let h=e;h<s;h++){let a=r[h],l=t.get(h);if(a.t==="open"&&l!==void 0){let c=Ns(r,t,h+1,l,!1);n.push({t:"ext",type:a.type,alts:c}),h=l;}else a.t==="bar"&&!i?o.push(n=[]):a.t==="open"?n.push(et(a.type),et("(")):a.t==="bar"?n.push(et("|")):a.t==="close"?n.push(et(")")):n.push(a);}return o},js=(r,t)=>{let e=[],s="",i=()=>{for(let n of s.normalize(t))e.push(et(n));s="";};for(let n of r){if(n.t==="lit"){s+=n.ch;continue}i(),e.push(n.t==="ext"?{...n,alts:n.alts.map(o=>js(o,t))}:n);}return i(),e},cn=(r,t)=>{let e=1,s=h=>({t:"split",id:e++,out:h}),i=(h,a)=>h.reduceRight((l,c)=>n(c,l),a),n=(h,a)=>{switch(h.t){case "lit":let f=t?Fs(h.ch):void 0;return {t:"lit",id:e++,ch:h.ch,re:f,next:a};case "any":case "star":return {t:h.t,id:e++,next:a};case "class":return {t:"class",id:e++,re:h.re,next:a}}let l=f=>h.alts.map(d=>i(d,f));switch(h.type){case "@":return s(l(a));case "?":return s([a,...l(a)]);case "!":return {t:"neg",id:e++,sub:s(l(Re)),next:a}}let c=s([]),u=s(l(c));return c.out.push(a,u),h.type==="*"?c:u};return [i(r,Re),e]},un=r=>{let t=[],e=new Set,s=n=>n.t==="match"?"match":String(n.id),i=(n,o)=>{if(n.t==="match"||e.has(n))return;e.add(n);let h=a=>t.push(`${o}${n.id}: ${a}`);switch(n.t){case "split":h(`split -> ${n.out.map(s).join(", ")}`);for(let a of n.out)i(a,o);return;case "neg":return h(`!(${s(n.sub)}) -> ${s(n.next)}`),i(n.sub,o+"  "),i(n.next,o);case "lit":h(`${JSON.stringify(n.ch)} -> ${s(n.next)}`);break;case "class":h(`${n.re} -> ${s(n.next)}`);break;default:h(`${n.t==="any"?"?":"*"} -> ${s(n.next)}`);}i(n.next,o);};return i(r,""),[`start -> ${s(r)}`,...t].join(`
 `)},Pe=class{gen;threads=[];match=!1;runs=[];ids=[];constructor(t){this.gen=t;}get dead(){return !this.threads.length&&!this.match&&!this.runs.length}},Ds=(r,t)=>r.ids.length!==t.ids.length||r.runs.length!==t.runs.length||r.ids.some((e,s)=>e!==t.ids[s])?!1:r.runs.every(e=>t.runs.some(s=>s.neg===e.neg&&Ds(s.state,e.state))),Cs=r=>({has:new Float64Array(r),seen:new Float64Array(r),gen:0}),ft=class{dots;dotStart;#t;constructor(t,e,s){this.dots=t,this.dotStart=e,this.#t=s;}state(){return new Pe(++this.#t.gen)}done(t){return t.ids=t.threads.map(e=>e.id).sort((e,s)=>e-s),t.match&&t.ids.unshift(Re.id),t}#n(t,e){let{seen:s}=this.#t;return s[e.id]===t.gen?!1:(s[e.id]=t.gen,!0)}#e(t,e){let{has:s}=this.#t;return s[e.id]===t.gen?!1:(s[e.id]=t.gen,t.threads.push(e),!0)}restricted(t,e){return e&&(this.dots||this.dotStart&&t===0)}add(t,e,s,i){switch(e.t){case "split":if(!this.#n(t,e))return;for(let o of e.out)this.add(t,o,s,i);return;case "neg":if(!this.#n(t,e))return;let n=this.state();return this.add(n,e.sub,s,!1),this.done(n),this.addRun(t,{t:"run",neg:e,state:n},s,i);case "star":if(this.restricted(s,i))return;this.#e(t,e)&&this.add(t,e.next,s,i);return;case "match":t.match=!0;return;default:this.#e(t,e);}}addRun(t,e,s,i){for(let n of t.runs)if(n.neg===e.neg&&Ds(n.state,e.state))return;t.runs.push(e),e.state.match||this.add(t,e.neg.next,s,i);}step(t,e,s,i){let n=this.state();for(let o of t.threads)switch(o.t){case "lit":Ne(o,e)&&this.add(n,o.next,s+1,i);break;case "any":this.restricted(s,i)||this.add(n,o.next,s+1,i);break;case "class":!this.restricted(s,i)&&o.re.test(e)&&this.add(n,o.next,s+1,i);break;case "star":this.restricted(s,i)||this.add(n,o,s+1,i);}if(!this.restricted(s,i))for(let o of t.runs){if(o.state.dead){this.addRun(n,o,s+1,i);continue}let h=this.step(o.state,e,s,!1);this.addRun(n,{t:"run",neg:o.neg,state:h},s+1,i);}return this.done(n)}},Ls=r=>{let t=r.ids.join();if(!r.runs.length)return t;let e=r.runs.map(s=>`${s.neg.id}(${Ls(s.state)})`);return `${t}|${e.sort().join("|")}`},fn=1<<18,Te=class{#t;#n=new Map;#e=0;#a;#r;#d;#l;constructor(t,e){this.#t=t,this.#d=new ft(!1,!1,e),this.#l=new ft(!1,!0,e);}#f(t){return {state:t,match:t.match,dead:t.dead,next:new Map}}#o(t){let e=Ls(t),s=this.#n.get(e);if(s)return s;this.#e>fn&&this.#g();let i=this.#f(t);return this.#n.set(e,i),this.#e+=e.length+1,i}#g(){this.#n.clear(),this.#e=0,this.#a=void 0,this.#r=void 0;}start(t){if(t){if(this.#r)return this.#r;let s=this.#l.state();return this.#l.add(s,this.#t,0,!0),this.#r=this.#f(this.#l.done(s))}if(this.#a)return this.#a;let e=this.#d.state();return this.#d.add(e,this.#t,0,!0),this.#a=this.#o(this.#d.done(e))}next(t,e){let s=e.charCodeAt(0),i=s<128?void 0:t.next.get(e);if(i)return i;let n=t===this.#r?this.#o(this.#l.step(t.state,e,0,!0)):this.#o(this.#d.step(t.state,e,1,!0));return s<128?(t.ascii||(t.ascii=new Array(128),this.#e+=128),t.ascii[s]=n):t.next.set(e,n),this.#e++,n}},dn=r=>{let t=[];for(let e=r;e.t!=="match";e=e.next){if(e.t==="split"||e.t==="neg")return;t.push(e);}return t},pn=(r,t,e,s)=>{let i=0,n=e,o=-1,h=0;for(;n<s;){let a=r[i];if(a?.t==="star"){o=i++,h=n;continue}let l=t[n];if(a&&(a.t==="any"||a.t==="lit"&&Ne(a,l)||a.t==="class"&&a.re.test(l))){i++,n++;continue}if(o===-1)return !1;i=o+1,n=++h;}for(;r[i]?.t==="star";)i++;return i===r.length},Ws=r=>{let t=0,e=0;for(let s of r){let[i,n]=gn(s);t+=i,e+=n;}return [t,e]},gn=r=>{if(r.t==="star")return [0,1/0];if(r.t!=="ext")return [1,1];if(r.type==="!")return [0,1/0];let t=r.alts.map(Ws),e=Math.min(...t.map(n=>n[0])),s=Math.max(...t.map(n=>n[1])),i=s===0?0:1/0;return r.type==="@"?[e,s]:r.type==="?"?[0,s]:r.type==="*"?[0,i]:[e,i]},Rs=(r,t,e)=>{for(let s=0;s<r.length;s++)if(!Ne(r[s],t[e+s]))return !1;return !0},mn=/[/\ud800-\udfff]/,wn=/[\ud800-\udfff]/,Wt=r=>wn.test(r)?[...r]:r,Ps=r=>{if(r.includes("/"))throw new Error("can only match a single path portion, got: "+r)},Fe=class{pattern;options;#t;#n;#e;#a;#r;#d=!1;#l;#f;#o=!1;#g=0;#c=1/0;#h=[];#s=[];#m;#v;#y=!1;#w;#b;constructor(t,e={}){if(t.includes("/"))throw new Error("can only match a single path portion, got pattern: "+t);this.pattern=t,this.options=e;let{nocase:s=!1,noext:i=!1,normalize:n}=e;this.#b=n===!0?"NFC":n||void 0;let o=/^[?*+@]\(\)$/.test(t),h=an(t,s,i||o,this.#b,e.rangeMark),[a]=Ns(h,ln(h),0,h.length,!0);this.#b&&(a=js(a,this.#b));let[l,c]=cn(a,s);if(this.#t=l,this.#n=c,a.every(u=>u.t==="lit"))this.#r=a.map(u=>u.ch).join(""),this.#d=s;else {let u=m=>m.t!=="lit"?void 0:s?{ch:m.ch,re:Fs(m.ch)}:{ch:m.ch};for(let m of a){let p=u(m);if(!p)break;this.#h.push(p);}for(let m=a.length-1;m>=0;m--){let p=u(a[m]);if(!p)break;this.#s.unshift(p);}this.#y=!!(this.#h.length||this.#s.length),s||(this.#m=this.#h.map(m=>m.ch).join(""),this.#v=this.#s.map(m=>m.ch).join("")),this.#f=dn(this.#t)?.slice(this.#h.length,-this.#s.length||void 0),this.#o=!!this.#f?.every(m=>m.t==="star"||m.t==="any");let[f,d]=Ws(a);this.#g=f,this.#c=d;}}test(t){return this.#b?(Ps(t),this.#p(t.normalize(this.#b))):mn.test(t)?(Ps(t),this.#p(t,[...t])):this.#p(t,t)}testUnchecked(t){return this.#p(this.#b?t.normalize(this.#b):t)}#p(t,e){if(this.#r!==void 0)return this.#d?(this.#l??=Ts(this.#r)).test(t):t===this.#r;let s=this.#g,i=this.#c;if(e===void 0){let c=t.length,u=c+1>>1;if(c<s||u>i)return !1;(u<s||c>i)&&(e=Wt(t));}if(e!==void 0&&(e.length<s||e.length>i))return !1;let n=this.#h.length;if(this.#y)if(this.#m!==void 0&&this.#v!==void 0){if(!t.startsWith(this.#m)||!t.endsWith(this.#v))return !1}else {e??=Wt(t);let c=e.length-this.#s.length;if(!Rs(this.#h,e,0)||!Rs(this.#s,e,c))return !1}let o=!this.options.dot&&t.startsWith(".");if(this.#f){if(t==="."||t===".."||o&&!n)return !1;if(this.#o)return !0;e??=Wt(t);let c=e.length-this.#s.length;return pn(this.#f,e,n,c)}if(e??=Wt(t),t==="."||t===".."){this.#e??=Cs(this.#n);let c=this.#a??=new ft(!0,!1,this.#e),u=c.state();c.add(u,this.#t,0,!0);let f=c.done(u);for(let d=0;d<e.length;d++)f=c.step(f,e[d],d,!0);return f.match}this.#e??=Cs(this.#n);let h=this.#w??=new Te(this.#t,this.#e),a=h.start(o),l=e===t;for(let c=0;c<e.length;c++){if(a.dead)return !1;let u=l?t.charCodeAt(c):e[c].charCodeAt(0);a=a.ascii?.[u]??h.next(a,e[c]);}return a.match}toString(){return un(this.#t)}};zt.Matcher=Fe;});var Bs=M(Bt=>{"use strict";Object.defineProperty(Bt,"__esModule",{value:!0});Bt.assertValidPattern=void 0;var bn=1024*64,yn=r=>{if(typeof r!="string")throw new TypeError("invalid pattern");if(r.length>bn)throw new TypeError("pattern is too long")};Bt.assertValidPattern=yn;});var je=M(Gt=>{"use strict";Object.defineProperty(Gt,"__esModule",{value:!0});Gt.escape=void 0;var Sn=(r,{windowsPathsNoEscape:t=!1,magicalBraces:e=!1}={})=>{let s=e?t?r.replace(/[?*()[\]{}]/g,"[$&]"):r.replace(/[?*()[\]\\{}]/g,"\\$&"):t?r.replace(/[?*()[\]]/g,"[$&]"):r.replace(/[?*()[\]\\]/g,"\\$&"),i=s.charAt(0);return i==="#"?(t?"[#]":"\\#")+s.slice(1):i==="!"?(t?"@(!)":"\\!")+s.slice(1):s};Gt.escape=Sn;});var De=M(dt=>{"use strict";Object.defineProperty(dt,"__esModule",{value:!0});dt.unescape=void 0;var vn=(r,{windowsPathsNoEscape:t=!1,magicalBraces:e=!0}={})=>t&&r.startsWith("@(!)")?"!"+(0,dt.unescape)(r.slice(4),{windowsPathsNoEscape:t,magicalBraces:e}):e?t?r.replace(/\[([^/\\])\]/g,"$1"):r.replace(/((?!\\).|^)\[([^/\\])\]/g,"$1$2").replace(/\\([^/])/g,"$1"):t?r.replace(/\[([^/\\{}])\]/g,"$1"):r.replace(/((?!\\).|^)\[([^/\\{}])\]/g,"$1$2").replace(/\\([^/{}])/g,"$1");dt.unescape=vn;});var J=M(w=>{"use strict";Object.defineProperty(w,"__esModule",{value:!0});w.unescape=w.escape=w.Minimatch=w.match=w.braceExpand=w.defaults=w.filter=w.GLOBSTAR=w.sep=w.minimatch=void 0;var _n=xs(),Gs=zs(),Ut=Bs(),En=je(),On=De(),Ks=1e5,Vs=200,qe="allowWindowsEscape",xn=(r,t,e)=>((0,Ut.assertValidPattern)(t),!e?.nocomment&&t.charAt(0)==="#"?!1:Ys(t,e).match(r));w.minimatch=xn;var pt=new Map,Is=new Map,Le=0,We=0,Mn=256,kn=32768,Js=4096,An=r=>{let t=r.pattern.length;for(let e of r.globSet)if(t+=e.length+1,t>Js)break;return t},Cn=r=>r===void 0?0:r?2:1,Rn=new Map(Object.keys({nobrace:0,nocomment:0,nonegate:0,noglobstar:0,noext:0,nonull:0,partial:0,dot:0,nocase:0,nocaseMagicOnly:0,magicalBraces:0,matchBase:0,flipNegate:0,preserveMultipleSlashes:0,windowsNoMagicRoot:0}).map((r,t)=>[r,24*3**t])),Pn=r=>{let t=0,e=!1;for(let s in r){let i=r[s];switch(s){case "windowsPathsNoEscape":i&&(e=!0);break;case qe:i===!1&&(e=!0);break;case "platform":{let n=i||qt;if(n===qt)break;if(n==="darwin")t+=3;else if(n==="win32")t+=6;else if(n==="linux")t+=9;else return JSON.stringify(r);break}case "optimizationLevel":if(i===void 0)break;t+=i>=2?1:i>=1?0:2;break;case "braceExpandMax":if(i!==void 0&&i!==Ks)return JSON.stringify(r);break;case "maxGlobstarRecursion":if(i!==void 0&&i!==Vs)return JSON.stringify(r);break;case "normalize":if(i!==void 0)return JSON.stringify(r);break;default:t+=(Rn.get(s)??0)*Cn(i);}}return e?t+12:t},Tn=r=>{let t=Object.create(null);for(let e in r)t[e]=r[e];return t},Fn={},Ys=(r,t)=>{t||=Fn;let e=Pn(t),s=pt.get(e)?.get(r);if(s)return s;s=Is.get(e)?.get(r)??new ot(r,Tn(t));let i=An(s);if(i>Js)return s;(Le>=Mn||We+i>kn)&&(Is=pt,pt=new Map,Le=0,We=0);let n=pt.get(e);return n||pt.set(e,n=new Map),n.set(r,s),Le++,We+=i,s},qt=typeof process=="object"&&process?process.env?.__MINIMATCH_TESTING_PLATFORM__||process.platform:"posix",$s={win32:{sep:"\\"},posix:{sep:"/"}};w.sep=qt==="win32"?$s.win32.sep:$s.posix.sep;w.minimatch.sep=w.sep;w.GLOBSTAR=Symbol("globstar **");w.minimatch.GLOBSTAR=w.GLOBSTAR;var Nn=(r,t)=>{let e;return s=>(e??=Ys(r,t)).match(s)};w.filter=Nn;w.minimatch.filter=w.filter;var q=(r,t={})=>Object.assign({},r,t),jn=r=>{if(!r||typeof r!="object"||!Object.keys(r).length)return w.minimatch;let t=w.minimatch;return Object.assign((s,i,n={})=>t(s,i,q(r,n)),{Minimatch:class extends t.Minimatch{constructor(i,n={}){super(i,q(r,n));}static defaults(i){return t.defaults(q(r,i)).Minimatch}},unescape:(s,i={})=>t.unescape(s,q(r,i)),escape:(s,i={})=>t.escape(s,q(r,i)),filter:(s,i={})=>t.filter(s,q(r,i)),defaults:s=>t.defaults(q(r,s)),braceExpand:(s,i={})=>t.braceExpand(s,q(r,i)),match:(s,i,n={})=>t.match(s,i,q(r,n)),sep:t.sep,GLOBSTAR:w.GLOBSTAR})};w.defaults=jn;w.minimatch.defaults=w.defaults;var Dn=(r,t={})=>{if((0,Ut.assertValidPattern)(r),t.nobrace||!/\{(?:(?!\{).)*\}/.test(r))return [r];let e=r.replace(/\\\\/g,"\\\\\\\\");return (t.windowsPathsNoEscape||t[qe]===!1)&&(e=e.replace(/\[([{}])\]/g,"[\\$1]")),(0,_n.expand)(e,{max:t.braceExpandMax})};w.braceExpand=Dn;w.minimatch.braceExpand=w.braceExpand;var Ln=100,Wn=/(?<![\\$])\{(-?\d+)\.\.(-?\d+)\}/g,zn=(r,t)=>{let e=[];for(let s=0;s<r.length;s++){let i=r.charAt(s);if(i==="\\")s++;else if(i===t){if(e.some(n=>n!=="@"&&n!=="?"))return !0}else r.charAt(s+1)==="("&&"!?+*@".includes(i)?(e.push(i),s++):i===")"&&e.pop();}return !1},Bn=(r,t,e={})=>{let s=new ot(t,e);return r=r.filter(i=>s.match(i)),s.options.nonull&&!r.length&&r.push(t),r};w.match=Bn;w.minimatch.match=w.match;var Us=/[?*]|[+@!]\(.*?\)|\[|\]/,Zs=(r,t)=>{let e=t+1;(r.charAt(e)==="!"||r.charAt(e)==="^")&&e++;let s=!1;for(;e<r.length;e++){let i=r.charAt(e);if(i==="]"&&s)return e;s=!0,i==="\\"&&e++;}return -1},Gn=(r,t)=>{if(!t&&(r==="+()"||r==="@()"))return r;let e="";for(let s=0;s<r.length;s++){let i=r.charAt(s);if(i==="\\")e+=r.charAt(++s)||i;else {if(i==="*"||i==="?")return;if(i==="["){let n=Zs(r,s);if(n===-1){e+=i;continue}let o=r.slice(s+1,n);if(o.startsWith("\\")&&(o=o.slice(1)),[...o].length!==1||"!^".includes(r.charAt(s+1)))return;e+=o,s=n;}else {if(!t&&"+@!".includes(i)&&r.charAt(s+1)==="("&&r.includes(")",s+2))return;e+=i;}}}return e},Qs=256,ti=r=>{let t=0;for(let e=0;e<r.length-1;e++){let s=r.charAt(e);s==="\\"?e++:"+@!?*".includes(s)&&r.charAt(e+1)==="("&&(t++,e++);}return t},In=r=>{if(ti(r)>Qs)throw new TypeError("pattern has too many extglobs")},$n=r=>{if(/^[?*+@]\(\)$/.test(r)||r.includes("[:"))return !1;let t=0;for(let e=0;e<r.length;e++){let s=r.charAt(e);if(s==="\\"){if(++e===r.length)return !1}else if(s==="["){let i=Zs(r,e);i!==-1&&(e=i);}else if("+@!?*".includes(s)&&r.charAt(e+1)==="(")t++,e++;else if(s===")"){if(!t--)return !1}else if(s==="|"&&!t)return !1}return !t},ze,qs,V=(r,t)=>typeof r=="string"?t===r:t!==""&&r.testUnchecked(t),Xs=(r,t,e,s,i)=>V(r,t)?e:s!==void 0&&V(r,s)?i:-1,$e=r=>r==="."||r==="..",Be=r=>typeof r=="string"&&/^[a-z]:$/i.test(r),$t=r=>typeof r=="string"&&/^unc$/i.test(r),Ge=r=>{if(r[0]!==""||r[1]!=="")return -1;let t=r[2]!=="?"?2:$t(r[3])?4:-1,e=r[t],s=r[t+1];return t!==-1&&e!==void 0&&e!==""&&e!==w.GLOBSTAR&&s!==void 0&&s!==""&&s!==w.GLOBSTAR?t:-1},It=(r,t)=>!$e(r)&&(t||!r.startsWith(".")),gt=(r,t,e,s,i)=>{for(let n=t;n<e;){if(r.charCodeAt(n)===46){if(!s)return !0;let h=r.charCodeAt(n+1)===46?n+2:n+1;if(h>=e||Xt(r.charCodeAt(h),i))return !0}let o=Ue(r,n,i);if(o===-1)return !1;for(n=o+1;n<e&&Xt(r.charCodeAt(n),i);)n++;}return !1},Xt=(r,t)=>t==="/"?r===47:t==="\\"?r===92:r===47||r===92,Ue=(r,t,e)=>{if(e!=="both")return r.indexOf(e,t);let s=r.indexOf("/",t),i=r.indexOf("\\",t);return s===-1?i:i===-1?s:Math.min(s,i)},Hs=(r,t,e)=>e!=="both"?r.lastIndexOf(e,t):Math.max(r.lastIndexOf("/",t),r.lastIndexOf("\\",t)),Ie={},ot=class{options;set;pattern;windowsPathsNoEscape;nonegate;negate;comment;empty;preserveMultipleSlashes;partial;globSet;globParts;nocase;isWindows;platform;windowsNoMagicRoot;maxGlobstarRecursion;#t;#n;#e;#a;#r=[];#d=[];#l=[];#f=new Map;#o=!1;#g;#c=new WeakMap;constructor(t,e={}){(0,Ut.assertValidPattern)(t),e=e||{},this.options=e,this.maxGlobstarRecursion=e.maxGlobstarRecursion??Vs,this.pattern=t,this.platform=e.platform||qt,this.isWindows=this.platform==="win32",this.windowsPathsNoEscape=!!e.windowsPathsNoEscape||e[qe]===!1,this.windowsPathsNoEscape&&(this.pattern=this.pattern.replace(/\\/g,"/")),this.preserveMultipleSlashes=!!e.preserveMultipleSlashes,this.negate=!1,this.nonegate=!!e.nonegate,this.comment=!1,this.empty=!1,this.partial=!!e.partial,this.nocase=!!this.options.nocase,this.windowsNoMagicRoot=e.windowsNoMagicRoot!==void 0?e.windowsNoMagicRoot:!!(this.isWindows&&this.nocase),this.globSet=[],this.globParts=[],this.set=[],this.#t=!this.preserveMultipleSlashes,this.#e=(e.optimizationLevel??1)>=2;let s=e.normalize;this.#a=s===!0?"NFC":s||void 0,this.make();let i=this.set.map(n=>this.#s(n));this.#l=this.set.map((n,o)=>this.#t&&n.length-1>i[o]),this.#r=this.set.map((n,o)=>{let h=this.#l[o]?n.length-1:n.length,a=n.slice(i[o]+1,h).filter(l=>typeof l=="string"&&!!l);return [...new Set(a)]}),this.#n=this.#r.some(n=>n.length),this.#d=this.set.map((n,o)=>{let[h,a,l]=n;if(this.#l[o]&&n.length===2&&h===w.GLOBSTAR&&a!==w.GLOBSTAR)return "tail";if(this.#l[o]&&e.matchBase&&n.length===1&&h!==w.GLOBSTAR&&h!=="")return "base";if(!(!this.#t||i[o]!==-1)){if(n.length===3&&h===w.GLOBSTAR&&l===w.GLOBSTAR&&a!==w.GLOBSTAR&&a!==""&&this.maxGlobstarRecursion>0)return "mid";if(n.length===2&&a===w.GLOBSTAR&&h!==w.GLOBSTAR&&h!=="")return "head"}});}#h(t){return this.#a?t.normalize(this.#a):t}#s(t){if(!this.isWindows)return -1;if(Be(t[0]))return 0;if(t[0]===""&&t[1]===""&&t[2]==="?"&&Be(t[3]))return 3;let s=Ge(t);return s===-1?-1:s+1}hasMagic(){if(this.options.magicalBraces&&this.set.length>1)return !0;for(let t of this.set)for(let e of t)if(typeof e!="string")return !0;return !1}make(){let t=this.pattern,e=this.options;if(!e.nocomment&&t.charAt(0)==="#"){this.comment=!0;return}if(!t){this.empty=!0;return}this.parseNegate(),this.globSet=[...new Set(this.#i())];let s=this.globSet.map(n=>this.#A(n));this.globParts=this.preprocess(s),this.#o=!0;let i=this.globParts.map((n,o,h)=>{if(this.isWindows&&this.windowsNoMagicRoot){let a=n[2]==="?"&&$t(n[3])?6:4,l=n[0]===""&&n[1]===""&&(n[2]==="?"||!Us.test(n[2]))&&n.slice(3,a).every(u=>!Us.test(u)),c=/^[a-z]:/i.test(n[0]);if(l)return [...n.slice(0,a).map(u=>this.#h(u)),...n.slice(a).map(u=>this.parse(u))];if(c)return [this.#h(n[0]),...n.slice(1).map(u=>this.parse(u))]}return n.map(a=>this.parse(a))});if(this.set=i.filter(n=>n.indexOf(!1)===-1),this.isWindows)for(let n=0;n<this.set.length;n++){let o=this.set[n];o[0]===""&&o[1]===""&&this.globParts[n][2]==="?"&&(Be(o[3])||$t(this.globParts[n][3]))&&($t(this.globParts[n][3])&&(o[3]="UNC"),o[2]="?");}e.noext||this.mergeRows(),this.#o=!1,this.set.forEach((n,o)=>{for(let h=0;h<n.length;h++)n[h]===Ie&&(n[h]=this.parse(this.globParts[o][h]));});}mergeRows(){let t=!0;for(;t;){if(t=!1,this.set.length<2)return;let e=this.#m(),s=Math.max(0,...this.set.map(i=>i.length));for(let i=0;i<s;i++){let n=new Map,o=this.set.length+1;this.set.forEach((a,l)=>{if(!(a[i]instanceof Gs.Matcher||a[i]===Ie)||!$n(this.globParts[l][i]))return;let{pre:c,suf:u}=e[l],f=c[i]*o+u[i+1],d=n.get(f);d?d.push(l):n.set(f,[l]);});let h=new Set;for(let a of n.values()){if(a.length<2)continue;let[l,...c]=a,f=`@(${a.map(d=>this.globParts[d][i]).join("|")})`;if(!(ti(f)>Qs)){this.globParts[l][i]=f,this.set[l][i]=this.parse(f);for(let d of c)h.add(d);}}if(h.size){if(t=!0,this.set=this.set.filter((a,l)=>!h.has(l)),this.globParts=this.globParts.filter((a,l)=>!h.has(l)),this.set.length<2)return;e=this.#m();}}}}#m(){let t=new Map,e=this.globParts.map(o=>o.map(h=>{let a=t.get(h);return a===void 0&&t.set(h,a=t.size),a})),s=t.size,i=Math.max(0,...e.map(o=>o.length)),n=e.map(o=>({pre:[0],suf:new Array(o.length+1).fill(0)}));for(let o=0;o<i;o++){let h=new Map;e.forEach((a,l)=>{if(o>=a.length)return;let{pre:c}=n[l],u=c[o]*s+a[o],f=h.get(u);f===void 0&&h.set(u,f=h.size+1),c.push(f);});}for(let o=i-1;o>=0;o--){let h=new Map;e.forEach((a,l)=>{if(o>=a.length)return;let{suf:c}=n[l],u=c[o+1]*s+a[o],f=h.get(u);f===void 0&&h.set(u,f=h.size+1),c[o]=f;});}return n}preprocess(t){if(this.options.noglobstar)for(let s of t)for(let i=0;i<s.length;i++)s[i]==="**"&&(s[i]="*");let{optimizationLevel:e=1}=this.options;return e>=2?(t=this.firstPhasePreProcess(t),t=this.secondPhasePreProcess(t)):e>=1?t=this.levelOneOptimize(t):t=this.adjascentGlobstarOptimize(t),t}adjascentGlobstarOptimize(t){return t.map(e=>{let s=-1;for(;(s=e.indexOf("**",s+1))!==-1;){let i=s;for(;e[i+1]==="**";)i++;i!==s&&e.splice(s,i-s);}return e})}levelOneOptimize(t){return t.map(e=>{let s=this.#s(e)+1;return e=e.reduce((i,n)=>{let o=i[i.length-1];return n==="**"&&o==="**"?i:n===".."&&i.length>s&&o&&o!==".."&&o!=="."&&o!=="**"?(i.pop(),i):(i.push(n),i)},[]),e.length===0?[""]:e})}#v(t){let e=!this.isWindows||!t.includes("\\")?"/":t.includes("/")?"both":"\\",s=this.#t?0:-1,i="",n=0,o,h=0,a=!!this.options.dot;t:for(let l=0;l<this.set.length;l++){let c=this.set[l],u=c[c.length-1],f=s!==-1&&this.#l[l]&&u!==w.GLOBSTAR;if(f&&s===0){let p=Hs(t,t.length,e);if(n=p+1,i=t.slice(n),i===""&&p>=0){let g=p;for(;g>0&&Xt(t.charCodeAt(g-1),e);)g--;h=g===0?0:Hs(t,g-1,e)+1,o=t.slice(h,g);}let b=this.#e&&($e(i)||i===""&&o!==void 0&&$e(o));s=b?-1:1,f=!b;}let d=-1;if(f&&typeof u=="string"&&(d=Xs(u,i,n,o,h),d===-1))continue;if(this.#n){for(let p of this.#r[l])if(!t.includes(p))continue t}if(f&&typeof u=="object"&&(d=Xs(u,i,n,o,h),d===-1))continue;let m=this.#d[l];if(m==="base"&&f)return "yes";if(m==="tail"&&f){if(this.#e&&gt(t,0,d,!0,e))return "maybe";if(!gt(t,0,d,a,e))return "yes";continue}if(m==="mid"||m==="head"){let p=this.#w(t,c,m==="head",a,e);if(p!=="no")return p;continue}return "maybe"}return "no"}#y(t,e,s){let i=!!this.options.dot,n=t.length;if(s==="head"){if(n<2||!V(e[0],t[0]))return !1;for(let h=1;h<n;h++)if(!It(t[h],i))return !1;return !0}let o=e[1];if(s==="tail"){let h=n-1;if(!V(o,t[h])&&(t[h]!==""||n===1||!V(o,t[--h])))return !1;for(let a=0;a<h;a++)if(!It(t[a],i))return !1;return !0}for(let h=0;h<n;h++){if(V(o,t[h])&&h+1<n){let a=h+1;for(;a<n&&It(t[a],i);)a++;if(a===n)return !0}if(!It(t[h],i))return !1}return !1}#w(t,e,s,i,n){if(this.#e&&gt(t,0,t.length,!0,n))return "maybe";let o=e[s?0:1],h=0;for(let a=Ue(t,h,n);a!==-1;a=Ue(t,h,n)){let l=a+1;for(;l<t.length&&Xt(t.charCodeAt(l),n);)l++;if((typeof o=="string"?a-h===o.length&&t.startsWith(o,h):a>h&&o.testUnchecked(t.slice(h,a)))&&!gt(t,l,t.length,i,n))return "yes";if(s||gt(t,h,l,i,n))return "no";h=l;}return "no"}#b(t){let e=ze;return e?.f===t&&e.isWindows===this.isWindows&&e.preserveMultipleSlashes===this.preserveMultipleSlashes&&e.normalize===this.#a?e:void 0}#p(t){let{isWindows:e,preserveMultipleSlashes:s}=this,i=this.#A(e?t.split("\\").join("/"):t),n=this.#a;return n&&(i=i.map(o=>o.normalize(n))),ze={f:t,isWindows:e,preserveMultipleSlashes:s,normalize:n,parts:i},ze}#O(t){let e=[...t],s=!1;do{if(s=!1,!this.preserveMultipleSlashes){for(let o=1;o<e.length-1;o++){let h=e[o];o===1&&h===""&&e[0]===""||(h==="."||h==="")&&(s=!0,e.splice(o,1),o--);}e[0]==="."&&e.length===2&&(e[1]==="."||e[1]==="")&&(s=!0,e.pop());}let i=this.#s(e)+1,n=i;for(;(n=e.indexOf("..",n+1))!==-1;){let o=e[n-1];o&&o!=="."&&o!==".."&&o!=="**"&&(s=!0,e.splice(n-1,2),n=Math.max(n-2,i));}}while(s);return e.length===0?[""]:e}firstPhasePreProcess(t){let{braceExpandMax:e=Ks}=this.options,s=0,i=1e6,n=!1;do{n=!1;for(let o of t){let h=-1;for(;(h=o.indexOf("**",h+1))!==-1;){let c=h;for(;o[c+1]==="**";)c++;c>h&&o.splice(h+1,c-h);let u=o[h+1],f=o[h+2],d=o[h+3];if(u!==".."||!f||f==="."||f===".."||!d||d==="."||d==="..")continue;let m=o.length-1;if(t.length>=e||s+m>i)throw new RangeError("optimizationLevel 2: too many patterns from '**/..'");n=!0,o.splice(h,1);let p=o.slice(0);p[h]="**",s+=m,t.push(p),h--;}if(!this.preserveMultipleSlashes){for(let c=1;c<o.length-1;c++){let u=o[c];c===1&&u===""&&o[0]===""||(u==="."||u==="")&&(n=!0,o.splice(c,1),c--);}o[0]==="."&&o.length===2&&(o[1]==="."||o[1]==="")&&(n=!0,o.pop());}let a=this.#s(o)+1,l=a;for(;(l=o.indexOf("..",l+1))!==-1;){let c=o[l-1];if(c&&c!=="."&&c!==".."&&c!=="**"){n=!0;let f=l===1&&o[l+1]==="**"?["."]:[];o.splice(l-1,2,...f),o.length===0&&o.push(""),l=Math.max(l-2,a);}}}}while(n);return t}secondPhasePreProcess(t){let e=new Set,s=t.filter(o=>{let h=o.join("/");return e.has(h)?!1:(e.add(h),!0)}),i=new Map;for(let o of s){let h=[];for(let a=0;a<o.length;a++)o[a]==="*"&&h.push(a);h.length&&i.set(h.join(","),h);}if(!i.size||s.length*i.size>1e5)return s;let{dot:n}=this.options;return s.filter(o=>{for(let h of i.values()){if(h[h.length-1]>=o.length)continue;let a=[...o],l=!0,c=!1;for(let u of h){let f=o[u];if(f!=="*"){if(!f||f==="**"||!n&&f.startsWith(".")){l=!1;break}a[u]="*",c=!0;}}if(l&&c&&e.has(a.join("/")))return !1}return !0})}parseNegate(){if(this.nonegate)return;let t=this.pattern,e=!1,s=0;for(let i=0;i<t.length&&t.charAt(i)==="!";i++)e=!e,s++;s&&(this.pattern=t.slice(s)),this.negate=e;}#x(t,e,s,i){let n=0,o=0,h=this.isWindows?Ge(e):-1,a=h===-1?-1:Ge(s);if(a!==-1){let l=s[a],c=s[a+1];typeof l!="string"||typeof c!="string"?(n=h,o=a):e[h].toLowerCase()===l.toLowerCase()&&e[h+1].toLowerCase()===c.toLowerCase()&&(n=h+2,o=a+2);}else if(this.isWindows){let l=typeof t[0]=="string"&&/^[a-z]:$/i.test(t[0]),c=!l&&t[0]===""&&t[1]===""&&t[2]==="?"&&/^[a-z]:$/i.test(t[3]),u=typeof s[0]=="string"&&/^[a-z]:$/i.test(s[0]),f=!u&&s[0]===""&&s[1]===""&&s[2]==="?"&&typeof s[3]=="string"&&/^[a-z]:$/i.test(s[3]),d=c?3:l?0:void 0,m=f?3:u?0:void 0;if(typeof d=="number"&&typeof m=="number"){let[p,b]=[t[d],s[m]];p.toLowerCase()===b.toLowerCase()&&(o=m+1,n=d+1);}}return t=e,s.includes(w.GLOBSTAR)?this.#S(t,s,i,n,o):this.#M(t,s,i,n,o)}#S(t,e,s,i,n){let{head:o,body:h,tail:a,segments:l}=this.#_(e,s,n);if(o.length){let u=i+o.length;if(!this.#M(t,o,s,i,0,u))return !1;i+=o.length,n+=o.length;}let c=0;if(a.length){if(a.length+i>t.length)return !1;let u=t.length-a.length;if(this.#M(t,a,s,u,0))c=a.length;else {if(t[t.length-1]!==""||i+a.length===t.length||(u--,!this.#M(t,a,s,u,0)))return !1;c=a.length+1;}}if(!h.length){let u=!!c;for(let f=i;f<t.length-c;f++){let d=String(t[f]);if(u=!0,d==="."||d===".."||!this.options.dot&&d.startsWith("."))return !1}return s||u}return !!this.#E(t,l,t.length-c,i,0,s,0,!!c,new Set)}#_(t,e,s){let i=this.#c.get(t);i||(i=[],this.#c.set(t,i));let n=s*2+(e?1:0),o=i[n];if(o)return o;let h=t.indexOf(w.GLOBSTAR,s),a=t.lastIndexOf(w.GLOBSTAR),l=t.slice(s,h),c=t.slice(h+1,e?void 0:a),u=e?[]:t.slice(a+1),f=[[[],0]],d=f[0],m=0,p=[0];for(let g of c)g===w.GLOBSTAR?(p.push(m),d=[[],0],f.push(d)):(d[0].push(g),m++);f.forEach((g,y)=>{g[1]=m-p[y];});let b={head:l,body:c,tail:u,segments:f};return i[n]=b,b}#E(t,e,s,i,n,o,h,a,l){let c=e[n];if(!c){if(o)return i>=s||i===s-1&&t[i]==="";for(let m=i;m<s;m++){a=!0;let p=t[m];if(p==="."||p===".."||!this.options.dot&&p.startsWith("."))return !1}return a}let[u,f]=c,d=o?s:s-f;for(;i<=d;){let m=n*(t.length+1)+i;if(l.has(m))return !1;if(l.add(m),this.#M(t,u,o,i,0,i+u.length)&&h<this.maxGlobstarRecursion){let g=this.#E(t,e,s,i+u.length,n+1,o,h+1,a,l);if(g!==!1)return g}if(i===d)break;let b=t[i];if(b==="."||b===".."||!this.options.dot&&b.startsWith("."))return !1;i++;}return o||null}#M(t,e,s,i,n,o=t.length){let h,a,l,c;for(h=i,a=n,c=Math.min(o,t.length),l=e.length;h<c&&a<l;h++,a++){let u=e[a],f=t[h];if(u===!1||u===w.GLOBSTAR||!V(u,f))return !1}if(h===c&&a===l)return !0;if(h===c)return s;if(a===l)return h===c-1&&t[h]==="";throw new Error("wtf?")}braceExpand(){return (0,w.braceExpand)(this.pattern,this.options)}#i(){let{pattern:t}=this;if(this.options.nobrace)return this.braceExpand();let e=57344;for(;t.includes(String.fromCharCode(e));)if(++e>63743)return this.braceExpand();let s=String.fromCharCode(e),i=!1,n=t.replace(Wn,(h,a,l)=>{let c=Number(a),u=Number(l);return !Number.isSafeInteger(c)||!Number.isSafeInteger(u)||Math.abs(c-u)+1<Ln?h:(i=!0,`${s}${a}..${l}${s}`)});if(!i)return this.braceExpand();let o=(0,w.braceExpand)(n,this.options);for(let h of o)for(let a of h.split("/")){let l=a.indexOf("[");if(l!==-1&&l<a.lastIndexOf(s))return this.braceExpand();if(!this.options.noext&&zn(a,s))return this.braceExpand()}return this.#g=s,o}parse(t){(0,Ut.assertValidPattern)(t);let e=this.options;if(t==="**")return w.GLOBSTAR;if(t==="")return "";let{nocase:s,nocaseMagicOnly:i,noext:n=!1,dot:o,normalize:h}=e,a=this.#g,l=a&&t.includes(a)?void 0:Gn(t,n);if(l!==void 0&&!(s&&!i&&t.toUpperCase()!==t.toLowerCase()))return this.#h(l);if(this.#o)return Ie;let c=this.#f.get(t);return c||(n||In(t),c=new Gs.Matcher(t,{nocase:s,noext:n,dot:o,normalize:h,...a&&{rangeMark:a}}),this.#f.set(t,c)),c}#A(t){return this.preserveMultipleSlashes?t.split("/"):this.isWindows&&/^\/\/[^/]+/.test(t)?["",...t.split(/\/+/)]:t.split(/\/+/)}match(t,e=this.partial){if(this.comment)return !1;if(this.empty)return t==="";if(t==="/"&&e)return !0;let s=this.options,i=this.#b(t);if(!i){if(!e&&!this.#a&&(this.#t||this.#n)&&qs!==t){qs=t;let l=this.#v(t);if(l==="no")return s.flipNegate?!1:this.negate;if(l==="yes")return s.flipNegate?!0:!this.negate}i=this.#p(t);}let n=i.parts,o=this.#e?i.resolved??=this.#O(n):n,h=this.set,a=n[n.length-1];if(!a)for(let l=n.length-2;!a&&l>=0;l--)a=n[l];for(let l=0;l<h.length;l++){let c=h[l],u=e?void 0:this.#d[l];if(u==="base"?V(c[0],a):u?this.#y(o,c,u):s.matchBase&&c.length===1?this.#x([a],[a],c,e):this.#x(n,o,c,e))return s.flipNegate?!0:!this.negate}return s.flipNegate?!1:this.negate}static defaults(t){return w.minimatch.defaults(t).Minimatch}};w.Minimatch=ot;var Un=je();Object.defineProperty(w,"escape",{enumerable:!0,get:function(){return Un.escape}});var qn=De();Object.defineProperty(w,"unescape",{enumerable:!0,get:function(){return qn.unescape}});w.minimatch.Minimatch=ot;w.minimatch.escape=En.escape;w.minimatch.unescape=On.unescape;});var oi=M(Kt=>{"use strict";var si=(r,t)=>()=>(t||r((t={exports:{}}).exports,t),t.exports),Xn=si(r=>{"use strict";Object.defineProperty(r,"__esModule",{value:!0}),r.tracing=r.metrics=void 0;var t=require$$0$d;r.metrics=(0,t.channel)("lru-cache:metrics"),r.tracing=(0,t.tracingChannel)("lru-cache");}),Hn=si(r=>{"use strict";Object.defineProperty(r,"__esModule",{value:!0}),r.defaultPerf=void 0,r.defaultPerf=typeof performance=="object"&&performance&&typeof performance.now=="function"?performance:Date;});Object.defineProperty(Kt,"__esModule",{value:!0});Kt.LRUCache=void 0;var O=Xn(),Kn=Hn(),Xe=()=>O.metrics.hasSubscribers||O.tracing.hasSubscribers,ii=new Set,ei=typeof process=="object"&&process?process:{},Vn=(r,t,e,s)=>{typeof ei.emitWarning=="function"?ei.emitWarning(r,t,e,s):console.error(`[${e}] ${t}: ${r}`);},Jn=r=>!ii.has(r),Y=r=>!!r&&r===Math.floor(r)&&r>0&&isFinite(r),ni=r=>Y(r)?r<=Math.pow(2,8)?Uint8Array:r<=Math.pow(2,16)?Uint16Array:r<=Math.pow(2,32)?Uint32Array:r<=Number.MAX_SAFE_INTEGER?Ht:null:null,Ht=class extends Array{constructor(r){super(r),this.fill(0);}},Yn=class mt{heap;length;static#t=!1;static create(t){let e=ni(t);if(!e)return [];mt.#t=!0;let s=new mt(t,e);return mt.#t=!1,s}constructor(t,e){if(!mt.#t)throw new TypeError("instantiate Stack using Stack.create(n)");this.heap=new e(t),this.length=0;}push(t){this.heap[this.length++]=t;}pop(){return this.heap[--this.length]}},Zn=class ri{#t;#n;#e;#a;#r;#d;#l;#f;get perf(){return this.#f}ttl;ttlResolution;ttlAutopurge;updateAgeOnGet;updateAgeOnHas;allowStale;noDisposeOnSet;noUpdateTTL;maxEntrySize;sizeCalculation;noDeleteOnFetchRejection;noDeleteOnStaleGet;allowStaleOnFetchAbort;allowStaleOnFetchRejection;ignoreFetchAbort;backgroundFetchSize;#o;#g;#c;#h;#s;#m;#v;#y;#w;#b;#p;#O;#x;#S;#_;#E;#M;#i;#A;static unsafeExposeInternals(t){return {starts:t.#x,ttls:t.#S,autopurgeTimers:t.#_,sizes:t.#O,keyMap:t.#c,keyList:t.#h,valList:t.#s,next:t.#m,prev:t.#v,get head(){return t.#y},get tail(){return t.#w},free:t.#b,isBackgroundFetch:e=>t.#u(e),backgroundFetch:(e,s,i,n)=>t.#L(e,s,i,n),moveToTail:e=>t.#K(e),indexes:e=>t.#R(e),rindexes:e=>t.#P(e),isStale:e=>t.#k(e)}}get max(){return this.#t}get maxSize(){return this.#n}get calculatedSize(){return this.#g}get size(){return this.#o}get fetchMethod(){return this.#d}get memoMethod(){return this.#l}get dispose(){return this.#e}get onInsert(){return this.#a}get disposeAfter(){return this.#r}constructor(t){let{max:e=0,ttl:s,ttlResolution:i=1,ttlAutopurge:n,updateAgeOnGet:o,updateAgeOnHas:h,allowStale:a,dispose:l,onInsert:c,disposeAfter:u,noDisposeOnSet:f,noUpdateTTL:d,maxSize:m=0,maxEntrySize:p=0,sizeCalculation:b,fetchMethod:g,memoMethod:y,noDeleteOnFetchRejection:_,noDeleteOnStaleGet:v,allowStaleOnFetchRejection:S,allowStaleOnFetchAbort:K,ignoreFetchAbort:B,backgroundFetchSize:U=1,perf:rt}=t;if(this.backgroundFetchSize=U,rt!==void 0&&typeof rt?.now!="function")throw new TypeError("perf option must have a now() method if specified");if(this.#f=rt??Kn.defaultPerf,e!==0&&!Y(e))throw new TypeError("max option must be a nonnegative integer");let ve=e?ni(e):Array;if(!ve)throw new Error("invalid max value: "+e);if(this.#t=e,this.#n=m,this.maxEntrySize=p||this.#n,this.sizeCalculation=b,this.sizeCalculation){if(!this.#n&&!this.maxEntrySize)throw new TypeError("cannot set sizeCalculation without setting maxSize or maxEntrySize");if(typeof this.sizeCalculation!="function")throw new TypeError("sizeCalculation set to non-function")}if(y!==void 0&&typeof y!="function")throw new TypeError("memoMethod must be a function if defined");if(this.#l=y,g!==void 0&&typeof g!="function")throw new TypeError("fetchMethod must be a function if specified");if(this.#d=g,this.#M=!!g,this.#c=new Map,this.#h=Array.from({length:e}).fill(void 0),this.#s=Array.from({length:e}).fill(void 0),this.#m=new ve(e),this.#v=new ve(e),this.#y=0,this.#w=0,this.#b=Yn.create(e),this.#o=0,this.#g=0,typeof l=="function"&&(this.#e=l),typeof c=="function"&&(this.#a=c),typeof u=="function"?(this.#r=u,this.#p=[]):(this.#r=void 0,this.#p=void 0),this.#E=!!this.#e,this.#A=!!this.#a,this.#i=!!this.#r,this.noDisposeOnSet=!!f,this.noUpdateTTL=!!d,this.noDeleteOnFetchRejection=!!_,this.allowStaleOnFetchRejection=!!S,this.allowStaleOnFetchAbort=!!K,this.ignoreFetchAbort=!!B,this.maxEntrySize!==0){if(this.#n!==0&&!Y(this.#n))throw new TypeError("maxSize must be a positive integer if specified");if(!Y(this.maxEntrySize))throw new TypeError("maxEntrySize must be a positive integer if specified");this.#U();}if(this.allowStale=!!a,this.noDeleteOnStaleGet=!!v,this.updateAgeOnGet=!!o,this.updateAgeOnHas=!!h,this.ttlResolution=Y(i)||i===0?i:1,this.ttlAutopurge=!!n,this.ttl=s||0,this.ttl){if(!Y(this.ttl))throw new TypeError("ttl must be a positive integer if specified");this.#T();}if(this.#t===0&&this.ttl===0&&this.#n===0)throw new TypeError("At least one of max, maxSize, or ttl is required");if(!this.ttlAutopurge&&!this.#t&&!this.#n){let _e="LRU_CACHE_UNBOUNDED";Jn(_e)&&(ii.add(_e),Vn("TTL caching without ttlAutopurge, max, or maxSize can result in unbounded memory consumption.","UnboundedCacheWarning",_e,ri));}}getRemainingTTL(t){return this.#c.has(t)?1/0:0}#T(){let t=new Ht(this.#t),e=new Ht(this.#t);this.#S=t,this.#x=e;let s=this.ttlAutopurge?Array.from({length:this.#t}):void 0;this.#_=s,this.#z=(a,l,c=this.#f.now())=>{e[a]=l!==0?c:0,t[a]=l,i(a,l);},this.#C=a=>{e[a]=t[a]!==0?this.#f.now():0,i(a,t[a]);};let i=this.ttlAutopurge?(a,l)=>{if(s?.[a]&&(clearTimeout(s[a]),s[a]=void 0),l&&l!==0&&s){let c=setTimeout(()=>{this.#k(a)?(this.#W(this.#h[a],"expire"),s[a]=void 0):i(a,h(a));},l+1);c.unref&&c.unref(),s[a]=c;}}:()=>{};this.#F=(a,l)=>{if(t[l]){let c=t[l],u=e[l];if(!c||!u)return;a.ttl=c,a.start=u,a.now=n||o();let f=a.now-u;a.remainingTTL=c-f;}};let n=0,o=()=>{let a=this.#f.now();if(this.ttlResolution>0){n=a;let l=setTimeout(()=>n=0,this.ttlResolution);l.unref&&l.unref();}return a};this.getRemainingTTL=a=>{let l=this.#c.get(a);return l===void 0?0:h(l)};let h=a=>{let l=t[a],c=e[a];if(!l||!c)return 1/0;let u=(n||o())-c;return l-u};this.#k=a=>{let l=e[a],c=t[a];return !!c&&!!l&&(n||o())-l>c};}#C=()=>{};#F=()=>{};#z=()=>{};#k=()=>!1;#U(){let t=new Ht(this.#t);this.#g=0,this.#O=t,this.#j=e=>{this.#g-=t[e],t[e]=0;},this.#B=(e,s,i,n)=>{if(!Y(i)){if(this.#u(s))return this.backgroundFetchSize;if(n){if(typeof n!="function")throw new TypeError("sizeCalculation must be a function");if(i=n(s,e),!Y(i))throw new TypeError("sizeCalculation return invalid (expect positive integer)")}else throw new TypeError("invalid size value (must be positive integer). When maxSize or maxEntrySize is used, sizeCalculation or size must be set.")}return i},this.#N=(e,s,i)=>{if(t[e]=s,this.#n){let n=this.#n-t[e];for(;this.#g>n;)this.#$(!0);}this.#g+=t[e],i&&(i.entrySize=s,i.totalCalculatedSize=this.#g);};}#j=t=>{};#N=(t,e,s)=>{};#B=(t,e,s,i)=>{if(s||i)throw new TypeError("cannot set size without setting maxSize or maxEntrySize on cache");return 0};*#R({allowStale:t=this.allowStale}={}){if(this.#o)for(let e=this.#w;this.#G(e)&&((t||!this.#k(e))&&(yield e),e!==this.#y);)e=this.#v[e];}*#P({allowStale:t=this.allowStale}={}){if(this.#o)for(let e=this.#y;this.#G(e)&&((t||!this.#k(e))&&(yield e),e!==this.#w);)e=this.#m[e];}#G(t){return t!==void 0&&this.#c.get(this.#h[t])===t}*entries(){for(let t of this.#R())this.#s[t]!==void 0&&this.#h[t]!==void 0&&!this.#u(this.#s[t])&&(yield [this.#h[t],this.#s[t]]);}*rentries(){for(let t of this.#P())this.#s[t]!==void 0&&this.#h[t]!==void 0&&!this.#u(this.#s[t])&&(yield [this.#h[t],this.#s[t]]);}*keys(){for(let t of this.#R()){let e=this.#h[t];e!==void 0&&!this.#u(this.#s[t])&&(yield e);}}*rkeys(){for(let t of this.#P()){let e=this.#h[t];e!==void 0&&!this.#u(this.#s[t])&&(yield e);}}*values(){for(let t of this.#R())this.#s[t]!==void 0&&!this.#u(this.#s[t])&&(yield this.#s[t]);}*rvalues(){for(let t of this.#P())this.#s[t]!==void 0&&!this.#u(this.#s[t])&&(yield this.#s[t]);}[Symbol.iterator](){return this.entries()}[Symbol.toStringTag]="LRUCache";find(t,e={}){for(let s of this.#R()){let i=this.#s[s],n=this.#u(i)?i.__staleWhileFetching:i;if(n!==void 0&&t(n,this.#h[s],this))return this.#H(this.#h[s],e)}}forEach(t,e=this){for(let s of this.#R()){let i=this.#s[s],n=this.#u(i)?i.__staleWhileFetching:i;n!==void 0&&t.call(e,n,this.#h[s],this);}}rforEach(t,e=this){for(let s of this.#P()){let i=this.#s[s],n=this.#u(i)?i.__staleWhileFetching:i;n!==void 0&&t.call(e,n,this.#h[s],this);}}purgeStale(){let t=!1;for(let e of this.#P({allowStale:!0}))this.#k(e)&&(this.#W(this.#h[e],"expire"),t=!0);return t}info(t){let e=this.#c.get(t);if(e===void 0)return;let s=this.#s[e],i=this.#u(s)?s.__staleWhileFetching:s;if(i===void 0)return;let n={value:i};if(this.#S&&this.#x){let o=this.#S[e],h=this.#x[e];if(o&&h){let a=o-(this.#f.now()-h);n.ttl=a,n.start=Date.now();}}return this.#O&&(n.size=this.#O[e]),n}dump(){let t=[];for(let e of this.#R({allowStale:!0})){let s=this.#h[e],i=this.#s[e],n=this.#u(i)?i.__staleWhileFetching:i;if(n===void 0||s===void 0)continue;let o={value:n};if(this.#S&&this.#x){o.ttl=this.#S[e];let h=this.#f.now()-this.#x[e];o.start=Math.floor(Date.now()-h);}this.#O&&(o.size=this.#O[e]),t.unshift([s,o]);}return t}load(t){this.clear();for(let[e,s]of t){if(s.start){let i=Date.now()-s.start;s.start=this.#f.now()-i;}this.#D(e,s.value,s);}}set(t,e,s={}){let{status:i=O.metrics.hasSubscribers?{}:void 0}=s;s.status=i,i&&(i.op="set",i.key=t,e!==void 0&&(i.value=e),i.cache=this);let n=this.#D(t,e,s);return i&&O.metrics.hasSubscribers&&O.metrics.publish(i),n}#D(t,e,s,i){let{ttl:n=this.ttl,start:o,noDisposeOnSet:h=this.noDisposeOnSet,sizeCalculation:a=this.sizeCalculation,status:l}=s,c=this.#u(e);if(e===void 0)return l&&(l.set="deleted"),this.delete(t),this;let{noUpdateTTL:u=this.noUpdateTTL}=s;l&&!c&&(l.value=e);let f=this.#B(t,e,s.size||0,a,l);if(this.maxEntrySize&&f>this.maxEntrySize)return this.#W(t,"set"),l&&(l.set="miss",l.maxEntrySizeExceeded=!0),this;let d=this.#o===0?void 0:this.#c.get(t);if(d===void 0)d=this.#o===0?this.#w:this.#b.length!==0?this.#b.pop():this.#o===this.#t?this.#$(!1):this.#o,this.#h[d]=t,this.#s[d]=e,this.#c.set(t,d),this.#m[this.#w]=d,this.#v[d]=this.#w,this.#w=d,this.#o++,this.#N(d,f,l),l&&(l.set="add"),u=!1,this.#A&&!c&&this.#a?.(e,t,"add");else {this.#K(d);let m=this.#s[d];if(e!==m){if(!h)if(this.#u(m)){m!==i&&m.__abortController.abort(new Error("replaced"));let{__staleWhileFetching:p}=m;p!==void 0&&p!==e&&(this.#E&&this.#e?.(p,t,"set"),this.#i&&this.#p?.push([p,t,"set"]));}else this.#E&&this.#e?.(m,t,"set"),this.#i&&this.#p?.push([m,t,"set"]);if(this.#j(d),this.#N(d,f,l),this.#s[d]=e,!c){let p=m&&this.#u(m)?m.__staleWhileFetching:m,b=p===void 0?"add":e!==p?"replace":"update";l&&(l.set=b,p!==void 0&&(l.oldValue=p)),this.#A&&this.onInsert?.(e,t,b);}}else c||(l&&(l.set="update"),this.#A&&this.onInsert?.(e,t,"update"));}if(n!==0&&!this.#S&&this.#T(),this.#S&&(u||this.#z(d,n,o),l&&this.#F(l,d)),!h&&this.#i&&this.#p){let m=this.#p,p;for(;p=m?.shift();)this.#r?.(...p);}return this}pop(){try{for(;this.#o;){let t=this.#s[this.#y];if(this.#$(!0),this.#u(t)){if(t.__staleWhileFetching)return t.__staleWhileFetching}else if(t!==void 0)return t}}finally{if(this.#i&&this.#p){let t=this.#p,e;for(;e=t?.shift();)this.#r?.(...e);}}}#$(t){let e=this.#y,s=this.#h[e],i=this.#s[e],n=this.#u(i);n&&i.__abortController.abort(new Error("evicted"));let o=n?i.__staleWhileFetching:i;return (this.#E||this.#i)&&o!==void 0&&(this.#E&&this.#e?.(o,s,"evict"),this.#i&&this.#p?.push([o,s,"evict"])),this.#j(e),this.#_?.[e]&&(clearTimeout(this.#_[e]),this.#_[e]=void 0),t&&(this.#h[e]=void 0,this.#s[e]=void 0,this.#b.push(e)),this.#o===1?(this.#y=this.#w=0,this.#b.length=0):this.#y=this.#m[e],this.#c.delete(s),this.#o--,e}has(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="has",s.key=t,s.cache=this);let i=this.#V(t,e);return O.metrics.hasSubscribers&&O.metrics.publish(s),i}#V(t,e={}){let{updateAgeOnHas:s=this.updateAgeOnHas,status:i}=e,n=this.#c.get(t);if(n!==void 0){let o=this.#s[n];if(this.#u(o)&&o.__staleWhileFetching===void 0)return !1;if(this.#k(n))i&&(i.has="stale",this.#F(i,n));else return s&&this.#C(n),i&&(i.has="hit",this.#F(i,n)),!0}else i&&(i.has="miss");return !1}peek(t,e={}){let{status:s=Xe()?{}:void 0}=e;s&&(s.op="peek",s.key=t,s.cache=this),e.status=s;let i=this.#q(t,e);return O.metrics.hasSubscribers&&O.metrics.publish(s),i}#q(t,e){let{status:s,allowStale:i=this.allowStale}=e,n=this.#c.get(t);if(n===void 0||!i&&this.#k(n)){s&&(s.peek=n===void 0?"miss":"stale");return}let o=this.#s[n],h=this.#u(o)?o.__staleWhileFetching:o;return s&&(h!==void 0?(s.peek="hit",s.value=h):s.peek="miss"),h}#L(t,e,s,i){let n=e===void 0?void 0:this.#s[e];if(this.#u(n))return n;let o=new AbortController,{signal:h}=s;h?.addEventListener("abort",()=>o.abort(h.reason),{signal:o.signal});let a={signal:o.signal,options:s,context:i},l=(p,b=!1)=>{let{aborted:g}=o.signal,y=s.ignoreFetchAbort&&p!==void 0,_=s.ignoreFetchAbort||!!(s.allowStaleOnFetchAbort&&p!==void 0);if(s.status&&(g&&!b?(s.status.fetchAborted=!0,s.status.fetchError=o.signal.reason,y&&(s.status.fetchAbortIgnored=!0)):s.status.fetchResolved=!0),g&&!y&&!b)return u(o.signal.reason,_);let v=d,S=this.#s[e];return (S===d||S===void 0&&y&&b)&&(p===void 0?v.__staleWhileFetching!==void 0?this.#s[e]=v.__staleWhileFetching:this.#W(t,"fetch"):(s.status&&(s.status.fetchUpdated=!0),this.#D(t,p,a.options,v))),p},c=p=>(s.status&&(s.status.fetchRejected=!0,s.status.fetchError=p),u(p,!1)),u=(p,b)=>{let{aborted:g}=o.signal,y=g&&s.allowStaleOnFetchAbort,_=y||s.allowStaleOnFetchRejection,v=_||s.noDeleteOnFetchRejection,S=d;if(this.#s[e]===d&&(!v||!b&&S.__staleWhileFetching===void 0?this.#W(t,"fetch"):y||(this.#s[e]=S.__staleWhileFetching)),_)return s.status&&S.__staleWhileFetching!==void 0&&(s.status.returnedStale=!0),S.__staleWhileFetching;if(S.__returned===S)throw p},f=(p,b)=>{let g=this.#d?.(t,n,a);o.signal.addEventListener("abort",()=>{(!s.ignoreFetchAbort||s.allowStaleOnFetchAbort)&&(p(void 0),s.allowStaleOnFetchAbort&&(p=y=>l(y,!0)));}),g&&g instanceof Promise?g.then(y=>p(y===void 0?void 0:y),b):g!==void 0&&p(g);};s.status&&(s.status.fetchDispatched=!0);let d=new Promise(f).then(l,c),m=Object.assign(d,{__abortController:o,__staleWhileFetching:n,__returned:void 0});return e===void 0?(this.#D(t,m,{...a.options,status:void 0}),e=this.#c.get(t)):this.#s[e]=m,m}#u(t){if(!this.#M)return !1;let e=t;return !!e&&e instanceof Promise&&e.hasOwnProperty("__staleWhileFetching")&&e.__abortController instanceof AbortController}fetch(t,e={}){let s=O.tracing.hasSubscribers,{status:i=Xe()?{}:void 0}=e;e.status=i,i&&e.context&&(i.context=e.context);let n=this.#X(t,e);return i&&s&&(i.trace=!0,O.tracing.tracePromise(()=>n,i).catch(()=>{})),n}async#X(t,e={}){let{allowStale:s=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:n=this.noDeleteOnStaleGet,ttl:o=this.ttl,noDisposeOnSet:h=this.noDisposeOnSet,size:a=0,sizeCalculation:l=this.sizeCalculation,noUpdateTTL:c=this.noUpdateTTL,noDeleteOnFetchRejection:u=this.noDeleteOnFetchRejection,allowStaleOnFetchRejection:f=this.allowStaleOnFetchRejection,ignoreFetchAbort:d=this.ignoreFetchAbort,allowStaleOnFetchAbort:m=this.allowStaleOnFetchAbort,context:p,forceRefresh:b=!1,status:g,signal:y}=e;if(g&&(g.op="fetch",g.key=t,b&&(g.forceRefresh=!0),g.cache=this),!this.#M)return g&&(g.fetch="get"),this.#H(t,{allowStale:s,updateAgeOnGet:i,noDeleteOnStaleGet:n,status:g});let _={allowStale:s,updateAgeOnGet:i,noDeleteOnStaleGet:n,ttl:o,noDisposeOnSet:h,size:a,sizeCalculation:l,noUpdateTTL:c,noDeleteOnFetchRejection:u,allowStaleOnFetchRejection:f,allowStaleOnFetchAbort:m,ignoreFetchAbort:d,status:g,signal:y},v=this.#c.get(t);if(v===void 0){g&&(g.fetch="miss");let S=this.#L(t,v,_,p);return S.__returned=S}else {let S=this.#s[v];if(this.#u(S)){let rt=s&&S.__staleWhileFetching!==void 0;return g&&(g.fetch="inflight",rt&&(g.returnedStale=!0)),rt?S.__staleWhileFetching:S.__returned=S}let K=this.#k(v);if(!b&&!K)return g&&(g.fetch="hit"),this.#K(v),i&&this.#C(v),g&&this.#F(g,v),S;let B=this.#L(t,v,_,p),U=B.__staleWhileFetching!==void 0&&s;return g&&(g.fetch=K?"stale":"refresh",U&&K&&(g.returnedStale=!0)),U?B.__staleWhileFetching:B.__returned=B}}forceFetch(t,e={}){let s=O.tracing.hasSubscribers,{status:i=Xe()?{}:void 0}=e;e.status=i,i&&e.context&&(i.context=e.context);let n=this.#I(t,e);return i&&s&&(i.trace=!0,O.tracing.tracePromise(()=>n,i).catch(()=>{})),n}async#I(t,e={}){let s=await this.#X(t,e);if(s===void 0)throw new Error("fetch() returned undefined");return s}memo(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="memo",s.key=t,e.context&&(s.context=e.context),s.cache=this);let i=this.#Z(t,e);return s&&(s.value=i),O.metrics.hasSubscribers&&O.metrics.publish(s),i}#Z(t,e={}){let s=this.#l;if(!s)throw new Error("no memoMethod provided to constructor");let{context:i,status:n,forceRefresh:o,...h}=e;n&&o&&(n.forceRefresh=!0);let a=this.#H(t,h),l=o||a===void 0;if(n&&(n.memo=l?"miss":"hit",l||(n.value=a)),!l)return a;let c=s(t,a,{options:h,context:i});return n&&(n.value=c),this.#D(t,c,h),c}get(t,e={}){let{status:s=O.metrics.hasSubscribers?{}:void 0}=e;e.status=s,s&&(s.op="get",s.key=t,s.cache=this);let i=this.#H(t,e);return s&&(i!==void 0&&(s.value=i),O.metrics.hasSubscribers&&O.metrics.publish(s)),i}#H(t,e={}){let{allowStale:s=this.allowStale,updateAgeOnGet:i=this.updateAgeOnGet,noDeleteOnStaleGet:n=this.noDeleteOnStaleGet,status:o}=e,h=this.#c.get(t);if(h===void 0){o&&(o.get="miss");return}let a=this.#s[h],l=this.#u(a);return o&&this.#F(o,h),this.#k(h)?l?(o&&(o.get="stale-fetching"),s&&a.__staleWhileFetching!==void 0?(o&&(o.returnedStale=!0),a.__staleWhileFetching):void 0):(n||this.#W(t,"expire"),o&&(o.get="stale"),s?(o&&(o.returnedStale=!0),a):void 0):(o&&(o.get=l?"fetching":"hit"),this.#K(h),i&&this.#C(h),l?a.__staleWhileFetching:a)}#J(t,e){this.#v[e]=t,this.#m[t]=e;}#K(t){t!==this.#w&&(t===this.#y?this.#y=this.#m[t]:this.#J(this.#v[t],this.#m[t]),this.#J(this.#w,t),this.#w=t);}delete(t){return this.#W(t,"delete")}#W(t,e){O.metrics.hasSubscribers&&O.metrics.publish({op:"delete",delete:e,key:t,cache:this});let s=!1;if(this.#o!==0){let i=this.#c.get(t);if(i!==void 0)if(this.#_?.[i]&&(clearTimeout(this.#_[i]),this.#_[i]=void 0),s=!0,this.#o===1)this.#Y(e);else {this.#j(i);let n=this.#s[i];if(this.#u(n)?n.__abortController.abort(new Error("deleted")):(this.#E||this.#i)&&(this.#E&&this.#e?.(n,t,e),this.#i&&this.#p?.push([n,t,e])),this.#c.delete(t),this.#h[i]=void 0,this.#s[i]=void 0,i===this.#w)this.#w=this.#v[i];else if(i===this.#y)this.#y=this.#m[i];else {let o=this.#v[i];this.#m[o]=this.#m[i];let h=this.#m[i];this.#v[h]=this.#v[i];}this.#o--,this.#b.push(i);}}if(this.#i&&this.#p?.length){let i=this.#p,n;for(;n=i?.shift();)this.#r?.(...n);}return s}clear(){return this.#Y("delete")}#Y(t){for(let e of this.#P({allowStale:!0})){let s=this.#s[e];if(this.#u(s))s.__abortController.abort(new Error("deleted"));else {let i=this.#h[e];this.#E&&this.#e?.(s,i,t),this.#i&&this.#p?.push([s,i,t]);}}if(this.#c.clear(),this.#s.fill(void 0),this.#h.fill(void 0),this.#S&&this.#x){this.#S.fill(0),this.#x.fill(0);for(let e of this.#_??[])e!==void 0&&clearTimeout(e);this.#_?.fill(void 0);}if(this.#O&&this.#O.fill(0),this.#y=0,this.#w=0,this.#b.length=0,this.#g=0,this.#o=0,this.#i&&this.#p){let e=this.#p,s;for(;s=e?.shift();)this.#r?.(...s);}}};Kt.LRUCache=Zn;});var ts=M(N=>{"use strict";var Qn=N&&N.__importDefault||function(r){return r&&r.__esModule?r:{default:r}};Object.defineProperty(N,"__esModule",{value:!0});N.Minipass=N.isWritable=N.isReadable=N.isStream=void 0;var hi=typeof process=="object"&&process?process:{stdout:null,stderr:null},Qe=require$$0$8,ui=Qn(require$$0$a),tr=require$$2$3,er=r=>!!r&&typeof r=="object"&&(r instanceof ee||r instanceof ui.default||(0,N.isReadable)(r)||(0,N.isWritable)(r));N.isStream=er;var sr=r=>!!r&&typeof r=="object"&&r instanceof Qe.EventEmitter&&typeof r.pipe=="function"&&r.pipe!==ui.default.Writable.prototype.pipe;N.isReadable=sr;var ir=r=>!!r&&typeof r=="object"&&r instanceof Qe.EventEmitter&&typeof r.write=="function"&&typeof r.end=="function";N.isWritable=ir;var X=Symbol("EOF"),H=Symbol("maybeEmitEnd"),Z=Symbol("emittedEnd"),Vt=Symbol("emittingEnd"),wt=Symbol("emittedError"),Jt=Symbol("closed"),ai=Symbol("read"),Yt=Symbol("flush"),li=Symbol("flushChunk"),W=Symbol("encoding"),ht=Symbol("decoder"),k=Symbol("flowing"),bt=Symbol("paused"),at=Symbol("resume"),A=Symbol("buffer"),F=Symbol("pipes"),C=Symbol("bufferLength"),He=Symbol("bufferPush"),Zt=Symbol("bufferShift"),P=Symbol("objectMode"),x=Symbol("destroyed"),Ke=Symbol("error"),Ve=Symbol("emitData"),ci=Symbol("emitEnd"),Je=Symbol("emitEnd2"),G=Symbol("async"),Ye=Symbol("abort"),Qt=Symbol("aborted"),yt=Symbol("signal"),st=Symbol("dataListeners"),j=Symbol("discarded"),St=r=>Promise.resolve().then(r),nr=r=>r(),rr=r=>r==="end"||r==="finish"||r==="prefinish",or=r=>r instanceof ArrayBuffer||!!r&&typeof r=="object"&&r.constructor&&r.constructor.name==="ArrayBuffer"&&r.byteLength>=0,hr=r=>!Buffer.isBuffer(r)&&ArrayBuffer.isView(r),te=class{src;dest;opts;ondrain;constructor(t,e,s){this.src=t,this.dest=e,this.opts=s,this.ondrain=()=>t[at](),this.dest.on("drain",this.ondrain);}unpipe(){this.dest.removeListener("drain",this.ondrain);}proxyErrors(t){}end(){this.unpipe(),this.opts.end&&this.dest.end();}},Ze=class extends te{unpipe(){this.src.removeListener("error",this.proxyErrors),super.unpipe();}constructor(t,e,s){super(t,e,s),this.proxyErrors=i=>this.dest.emit("error",i),t.on("error",this.proxyErrors);}},ar=r=>!!r.objectMode,lr=r=>!r.objectMode&&!!r.encoding&&r.encoding!=="buffer",ee=class extends Qe.EventEmitter{[k]=!1;[bt]=!1;[F]=[];[A]=[];[P];[W];[G];[ht];[X]=!1;[Z]=!1;[Vt]=!1;[Jt]=!1;[wt]=null;[C]=0;[x]=!1;[yt];[Qt]=!1;[st]=0;[j]=!1;writable=!0;readable=!0;constructor(...t){let e=t[0]||{};if(super(),e.objectMode&&typeof e.encoding=="string")throw new TypeError("Encoding and objectMode may not be used together");ar(e)?(this[P]=!0,this[W]=null):lr(e)?(this[W]=e.encoding,this[P]=!1):(this[P]=!1,this[W]=null),this[G]=!!e.async,this[ht]=this[W]?new tr.StringDecoder(this[W]):null,e&&e.debugExposeBuffer===!0&&Object.defineProperty(this,"buffer",{get:()=>this[A]}),e&&e.debugExposePipes===!0&&Object.defineProperty(this,"pipes",{get:()=>this[F]});let{signal:s}=e;s&&(this[yt]=s,s.aborted?this[Ye]():s.addEventListener("abort",()=>this[Ye]()));}get bufferLength(){return this[C]}get encoding(){return this[W]}set encoding(t){throw new Error("Encoding must be set at instantiation time")}setEncoding(t){throw new Error("Encoding must be set at instantiation time")}get objectMode(){return this[P]}set objectMode(t){throw new Error("objectMode must be set at instantiation time")}get async(){return this[G]}set async(t){this[G]=this[G]||!!t;}[Ye](){this[Qt]=!0,this.emit("abort",this[yt]?.reason),this.destroy(this[yt]?.reason);}get aborted(){return this[Qt]}set aborted(t){}write(t,e,s){if(this[Qt])return !1;if(this[X])throw new Error("write after end");if(this[x])return this.emit("error",Object.assign(new Error("Cannot call write after a stream was destroyed"),{code:"ERR_STREAM_DESTROYED"})),!0;typeof e=="function"&&(s=e,e="utf8"),e||(e="utf8");let i=this[G]?St:nr;if(!this[P]&&!Buffer.isBuffer(t)){if(hr(t))t=Buffer.from(t.buffer,t.byteOffset,t.byteLength);else if(or(t))t=Buffer.from(t);else if(typeof t!="string")throw new Error("Non-contiguous data written to non-objectMode stream")}return this[P]?(this[k]&&this[C]!==0&&this[Yt](!0),this[k]?this.emit("data",t):this[He](t),this[C]!==0&&this.emit("readable"),s&&i(s),this[k]):t.length?(typeof t=="string"&&!(e===this[W]&&!this[ht]?.lastNeed)&&(t=Buffer.from(t,e)),Buffer.isBuffer(t)&&this[W]&&(t=this[ht].write(t)),this[k]&&this[C]!==0&&this[Yt](!0),this[k]?this.emit("data",t):this[He](t),this[C]!==0&&this.emit("readable"),s&&i(s),this[k]):(this[C]!==0&&this.emit("readable"),s&&i(s),this[k])}read(t){if(this[x])return null;if(this[j]=!1,this[C]===0||t===0||t&&t>this[C])return this[H](),null;this[P]&&(t=null),this[A].length>1&&!this[P]&&(this[A]=[this[W]?this[A].join(""):Buffer.concat(this[A],this[C])]);let e=this[ai](t||null,this[A][0]);return this[H](),e}[ai](t,e){if(this[P])this[Zt]();else {let s=e;t===s.length||t===null?this[Zt]():typeof s=="string"?(this[A][0]=s.slice(t),e=s.slice(0,t),this[C]-=t):(this[A][0]=s.subarray(t),e=s.subarray(0,t),this[C]-=t);}return this.emit("data",e),!this[A].length&&!this[X]&&this.emit("drain"),e}end(t,e,s){return typeof t=="function"&&(s=t,t=void 0),typeof e=="function"&&(s=e,e="utf8"),t!==void 0&&this.write(t,e),s&&this.once("end",s),this[X]=!0,this.writable=!1,(this[k]||!this[bt])&&this[H](),this}[at](){this[x]||(!this[st]&&!this[F].length&&(this[j]=!0),this[bt]=!1,this[k]=!0,this.emit("resume"),this[A].length?this[Yt]():this[X]?this[H]():this.emit("drain"));}resume(){return this[at]()}pause(){this[k]=!1,this[bt]=!0,this[j]=!1;}get destroyed(){return this[x]}get flowing(){return this[k]}get paused(){return this[bt]}[He](t){this[P]?this[C]+=1:this[C]+=t.length,this[A].push(t);}[Zt](){return this[P]?this[C]-=1:this[C]-=this[A][0].length,this[A].shift()}[Yt](t=!1){do;while(this[li](this[Zt]())&&this[A].length);!t&&!this[A].length&&!this[X]&&this.emit("drain");}[li](t){return this.emit("data",t),this[k]}pipe(t,e){if(this[x])return t;this[j]=!1;let s=this[Z];return e=e||{},t===hi.stdout||t===hi.stderr?e.end=!1:e.end=e.end!==!1,e.proxyErrors=!!e.proxyErrors,s?e.end&&t.end():(this[F].push(e.proxyErrors?new Ze(this,t,e):new te(this,t,e)),this[G]?St(()=>this[at]()):this[at]()),t}unpipe(t){let e=this[F].find(s=>s.dest===t);e&&(this[F].length===1?(this[k]&&this[st]===0&&(this[k]=!1),this[F]=[]):this[F].splice(this[F].indexOf(e),1),e.unpipe());}addListener(t,e){return this.on(t,e)}on(t,e){let s=super.on(t,e);if(t==="data")this[j]=!1,this[st]++,!this[F].length&&!this[k]&&this[at]();else if(t==="readable"&&this[C]!==0)super.emit("readable");else if(rr(t)&&this[Z])super.emit(t),this.removeAllListeners(t);else if(t==="error"&&this[wt]){let i=e;this[G]?St(()=>i.call(this,this[wt])):i.call(this,this[wt]);}return s}removeListener(t,e){return this.off(t,e)}off(t,e){let s=super.off(t,e);return t==="data"&&(this[st]=this.listeners("data").length,this[st]===0&&!this[j]&&!this[F].length&&(this[k]=!1)),s}removeAllListeners(t){let e=super.removeAllListeners(t);return (t==="data"||t===void 0)&&(this[st]=0,!this[j]&&!this[F].length&&(this[k]=!1)),e}get emittedEnd(){return this[Z]}[H](){!this[Vt]&&!this[Z]&&!this[x]&&this[A].length===0&&this[X]&&(this[Vt]=!0,this.emit("end"),this.emit("prefinish"),this.emit("finish"),this[Jt]&&this.emit("close"),this[Vt]=!1);}emit(t,...e){let s=e[0];if(t!=="error"&&t!=="close"&&t!==x&&this[x])return !1;if(t==="data")return !this[P]&&!s?!1:this[G]?(St(()=>this[Ve](s)),!0):this[Ve](s);if(t==="end")return this[ci]();if(t==="close"){if(this[Jt]=!0,!this[Z]&&!this[x])return !1;let n=super.emit("close");return this.removeAllListeners("close"),n}else if(t==="error"){this[wt]=s,super.emit(Ke,s);let n=!this[yt]||this.listeners("error").length?super.emit("error",s):!1;return this[H](),n}else if(t==="resume"){let n=super.emit("resume");return this[H](),n}else if(t==="finish"||t==="prefinish"){let n=super.emit(t);return this.removeAllListeners(t),n}let i=super.emit(t,...e);return this[H](),i}[Ve](t){for(let s of this[F])s.dest.write(t)===!1&&this.pause();let e=this[j]?!1:super.emit("data",t);return this[H](),e}[ci](){return this[Z]?!1:(this[Z]=!0,this.readable=!1,this[G]?(St(()=>this[Je]()),!0):this[Je]())}[Je](){if(this[ht]){let e=this[ht].end();if(e){for(let s of this[F])s.dest.write(e);this[j]||super.emit("data",e);}}for(let e of this[F])e.end();let t=super.emit("end");return this.removeAllListeners("end"),t}async collect(){let t=Object.assign([],{dataLength:0});this[P]||(t.dataLength=0);let e=this.promise();return this.on("data",s=>{t.push(s),this[P]||(t.dataLength+=s.length);}),await e,t}async concat(){if(this[P])throw new Error("cannot concat in objectMode");let t=await this.collect();return this[W]?t.join(""):Buffer.concat(t,t.dataLength)}async promise(){return new Promise((t,e)=>{this.on(x,()=>e(new Error("stream destroyed"))),this.on("error",s=>e(s)),this.on("end",()=>t());})}[Symbol.asyncIterator](){this[j]=!1;let t=!1,e=async()=>(this.pause(),t=!0,{value:void 0,done:!0});return {next:()=>{if(t)return e();let i=this.read();if(i!==null)return Promise.resolve({done:!1,value:i});if(this[X])return e();let n,o,h=u=>{this.off("data",a),this.off("end",l),this.off(x,c),e(),o(u);},a=u=>{this.off("error",h),this.off("end",l),this.off(x,c),this.pause(),n({value:u,done:!!this[X]});},l=()=>{this.off("error",h),this.off("data",a),this.off(x,c),e(),n({done:!0,value:void 0});},c=()=>h(new Error("stream destroyed"));return new Promise((u,f)=>{o=f,n=u,this.once(x,c),this.once("error",h),this.once("end",l),this.once("data",a);})},throw:e,return:e,[Symbol.asyncIterator](){return this},[Symbol.asyncDispose]:async()=>{}}}[Symbol.iterator](){this[j]=!1;let t=!1,e=()=>(this.pause(),this.off(Ke,e),this.off(x,e),this.off("end",e),t=!0,{done:!0,value:void 0}),s=()=>{if(t)return e();let i=this.read();return i===null?e():{done:!1,value:i}};return this.once("end",e),this.once(Ke,e),this.once(x,e),{next:s,throw:e,return:e,[Symbol.iterator](){return this},[Symbol.dispose]:()=>{}}}destroy(t){if(this[x])return t?this.emit("error",t):this.emit(x),this;this[x]=!0,this[j]=!0,this[A].length=0,this[C]=0;let e=this;return typeof e.close=="function"&&!this[Jt]&&e.close(),t?this.emit("error",t):this.emit(x),this}static get isStream(){return N.isStream}};N.Minipass=ee;});var xi=M(E=>{"use strict";var cr=E&&E.__createBinding||(Object.create?(function(r,t,e,s){s===void 0&&(s=e);var i=Object.getOwnPropertyDescriptor(t,e);(!i||("get"in i?!t.__esModule:i.writable||i.configurable))&&(i={enumerable:!0,get:function(){return t[e]}}),Object.defineProperty(r,s,i);}):(function(r,t,e,s){s===void 0&&(s=e),r[s]=t[e];})),ur=E&&E.__setModuleDefault||(Object.create?(function(r,t){Object.defineProperty(r,"default",{enumerable:!0,value:t});}):function(r,t){r.default=t;}),fr=E&&E.__importStar||(function(){var r=function(t){return r=Object.getOwnPropertyNames||function(e){var s=[];for(var i in e)Object.prototype.hasOwnProperty.call(e,i)&&(s[s.length]=i);return s},r(t)};return function(t){if(t&&t.__esModule)return t;var e={};if(t!=null)for(var s=r(t),i=0;i<s.length;i++)s[i]!=="default"&&cr(e,t,s[i]);return ur(e,t),e}})();Object.defineProperty(E,"__esModule",{value:!0});E.PathScurry=E.Path=E.PathScurryDarwin=E.PathScurryPosix=E.PathScurryWin32=E.PathScurryBase=E.PathPosix=E.PathWin32=E.PathBase=E.ChildrenCache=E.ResolveCache=void 0;var le=oi(),oe=path__default,dr=require$$5$3,_t=fs__default$1,pr=fr(fs__default),gr=_t.realpathSync.native,se=require$$8$2,fi=ts(),Et={lstatSync:_t.lstatSync,readdir:_t.readdir,readdirSync:_t.readdirSync,readlinkSync:_t.readlinkSync,realpathSync:gr,promises:{lstat:se.lstat,readdir:se.readdir,readlink:se.readlink,realpath:se.realpath}},bi=r=>!r||r===Et||r===pr?Et:{...Et,...r,promises:{...Et.promises,...r.promises}},mr=/^\\\\\?\\([a-z]:)\\?$/i,wr=/^\\\\\?\\UNC\\([^\\]+\\[^\\]+)\\?$/i,br=/^\\\\[^\\?]+\\[^\\]+$/,di=r=>r.replace(/\//g,"\\").replace(mr,"$1\\").replace(wr,"\\\\$1\\").replace(br,"$&\\"),yr=/^[\\/]{2}\?[\\/]unc[\\/][^\\/]+[\\/][^\\/]+(?:[\\/]|$)/i,Sr=/^[\\/]{2}\?[\\/](?=[a-z]:)/i,vr=/^[\\/]{2}\?[\\/]unc(?=[\\/][^\\/]+[\\/][^\\/])/i,_r=/[\\/]/,L=0,yi=1,Si=2,I=4,vi=6,_i=8,it=10,Ei=12,D=15,vt=~D,es=16,pi=32,Ot=64,z=128,ie=256,re=512,gi=Ot|z|re,Er=1023,ss=r=>r.isFile()?_i:r.isDirectory()?I:r.isSymbolicLink()?it:r.isCharacterDevice()?Si:r.isBlockDevice()?vi:r.isSocket()?Ei:r.isFIFO()?yi:L,mi=new le.LRUCache({max:2**12}),xt=r=>{let t=mi.get(r);if(t)return t;let e=r.normalize("NFKD");return mi.set(r,e),e},wi=new le.LRUCache({max:2**12}),ne=r=>{let t=wi.get(r);if(t)return t;let e=xt(r.toLowerCase());return wi.set(r,e),e},Mt=class extends le.LRUCache{constructor(){super({max:256});}};E.ResolveCache=Mt;var he=class extends le.LRUCache{constructor(t=16*1024){super({maxSize:t,sizeCalculation:e=>e.length+1});}};E.ChildrenCache=he;var Oi=Symbol("PathScurry setAsCwd"),R=class{name;root;roots;parent;nocase;isCWD=!1;#t;#n;get dev(){return this.#n}#e;get mode(){return this.#e}#a;get nlink(){return this.#a}#r;get uid(){return this.#r}#d;get gid(){return this.#d}#l;get rdev(){return this.#l}#f;get blksize(){return this.#f}#o;get ino(){return this.#o}#g;get size(){return this.#g}#c;get blocks(){return this.#c}#h;get atimeMs(){return this.#h}#s;get mtimeMs(){return this.#s}#m;get ctimeMs(){return this.#m}#v;get birthtimeMs(){return this.#v}#y;get atime(){return this.#y}#w;get mtime(){return this.#w}#b;get ctime(){return this.#b}#p;get birthtime(){return this.#p}#O;#x;#S;#_;#E;#M;#i;#A;#T;#C;get parentPath(){return (this.parent||this).fullpath()}get path(){return this.parentPath}constructor(t,e=L,s,i,n,o,h){this.name=t,this.#O=n?ne(t):xt(t),this.#i=e&Er,this.nocase=n,this.roots=i,this.root=s||this,this.#A=o,this.#S=h.fullpath,this.#E=h.relative,this.#M=h.relativePosix,this.parent=h.parent,this.parent?this.#t=this.parent.#t:this.#t=bi(h.fs);}get fs(){return this.#t}depth(){return this.#x!==void 0?this.#x:this.parent?this.#x=this.parent.depth()+1:this.#x=0}childrenCache(){return this.#A}resolve(t){if(!t)return this;let e=this.getRootString(t),i=t.substring(e.length).split(this.splitSep);return e?this.getRoot(e).#F(i):this.#F(i)}#F(t){let e=this;for(let s of t)e=e.child(s);return e}children(){let t=this.#A.get(this);if(t)return t;let e=Object.assign([],{provisional:0});return this.#A.set(this,e),this.#i&=~es,e}child(t,e){if(t===""||t===".")return this;if(t==="..")return this.parent||this;let s=this.children(),i=this.nocase?ne(t):xt(t);for(let a of s)if(a.#O===i)return a;let n=this.parent?this.sep:"",o=this.#S?this.#S+n+t:void 0,h=this.newChild(t,L,{...e,parent:this,fullpath:o});return this.canReaddir()||(h.#i|=z),s.push(h),h}relative(){if(this.isCWD)return "";if(this.#E!==void 0)return this.#E;let t=this.name,e=this.parent;if(!e)return this.#E=this.name;let s=e.relative();return s+(!s||!e.parent?"":this.sep)+t}relativePosix(){if(this.sep==="/")return this.relative();if(this.isCWD)return "";if(this.#M!==void 0)return this.#M;let t=this.name,e=this.parent;if(!e)return this.#M=this.fullpathPosix();let s=e.relativePosix();return s+(!s||!e.parent?"":"/")+t}fullpath(){if(this.#S!==void 0)return this.#S;let t=this.name,e=this.parent;if(!e)return this.#S=this.name;let i=e.fullpath()+(e.parent?this.sep:"")+t;return this.#S=i}fullpathPosix(){if(this.#_!==void 0)return this.#_;if(this.sep==="/")return this.#_=this.fullpath();if(!this.parent){let i=this.fullpath().replace(/\\/g,"/");return /^[a-z]:\//i.test(i)?this.#_=`//?/${i}`:this.#_=i}let t=this.parent,e=t.fullpathPosix(),s=e+(!e||!t.parent?"":"/")+this.name;return this.#_=s}isUnknown(){return (this.#i&D)===L}isType(t){return this[`is${t}`]()}getType(){return this.isUnknown()?"Unknown":this.isDirectory()?"Directory":this.isFile()?"File":this.isSymbolicLink()?"SymbolicLink":this.isFIFO()?"FIFO":this.isCharacterDevice()?"CharacterDevice":this.isBlockDevice()?"BlockDevice":this.isSocket()?"Socket":"Unknown"}isFile(){return (this.#i&D)===_i}isDirectory(){return (this.#i&D)===I}isCharacterDevice(){return (this.#i&D)===Si}isBlockDevice(){return (this.#i&D)===vi}isFIFO(){return (this.#i&D)===yi}isSocket(){return (this.#i&D)===Ei}isSymbolicLink(){return (this.#i&it)===it}lstatCached(){return this.#i&pi?this:void 0}readlinkCached(){return this.#T}realpathCached(){return this.#C}readdirCached(){let t=this.children();return t.slice(0,t.provisional)}canReadlink(){if(this.#T)return !0;if(!this.parent)return !1;let t=this.#i&D;return !(t!==L&&t!==it||this.#i&ie||this.#i&z)}calledReaddir(){return !!(this.#i&es)}isENOENT(){return !!(this.#i&z)}isNamed(t){return this.nocase?this.#O===ne(t):this.#O===xt(t)}async readlink(){let t=this.#T;if(t)return t;if(this.canReadlink()&&this.parent)try{let e=await this.#t.promises.readlink(this.fullpath()),s=(await this.parent.realpath())?.resolve(e);if(s)return this.#T=s}catch(e){this.#P(e.code);return}}readlinkSync(){let t=this.#T;if(t)return t;if(this.canReadlink()&&this.parent)try{let e=this.#t.readlinkSync(this.fullpath()),s=this.parent.realpathSync()?.resolve(e);if(s)return this.#T=s}catch(e){this.#P(e.code);return}}#z(t){this.#i|=es;for(let e=t.provisional;e<t.length;e++){let s=t[e];s&&s.#k();}}#k(){this.#i&z||(this.#i=(this.#i|z)&vt,this.#U());}#U(){let t=this.children();t.provisional=0;for(let e of t)e.#k();}#j(){this.#i|=re,this.#N();}#N(){if(this.#i&Ot)return;let t=this.#i;(t&D)===I&&(t&=vt),this.#i=t|Ot,this.#U();}#B(t=""){t==="ENOTDIR"||t==="EPERM"?this.#N():t==="ENOENT"?this.#k():this.children().provisional=0;}#R(t=""){t==="ENOTDIR"?this.parent.#N():t==="ENOENT"&&this.#k();}#P(t=""){let e=this.#i;e|=ie,t==="ENOENT"&&(e|=z),(t==="EINVAL"||t==="UNKNOWN")&&(e&=vt),this.#i=e,t==="ENOTDIR"&&this.parent&&this.parent.#N();}#G(t,e){return this.#$(t,e)||this.#D(t,e)}#D(t,e){let s=ss(t),i=this.newChild(t.name,s,{parent:this}),n=i.#i&D;return n!==I&&n!==it&&n!==L&&(i.#i|=Ot),e.unshift(i),e.provisional++,i}#$(t,e){for(let s=e.provisional;s<e.length;s++){let i=e[s];if((this.nocase?ne(t.name):xt(t.name))===i.#O)return this.#V(t,i,s,e)}}#V(t,e,s,i){let n=e.name;return e.#i=e.#i&vt|ss(t),n!==t.name&&(e.name=t.name),s!==i.provisional&&(s===i.length-1?i.pop():i.splice(s,1),i.unshift(e)),i.provisional++,e}async lstat(){if((this.#i&z)===0)try{return this.#q(await this.#t.promises.lstat(this.fullpath())),this}catch(t){this.#R(t.code);}}lstatSync(){if((this.#i&z)===0)try{return this.#q(this.#t.lstatSync(this.fullpath())),this}catch(t){this.#R(t.code);}}#q(t){let{atime:e,atimeMs:s,birthtime:i,birthtimeMs:n,blksize:o,blocks:h,ctime:a,ctimeMs:l,dev:c,gid:u,ino:f,mode:d,mtime:m,mtimeMs:p,nlink:b,rdev:g,size:y,uid:_}=t;this.#y=e,this.#h=s,this.#p=i,this.#v=n,this.#f=o,this.#c=h,this.#b=a,this.#m=l,this.#n=c,this.#d=u,this.#o=f,this.#e=d,this.#w=m,this.#s=p,this.#a=b,this.#l=g,this.#g=y,this.#r=_;let v=ss(t);this.#i=this.#i&vt|v|pi,v!==L&&v!==I&&v!==it&&(this.#i|=Ot);}#L=[];#u=!1;#X(t){this.#u=!1;let e=this.#L.slice();this.#L.length=0,e.forEach(s=>s(null,t));}readdirCB(t,e=!1){if(!this.canReaddir()){e?t(null,[]):queueMicrotask(()=>t(null,[]));return}let s=this.children();if(this.calledReaddir()){let n=s.slice(0,s.provisional);e?t(null,n):queueMicrotask(()=>t(null,n));return}if(this.#L.push(t),this.#u)return;this.#u=!0;let i=this.fullpath();this.#t.readdir(i,{withFileTypes:!0},(n,o)=>{if(n)this.#B(n.code),s.provisional=0;else {for(let h of o)this.#G(h,s);this.#z(s);}this.#X(s.slice(0,s.provisional));});}#I;async readdir(){if(!this.canReaddir())return [];let t=this.children();if(this.calledReaddir())return t.slice(0,t.provisional);let e=this.fullpath();if(this.#I)await this.#I;else {let s=()=>{};this.#I=new Promise(i=>s=i);try{for(let i of await this.#t.promises.readdir(e,{withFileTypes:!0}))this.#G(i,t);this.#z(t);}catch(i){this.#B(i.code),t.provisional=0;}this.#I=void 0,s();}return t.slice(0,t.provisional)}readdirSync(){if(!this.canReaddir())return [];let t=this.children();if(this.calledReaddir())return t.slice(0,t.provisional);let e=this.fullpath();try{for(let s of this.#t.readdirSync(e,{withFileTypes:!0}))this.#G(s,t);this.#z(t);}catch(s){this.#B(s.code),t.provisional=0;}return t.slice(0,t.provisional)}canReaddir(){if(this.#i&gi)return !1;let t=D&this.#i;return t===L||t===I||t===it}shouldWalk(t,e){return (this.#i&I)===I&&!(this.#i&gi)&&!t.has(this)&&(!e||e(this))}async realpath(){if(this.#C)return this.#C;if(!((re|ie|z)&this.#i))try{let t=await this.#t.promises.realpath(this.fullpath());return this.#C=this.resolve(t)}catch{this.#j();}}realpathSync(){if(this.#C)return this.#C;if(!((re|ie|z)&this.#i))try{let t=this.#t.realpathSync(this.fullpath());return this.#C=this.resolve(t)}catch{this.#j();}}[Oi](t){if(t===this)return;t.isCWD=!1,this.isCWD=!0;let e=new Set([]),s=[],i=this;for(;i&&i.parent;)e.add(i),i.#E=s.join(this.sep),i.#M=s.join("/"),i=i.parent,s.push("..");for(i=t;i&&i.parent&&!e.has(i);)i.#E=void 0,i.#M=void 0,i=i.parent;}};E.PathBase=R;var kt=class r extends R{sep="\\";splitSep=_r;constructor(t,e=L,s,i,n,o,h){super(t,e,s,i,n,o,h);}newChild(t,e=L,s={}){return new r(t,e,this.root,this.roots,this.nocase,this.childrenCache(),s)}getRootString(t){return yr.exec(t)?.[0]??oe.win32.parse(t).root}getRoot(t){if(t=di(t.toUpperCase()),t===this.root.name||/^[\\/]$/.test(t))return this.root;for(let[e,s]of Object.entries(this.roots))if(this.sameRoot(t,e))return this.roots[t]=s;return this.roots[t]=new Rt(t,{nocase:this.nocase,fs:this.fs}).root}sameRoot(t,e=this.root.name){return di(t.toUpperCase())===e}};E.PathWin32=kt;var At=class r extends R{splitSep="/";sep="/";constructor(t,e=L,s,i,n,o,h){super(t,e,s,i,n,o,h);}getRootString(t){return t.startsWith("/")?"/":""}getRoot(t){return this.root}newChild(t,e=L,s={}){return new r(t,e,this.root,this.roots,this.nocase,this.childrenCache(),s)}};E.PathPosix=At;var Ct=class{root;rootPath;roots;cwd;#t;#n;#e;nocase;#a;constructor(t=process.cwd(),e,s,{nocase:i,childrenCacheSize:n=16*1024,fs:o=Et}={}){this.#a=bi(o),(t instanceof URL||t.startsWith("file://"))&&(t=(0,dr.fileURLToPath)(t));let h=e.resolve(t);this.roots=Object.create(null),this.rootPath=this.parseRootPath(h),this.#t=new Mt,this.#n=new Mt,this.#e=new he(n);let a=h.substring(this.rootPath.length).split(s);if(a.length===1&&!a[0]&&a.pop(),i===void 0)throw new TypeError("must provide nocase setting to PathScurryBase ctor");this.nocase=i,this.root=this.newRoot(this.#a),this.roots[this.rootPath]=this.root;let l=this.root,c=a.length-1,u=e.sep,f=this.rootPath,d=!1;for(let m of a){let p=c--;l=l.child(m,{relative:new Array(p).fill("..").join(u),relativePosix:new Array(p).fill("..").join("/"),fullpath:f+=(d?"":u)+m}),d=!0;}this.cwd=l;}depth(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.depth()}childrenCache(){return this.#e}resolve(...t){let e="";for(let n=t.length-1;n>=0;n--){let o=t[n];if(!(!o||o===".")&&(e=e?`${o}/${e}`:o,this.isAbsolute(o)))break}let s=this.#t.get(e);if(s!==void 0)return s;let i=this.cwd.resolve(e).fullpath();return this.#t.set(e,i),i}resolvePosix(...t){let e="";for(let n=t.length-1;n>=0;n--){let o=t[n];if(!(!o||o===".")&&(e=e?`${o}/${e}`:o,this.isAbsolute(o)))break}let s=this.#n.get(e);if(s!==void 0)return s;let i=this.cwd.resolve(e).fullpathPosix();return this.#n.set(e,i),i}relative(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.relative()}relativePosix(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.relativePosix()}basename(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.name}dirname(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),(t.parent||t).fullpath()}async readdir(t=this.cwd,e={withFileTypes:!0}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s}=e;if(t.canReaddir()){let i=await t.readdir();return s?i:i.map(n=>n.name)}else return []}readdirSync(t=this.cwd,e={withFileTypes:!0}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0}=e;return t.canReaddir()?s?t.readdirSync():t.readdirSync().map(i=>i.name):[]}async lstat(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.lstat()}lstatSync(t=this.cwd){return typeof t=="string"&&(t=this.cwd.resolve(t)),t.lstatSync()}async readlink(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=await t.readlink();return e?s:s?.fullpath()}readlinkSync(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=t.readlinkSync();return e?s:s?.fullpath()}async realpath(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=await t.realpath();return e?s:s?.fullpath()}realpathSync(t=this.cwd,{withFileTypes:e}={withFileTypes:!1}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t.withFileTypes,t=this.cwd);let s=t.realpathSync();return e?s:s?.fullpath()}async walk(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=[];(!n||n(t))&&h.push(s?t:t.fullpath());let a=new Set,l=(u,f)=>{a.add(u),u.readdirCB((d,m)=>{if(d)return f(d);let p=m.length;if(!p)return f();let b=()=>{--p===0&&f();};for(let g of m)(!n||n(g))&&h.push(s?g:g.fullpath()),i&&g.isSymbolicLink()?g.realpath().then(y=>y?.isUnknown()?y.lstat():y).then(y=>y?.shouldWalk(a,o)?l(y,b):b()):g.shouldWalk(a,o)?l(g,b):b();},!0);},c=t;return new Promise((u,f)=>{l(c,d=>{if(d)return f(d);u(h);});})}walkSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=[];(!n||n(t))&&h.push(s?t:t.fullpath());let a=new Set([t]);for(let l of a){let c=l.readdirSync();for(let u of c){(!n||n(u))&&h.push(s?u:u.fullpath());let f=u;if(u.isSymbolicLink()){if(!(i&&(f=u.realpathSync())))continue;f.isUnknown()&&f.lstatSync();}f.shouldWalk(a,o)&&a.add(f);}}return h}[Symbol.asyncIterator](){return this.iterate()}iterate(t=this.cwd,e={}){return typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd),this.stream(t,e)[Symbol.asyncIterator]()}[Symbol.iterator](){return this.iterateSync()}*iterateSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e;(!n||n(t))&&(yield s?t:t.fullpath());let h=new Set([t]);for(let a of h){let l=a.readdirSync();for(let c of l){(!n||n(c))&&(yield s?c:c.fullpath());let u=c;if(c.isSymbolicLink()){if(!(i&&(u=c.realpathSync())))continue;u.isUnknown()&&u.lstatSync();}u.shouldWalk(h,o)&&h.add(u);}}}stream(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=new fi.Minipass({objectMode:!0});(!n||n(t))&&h.write(s?t:t.fullpath());let a=new Set,l=[t],c=0,u=()=>{let f=!1;for(;!f;){let d=l.shift();if(!d){c===0&&h.end();return}c++,a.add(d);let m=(b,g,y=!1)=>{if(b)return h.emit("error",b);if(i&&!y){let _=[];for(let v of g)v.isSymbolicLink()&&_.push(v.realpath().then(S=>S?.isUnknown()?S.lstat():S));if(_.length){Promise.all(_).then(()=>m(null,g,!0));return}}for(let _ of g)_&&(!n||n(_))&&(h.write(s?_:_.fullpath())||(f=!0));c--;for(let _ of g){let v=_.realpathCached()||_;v.shouldWalk(a,o)&&l.push(v);}f&&!h.flowing?h.once("drain",u):p||u();},p=!0;d.readdirCB(m,!0),p=!1;}};return u(),h}streamSync(t=this.cwd,e={}){typeof t=="string"?t=this.cwd.resolve(t):t instanceof R||(e=t,t=this.cwd);let{withFileTypes:s=!0,follow:i=!1,filter:n,walkFilter:o}=e,h=new fi.Minipass({objectMode:!0}),a=new Set;(!n||n(t))&&h.write(s?t:t.fullpath());let l=[t],c=0,u=()=>{let f=!1;for(;!f;){let d=l.shift();if(!d){c===0&&h.end();return}c++,a.add(d);let m=d.readdirSync();for(let p of m)(!n||n(p))&&(h.write(s?p:p.fullpath())||(f=!0));c--;for(let p of m){let b=p;if(p.isSymbolicLink()){if(!(i&&(b=p.realpathSync())))continue;b.isUnknown()&&b.lstatSync();}b.shouldWalk(a,o)&&l.push(b);}}f&&!h.flowing&&h.once("drain",u);};return u(),h}chdir(t=this.cwd){let e=this.cwd;this.cwd=typeof t=="string"?this.cwd.resolve(t):t,this.cwd[Oi](e);}};E.PathScurryBase=Ct;var Rt=class extends Ct{sep="\\";constructor(t=process.cwd(),e={}){let{nocase:s=!0}=e;typeof t=="string"&&!t.startsWith("file://")&&(t=t.replace(Sr,"").replace(vr,"\\")),super(t,oe.win32,"\\",{...e,nocase:s}),this.nocase=s;for(let i=this.cwd;i;i=i.parent)i.nocase=this.nocase;}parseRootPath(t){return oe.win32.parse(t).root.toUpperCase()}newRoot(t){return new kt(this.rootPath,I,void 0,this.roots,this.nocase,this.childrenCache(),{fs:t})}isAbsolute(t){return t.startsWith("/")||t.startsWith("\\")||/^[a-z]:(\/|\\)/i.test(t)}};E.PathScurryWin32=Rt;var Pt=class extends Ct{sep="/";constructor(t=process.cwd(),e={}){let{nocase:s=!1}=e;super(t,oe.posix,"/",{...e,nocase:s}),this.nocase=s;}parseRootPath(t){return "/"}newRoot(t){return new At(this.rootPath,I,void 0,this.roots,this.nocase,this.childrenCache(),{fs:t})}isAbsolute(t){return t.startsWith("/")}};E.PathScurryPosix=Pt;var ae=class extends Pt{constructor(t=process.cwd(),e={}){let{nocase:s=!0}=e;super(t,{...e,nocase:s});}};E.PathScurryDarwin=ae;E.Path=process.platform==="win32"?kt:At;E.PathScurry=process.platform==="win32"?Rt:process.platform==="darwin"?ae:Pt;});var ns=M(ce=>{"use strict";Object.defineProperty(ce,"__esModule",{value:!0});ce.Pattern=void 0;var Or=J(),xr=r=>r.length>=1,Mr=r=>r.length>=1,kr=Symbol.for("nodejs.util.inspect.custom"),is=class r{#t;#n;#e;length;#a;#r;#d;#l;#f;#o;#g=!0;constructor(t,e,s,i){if(!xr(t))throw new TypeError("empty pattern list");if(!Mr(e))throw new TypeError("empty glob list");if(e.length!==t.length)throw new TypeError("mismatched pattern list and glob list lengths");if(this.length=t.length,s<0||s>=this.length)throw new TypeError("index out of range");if(this.#t=t,this.#n=e,this.#e=s,this.#a=i,this.#e===0){if(this.isUNC()){let n=this.#c()?6:4,o=this.#t.slice(0,n),h=this.#n.slice(0,n),a=this.#t.slice(n),l=this.#n.slice(n);a[0]===""&&(a.shift(),l.shift());let c=[...o,""].join("/"),u=[...h,""].join("/");this.#t=[c,...a],this.#n=[u,...l],this.length=this.#t.length;}else if(this.isDrive()||this.isAbsolute()){let[n,...o]=this.#t,[h,...a]=this.#n;o[0]===""&&(o.shift(),a.shift());let l=`${n}/`,c=`${h}/`;this.#t=[l,...o],this.#n=[c,...a],this.length=this.#t.length;}}}[kr](){return `Pattern <${this.#n.slice(this.#e).join("/")}>`}pattern(){return this.#t[this.#e]}isString(){return typeof this.#t[this.#e]=="string"}isGlobstar(){return this.#t[this.#e]===Or.GLOBSTAR}isMatcher(){return typeof this.#t[this.#e]=="object"}globString(){return this.#d=this.#d||(this.#e===0?this.isAbsolute()?this.#n[0]+this.#n.slice(1).join("/"):this.#n.join("/"):this.#n.slice(this.#e).join("/"))}hasMore(){return this.length>this.#e+1}rest(){return this.#r!==void 0?this.#r:this.hasMore()?(this.#r=new r(this.#t,this.#n,this.#e+1,this.#a),this.#r.#o=this.#o,this.#r.#f=this.#f,this.#r.#l=this.#l,this.#r):this.#r=null}#c(){let t=this.#t;return t[2]==="?"&&typeof t[3]=="string"&&/^unc$/i.test(t[3])}isUNC(){let t=this.#t,e=this.#c()?4:2;return this.#f!==void 0?this.#f:this.#f=this.#a==="win32"&&this.#e===0&&t[0]===""&&t[1]===""&&typeof t[e]=="string"&&!!t[e]&&typeof t[e+1]=="string"&&!!t[e+1]}isDrive(){let t=this.#t;return this.#l!==void 0?this.#l:this.#l=this.#a==="win32"&&this.#e===0&&this.length>1&&typeof t[0]=="string"&&/^[a-z]:$/i.test(t[0])}isAbsolute(){let t=this.#t;return this.#o!==void 0?this.#o:this.#o=t[0]===""&&t.length>1||this.isDrive()||this.isUNC()}root(){let t=this.#t[0];return typeof t=="string"&&this.isAbsolute()&&this.#e===0?t:""}checkFollowGlobstar(){return !(this.#e===0||!this.isGlobstar()||!this.#g)}markFollowGlobstar(){return this.#e===0||!this.isGlobstar()||!this.#g?!1:(this.#g=!1,!0)}};ce.Pattern=is;});var hs=M(ue=>{"use strict";Object.defineProperty(ue,"__esModule",{value:!0});ue.Ignore=void 0;var rs=J(),Ar=ns(),Cr=typeof process=="object"&&process&&typeof process.platform=="string"?process.platform:"linux",os=class{relative;relativeChildren;absolute;absoluteChildren;platform;mmopts;slashRoot;constructor(t,{nobrace:e,nocase:s,noext:i,noglobstar:n,normalize:o,platform:h=Cr,root:a,windowsPathsNoEscape:l,allowWindowsEscape:c,braceExpandMax:u=1e4},f){this.relative=[],this.absolute=[],this.relativeChildren=[],this.absoluteChildren=[],this.platform=h,l=!!l||c===!1,this.mmopts={braceExpandMax:u,dot:!0,nobrace:e,nocase:s,noext:i,noglobstar:n,normalize:o,optimizationLevel:2,platform:h,nocomment:!0,nonegate:!0,windowsPathsNoEscape:l};let d=f?.resolve(a??"/").fullpath()??"/",m=h==="win32"?d.replace(/\\/g,"/"):d;this.slashRoot=(0,rs.escape)(m.replace(/\/$/,""),{magicalBraces:!0});for(let p of t)this.add(p);}add(t){let e=new rs.Minimatch(t,this.mmopts);for(let s=0;s<e.set.length;s++){let i=e.set[s],n=e.globParts[s];if(!i||!n)throw new Error("invalid pattern object");for(;i[0]==="."&&n[0]===".";)i.shift(),n.shift();let o=new Ar.Pattern(i,n,0,this.platform),h=o.root()==="/"?`${this.slashRoot}/${o.rest()?.globString()??""}`:o.globString(),a=new rs.Minimatch(h,{...this.mmopts,windowsPathsNoEscape:!1}),l=n[n.length-1]==="**",c=o.isAbsolute();c?this.absolute.push(a):this.relative.push(a),l&&(c?this.absoluteChildren.push(a):this.relativeChildren.push(a));}}ignored(t){let e=t.fullpath(),s=`${e}/`,i=t.relative()||".",n=`${i}/`;for(let o of this.relative)if(o.match(i)||o.match(n))return !0;for(let o of this.absolute)if(o.match(e)||o.match(s))return !0;return !1}childrenIgnored(t){let e=`${t.fullpath()}/`,s=`${t.relative()||"."}/`;for(let i of this.relativeChildren)if(i.match(s))return !0;for(let i of this.absoluteChildren)if(i.match(e))return !0;return !1}};ue.Ignore=os;});var ki=M($=>{"use strict";Object.defineProperty($,"__esModule",{value:!0});$.Processor=$.SubWalks=$.MatchRecord=$.HasWalkedCache=void 0;var Mi=J(),fe=class r{parent;store;constructor(t){this.parent=t;}copy(){return new r(this)}#t(t){let e=this.store?.get(t);return e||!this.parent?e:this.parent.#t(t)}hasWalked(t,e){return !!this.#t(t.fullpath())?.has(e.globString())}storeWalked(t,e){let s=t.fullpath(),i=this.#t(s);i?i.add(e.globString()):(this.store??=new Map).set(s,new Set([e.globString()]));}};$.HasWalkedCache=fe;var de=class r{static ABSOLUTE=2;static IF_DIR=1;store=new Map;add(t,e,s){let i=(e?r.ABSOLUTE:0)|(s?r.IF_DIR:0),n=this.store.get(t);this.store.set(t,n===void 0?i:i&n);}};$.MatchRecord=de;var pe=class{store=new Map;add(t,e){if(!t.canReaddir())return;let s=this.store.get(t);s?s.find(i=>i.globString()===e.globString())||s.push(e):this.store.set(t,[e]);}get(t){let e=this.store.get(t);if(!e)throw new Error("attempting to walk unknown path");return e}entries(){return this.keys().map(t=>[t,this.store.get(t)])}keys(){return [...this.store.keys()].filter(t=>t.canReaddir())}};$.SubWalks=pe;var as=class r{hasWalkedCache;matches=new de;subwalks=new pe;patterns;follow;dot;opts;constructor(t,e){this.opts=t,this.follow=!!t.follow,this.dot=!!t.dot,this.hasWalkedCache=e?e.copy():new fe;}processPatterns(t,e){this.patterns=e;let s=e.map(i=>[t,i]);for(let[i,n]of s){this.hasWalkedCache.storeWalked(i,n);let o=n.root(),h=n.isAbsolute()&&this.opts.absolute!==!1;if(o){i=i.resolve(o==="/"&&this.opts.root!==void 0?this.opts.root:o);let u=n.rest();if(u)n=u;else {this.matches.add(i,!0,!1);continue}}if(i.isENOENT())continue;let a,l,c=!1;for(;typeof(a=n.pattern())=="string"&&(l=n.rest());)i=i.resolve(a),n=l,c=!0;if(a=n.pattern(),l=n.rest(),c){if(this.hasWalkedCache.hasWalked(i,n))continue;this.hasWalkedCache.storeWalked(i,n);}if(typeof a=="string"){let u=a===".."||a===""||a===".";this.matches.add(i.resolve(a),h,u);continue}else if(a===Mi.GLOBSTAR){(!i.isSymbolicLink()||this.follow||n.checkFollowGlobstar())&&this.subwalks.add(i,n);let u=l?.pattern(),f=l?.rest();if(!l||(u===""||u===".")&&!f)this.matches.add(i,h,u===""||u===".");else if(u===".."){let d=i.parent||i;f?this.hasWalkedCache.hasWalked(d,f)||this.subwalks.add(d,f):this.matches.add(d,h,!0);}}else typeof a=="object"&&this.subwalks.add(i,n);}return this}subwalkTargets(){return this.subwalks.keys()}child(){return new r(this.opts,this.hasWalkedCache)}filterEntries(t,e){let s=this.subwalks.get(t),i=this.child();for(let n of e)for(let o of s){let h=o.isAbsolute(),a=o.pattern(),l=o.rest();a===Mi.GLOBSTAR?i.testGlobstar(n,o,l,h):typeof a=="object"?i.testMatcher(n,a,l,h):i.testString(n,a,l,h);}return i}testGlobstar(t,e,s,i){if((this.dot||!t.name.startsWith("."))&&(e.hasMore()||this.matches.add(t,i,!1),t.canReaddir()&&(this.follow||!t.isSymbolicLink()?this.subwalks.add(t,e):t.isSymbolicLink()&&(s&&e.checkFollowGlobstar()?this.subwalks.add(t,s):e.markFollowGlobstar()&&this.subwalks.add(t,e)))),s){let n=s.pattern();if(typeof n=="string"&&n!==".."&&n!==""&&n!==".")this.testString(t,n,s.rest(),i);else if(n===".."){let o=t.parent||t;this.subwalks.add(o,s);}else typeof n=="object"&&this.testMatcher(t,n,s.rest(),i);}}testMatcher(t,e,s,i){e.testUnchecked(t.name)&&(s?this.subwalks.add(t,s):this.matches.add(t,i,!1));}testString(t,e,s,i){t.isNamed(e)&&(s?this.subwalks.add(t,s):this.matches.add(t,i,!1));}};$.Processor=as;});var Ci=M(Q=>{"use strict";Object.defineProperty(Q,"__esModule",{value:!0});Q.GlobStream=Q.GlobWalker=Q.GlobUtil=void 0;var Rr=ts(),Ai=hs(),ls=ki(),{ABSOLUTE:ge,IF_DIR:me}=ls.MatchRecord,Pr=(r,t,e)=>typeof r=="string"?new Ai.Ignore([r],t,e):Array.isArray(r)?new Ai.Ignore(r,t,e):r,Tt=class{path;patterns;opts;seen=new Set;paused=!1;aborted=!1;#t=[];#n;#e;#a;signal;maxDepth;includeChildMatches;constructor(t,e,s){if(this.patterns=t,this.path=e,this.opts=s,this.#a=!s.posix&&s.platform==="win32"?"\\":"/",this.includeChildMatches=s.includeChildMatches!==!1,(s.ignore||!this.includeChildMatches)&&(this.#e=Pr(s.ignore??[],s,e),!this.includeChildMatches&&typeof this.#e.add!="function")){let i="cannot ignore child matches, ignore lacks add() method.";throw new Error(i)}this.maxDepth=s.maxDepth||1/0,this.signal=s.signal;}#r(t){return this.seen.has(t)||!!this.#e?.ignored?.(t)}#d(t){return !!this.#e?.childrenIgnored?.(t)}pause(){this.paused=!0,this.signal&&!this.#n&&(this.#n=()=>{this.#t.length=0;},this.signal.addEventListener("abort",this.#n,{once:!0}));}resume(){if(this.signal?.aborted)return;this.paused=!1;let t;for(;!this.paused&&(t=this.#t.shift());)t();}onResume(t){this.paused?this.#t.push(t):t();}async matchCheck(t,e){if(e&&this.opts.nodir)return;let s,i;if(this.opts.realpath){if(s=t.realpathCached()||await t.realpath(),!s)return;i=s;}else i=t;let o=i.isUnknown()||this.opts.stat?await i.lstat():i;if(this.opts.follow&&this.opts.nodir&&o?.isSymbolicLink()){let h=await o.realpath();h&&(h.isUnknown()||this.opts.stat)&&await h.lstat();}return this.matchCheckTest(o,e)}matchCheckTest(t,e){return t&&(this.maxDepth===1/0||t.depth()<=this.maxDepth)&&(!e||t.canReaddir())&&(!this.opts.nodir||!t.isDirectory())&&(!this.opts.nodir||!this.opts.follow||!t.isSymbolicLink()||!t.realpathCached()?.isDirectory())&&!this.#r(t)?t:void 0}matchCheckSync(t,e){if(e&&this.opts.nodir)return;let s,i;if(this.opts.realpath){if(s=t.realpathCached()||t.realpathSync(),!s)return;i=s;}else i=t;let o=i.isUnknown()||this.opts.stat?i.lstatSync():i;if(this.opts.follow&&this.opts.nodir&&o?.isSymbolicLink()){let h=o.realpathSync();h&&(h?.isUnknown()||this.opts.stat)&&h.lstatSync();}return this.matchCheckTest(o,e)}matchFinish(t,e){this.#r(t)||this.#l(t,e);}#l(t,e){if(!this.includeChildMatches&&this.#e?.add){let n=`${t.relativePosix()}/**`;this.#e.add(n);}let s=this.opts.absolute===void 0?e:this.opts.absolute;this.seen.add(t);let i=this.opts.mark&&t.isDirectory()?this.#a:"";if(this.opts.withFileTypes)this.matchEmit(t);else if(s){let n=this.opts.posix?t.fullpathPosix():t.fullpath();this.matchEmit(n+i);}else {let n=this.opts.posix?t.relativePosix():t.relative(),o=this.opts.dotRelative&&!n.startsWith(`..${this.#a}`)?`.${this.#a}`:"";this.matchEmit(n?o+n+i:`.${i}`);}}async match(t,e,s){let i=await this.matchCheck(t,s);i&&this.matchFinish(i,e);}matchSync(t,e,s){let i=this.matchCheckSync(t,s);i&&this.#l(i,e);}walkCB(t,e,s){if(this.signal?.aborted)return s();this.walkCB2(t,e,new ls.Processor(this.opts),s);}walkCB2(t,e,s,i){if(this.#d(t)||this.signal?.aborted)return i();if(this.paused){this.onResume(()=>this.walkCB2(t,e,s,i));return}s.processPatterns(t,e);let n=1,o=()=>{--n===0&&i();};for(let[h,a]of s.matches.store)this.#r(h)||(n++,this.match(h,!!(a&ge),!!(a&me)).then(()=>o()));for(let h of s.subwalkTargets()){if(this.maxDepth!==1/0&&h.depth()>=this.maxDepth)continue;n++;let a=h.readdirCached();h.calledReaddir()?this.walkCB3(h,a,s,o):h.readdirCB((l,c)=>this.walkCB3(h,c,s,o),!0);}o();}walkCB3(t,e,s,i){let n=s.filterEntries(t,e),o=1,h=()=>{--o===0&&i();};for(let[a,l]of n.matches.store)this.#r(a)||(o++,this.match(a,!!(l&ge),!!(l&me)).then(()=>h()));for(let[a,l]of n.subwalks.entries())o++,this.walkCB2(a,l,n.child(),h);h();}walkCBSync(t,e,s){if(this.signal?.aborted)return s();this.walkCB2Sync(t,e,new ls.Processor(this.opts),s);}walkCB2Sync(t,e,s,i){if(this.#d(t)||this.signal?.aborted)return i();if(this.paused){this.onResume(()=>this.walkCB2Sync(t,e,s,i));return}s.processPatterns(t,e);let n=1,o=()=>{--n===0&&i();};for(let[h,a]of s.matches.store)this.#r(h)||this.matchSync(h,!!(a&ge),!!(a&me));for(let h of s.subwalkTargets()){if(this.maxDepth!==1/0&&h.depth()>=this.maxDepth)continue;n++;let a=h.readdirSync();this.walkCB3Sync(h,a,s,o);}o();}walkCB3Sync(t,e,s,i){let n=s.filterEntries(t,e),o=1,h=()=>{--o===0&&i();};for(let[a,l]of n.matches.store)this.#r(a)||this.matchSync(a,!!(l&ge),!!(l&me));for(let[a,l]of n.subwalks.entries())o++,this.walkCB2Sync(a,l,n.child(),h);h();}};Q.GlobUtil=Tt;var cs=class extends Tt{matches=[];constructor(t,e,s){super(t,e,s);}matchEmit(t){this.matches.push(t);}async walk(){if(this.signal?.aborted)throw this.signal.reason;return this.path.isUnknown()&&await this.path.lstat(),await new Promise((t,e)=>{this.walkCB(this.path,this.patterns,()=>{this.signal?.aborted?e(this.signal.reason):t(this.matches);});}),this.matches}walkSync(){if(this.signal?.aborted)throw this.signal.reason;return this.path.isUnknown()&&this.path.lstatSync(),this.walkCBSync(this.path,this.patterns,()=>{if(this.signal?.aborted)throw this.signal.reason}),this.matches}};Q.GlobWalker=cs;var us=class extends Tt{results;constructor(t,e,s){super(t,e,s),this.results=new Rr.Minipass({signal:this.signal,objectMode:!0}),this.results.on("drain",()=>this.resume()),this.results.on("resume",()=>this.resume());}matchEmit(t){this.results.write(t),this.results.flowing||this.pause();}stream(){let t=this.path;return t.isUnknown()?t.lstat().then(()=>{this.walkCB(t,this.patterns,()=>this.results.end());}):this.walkCB(t,this.patterns,()=>this.results.end()),this.results}streamSync(){return this.path.isUnknown()&&this.path.lstatSync(),this.walkCBSync(this.path,this.patterns,()=>this.results.end()),this.results}};Q.GlobStream=us;});var ds=M(ye=>{"use strict";Object.defineProperty(ye,"__esModule",{value:!0});ye.Glob=void 0;var Tr=J(),Fr=require$$5$3,we=xi(),Nr=ns(),be=Ci(),jr=typeof process=="object"&&process&&typeof process.platform=="string"?process.platform:"linux",fs=class{absolute;cwd;root;dot;dotRelative;follow;ignore;magicalBraces;mark;matchBase;maxDepth;nobrace;nocase;nodir;noext;noglobstar;pattern;platform;realpath;scurry;stat;signal;windowsPathsNoEscape;withFileTypes;includeChildMatches;opts;patterns;constructor(t,e){if(!e)throw new TypeError("glob options required");if(this.withFileTypes=!!e.withFileTypes,this.signal=e.signal,this.follow=!!e.follow,this.dot=!!e.dot,this.dotRelative=!!e.dotRelative,this.nodir=!!e.nodir,this.mark=!!e.mark,e.cwd?(e.cwd instanceof URL||e.cwd.startsWith("file://"))&&(e.cwd=(0,Fr.fileURLToPath)(e.cwd)):this.cwd="",this.cwd=e.cwd||"",this.root=e.root,this.magicalBraces=!!e.magicalBraces,this.nobrace=!!e.nobrace,this.noext=!!e.noext,this.realpath=!!e.realpath,this.absolute=e.absolute,this.includeChildMatches=e.includeChildMatches!==!1,this.noglobstar=!!e.noglobstar,this.matchBase=!!e.matchBase,this.maxDepth=typeof e.maxDepth=="number"?e.maxDepth:1/0,this.stat=!!e.stat,this.ignore=e.ignore,this.withFileTypes&&this.absolute!==void 0)throw new Error("cannot set absolute and withFileTypes:true");let s=typeof t=="string"?[t]:t;if(this.windowsPathsNoEscape=!!e.windowsPathsNoEscape||e.allowWindowsEscape===!1,this.windowsPathsNoEscape&&(s=s.map(l=>l.replace(/\\/g,"/"))),this.matchBase){if(e.noglobstar)throw new TypeError("base matching requires globstar");s=s.map(l=>l.includes("/")?l:`./**/${l}`);}if(this.pattern=s,this.platform=e.platform||jr,this.opts={...e,platform:this.platform},e.scurry){if(this.scurry=e.scurry,e.nocase!==void 0&&e.nocase!==e.scurry.nocase)throw new Error("nocase option contradicts provided scurry option")}else {let l=e.platform==="win32"?we.PathScurryWin32:e.platform==="darwin"?we.PathScurryDarwin:e.platform?we.PathScurryPosix:we.PathScurry;this.scurry=new l(this.cwd,{nocase:e.nocase,fs:e.fs});}this.nocase=this.scurry.nocase;let i=this.platform==="darwin"||this.platform==="win32",n={braceExpandMax:1e4,...e,dot:this.dot,matchBase:this.matchBase,nobrace:this.nobrace,nocase:this.nocase,nocaseMagicOnly:i,nocomment:!0,noext:this.noext,nonegate:!0,optimizationLevel:2,platform:this.platform,windowsPathsNoEscape:this.windowsPathsNoEscape},o=this.pattern.map(l=>new Tr.Minimatch(l,n)),[h,a]=o.reduce((l,c)=>(l[0].push(...c.set),l[1].push(...c.globParts),l),[[],[]]);this.patterns=h.map((l,c)=>{let u=a[c];if(!u)throw new Error("invalid pattern object");return new Nr.Pattern(l,u,0,this.platform)});}async walk(){return await new be.GlobWalker(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).walk()}walkSync(){return new be.GlobWalker(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).walkSync()}stream(){return new be.GlobStream(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).stream()}streamSync(){return new be.GlobStream(this.patterns,this.scurry.cwd,{...this.opts,maxDepth:this.maxDepth!==1/0?this.maxDepth+this.scurry.cwd.depth():1/0,platform:this.platform,nocase:this.nocase,includeChildMatches:this.includeChildMatches}).streamSync()}iterateSync(){return this.streamSync()[Symbol.iterator]()}[Symbol.iterator](){return this.iterateSync()}iterate(){return this.stream()[Symbol.asyncIterator]()}[Symbol.asyncIterator](){return this.iterate()}};ye.Glob=fs;});var ps=M(Se=>{"use strict";Object.defineProperty(Se,"__esModule",{value:!0});Se.hasMagic=void 0;var Dr=J(),Lr=(r,t={})=>{for(let e of Array.isArray(r)?r:[r])if(new Dr.Minimatch(e,t).hasMagic())return !0;return !1};Se.hasMagic=Lr;});Object.defineProperty(exports,"__esModule",{value:true});exports.glob=exports.sync=exports.iterate=exports.iterateSync=exports.stream=exports.streamSync=exports.Ignore=exports.hasMagic=exports.Glob=exports.unescape=exports.escape=void 0;exports.globStreamSync=Ft;exports.globStream=gs;exports.globSync=ms;exports.globIterateSync=Nt;exports.globIterate=ws;var Ri=J(),nt=ds(),Wr=ps(),Ti=J();Object.defineProperty(exports,"escape",{enumerable:true,get:function(){return Ti.escape}});Object.defineProperty(exports,"unescape",{enumerable:true,get:function(){return Ti.unescape}});var zr=ds();Object.defineProperty(exports,"Glob",{enumerable:true,get:function(){return zr.Glob}});var Br=ps();Object.defineProperty(exports,"hasMagic",{enumerable:true,get:function(){return Br.hasMagic}});var Gr=hs();Object.defineProperty(exports,"Ignore",{enumerable:true,get:function(){return Gr.Ignore}});function Ft(r,t={}){return new nt.Glob(r,t).streamSync()}function gs(r,t={}){return new nt.Glob(r,t).stream()}function ms(r,t={}){return new nt.Glob(r,t).walkSync()}async function Pi(r,t={}){return new nt.Glob(r,t).walk()}function Nt(r,t={}){return new nt.Glob(r,t).iterateSync()}function ws(r,t={}){return new nt.Glob(r,t).iterate()}exports.streamSync=Ft;exports.stream=Object.assign(gs,{sync:Ft});exports.iterateSync=Nt;exports.iterate=Object.assign(ws,{sync:Nt});exports.sync=Object.assign(ms,{stream:Ft,iterate:Nt});exports.glob=Object.assign(Pi,{glob:Pi,globSync:ms,sync:exports.sync,globStream:gs,stream:exports.stream,globStreamSync:Ft,streamSync:exports.streamSync,globIterate:ws,iterate:exports.iterate,globIterateSync:Nt,iterateSync:exports.iterateSync,Glob:nt.Glob,hasMagic:Wr.hasMagic,escape:Ri.escape,unescape:Ri.unescape});exports.glob.glob=exports.glob;
 		
-	} (index_min));
-	return index_min;
+	} (index_min$1));
+	return index_min$1;
 }
 
 var glob_1;
@@ -121616,7 +121638,7 @@ function requireGlob () {
 	if (hasRequiredGlob) return glob_1;
 	hasRequiredGlob = 1;
 
-	const { glob } = requireIndex_min();
+	const { glob } = requireIndex_min$1();
 	const path = path__default$1;
 
 	const globify = (pattern) => pattern.split(path.win32.sep).join(path.posix.sep);
@@ -122617,7 +122639,7 @@ function requireDns () {
 	if (hasRequiredDns) return dns_1;
 	hasRequiredDns = 1;
 
-	const { LRUCache } = /*@__PURE__*/ requireIndex_min$1();
+	const { LRUCache } = /*@__PURE__*/ requireIndex_min$2();
 	const dns = require$$0__default$3;
 
 	// this is a factory so that each request can have its own opts (i.e. ttl)
@@ -127268,7 +127290,8 @@ function requireIpv6 () {
 	     * embedded address as an {@link Address4}; otherwise return null.
 	     *
 	     * The special-property checks (`isLoopback`, `isLinkLocal`, `isMulticast`,
-	     * `isUnspecified`, `isPrivate`, `isCGNAT`, `isBroadcast`) call this first and
+	     * `isUnspecified`, `isPrivate`, `isCGNAT`, `isBroadcast`, `isDocumentation`,
+	     * `isBenchmarking`, `isGlobal`) call this first and
 	     * delegate to the embedded {@link Address4} when present, so a literal such as
 	     * `::ffff:127.0.0.1` is classified by what it actually reaches (loopback)
 	     * rather than by its IPv6 wrapper (which `getType()` reports as IPv4-mapped).
@@ -127383,10 +127406,17 @@ function requireIpv6 () {
 	        return this.getType() === 'Unspecified';
 	    }
 	    /**
-	     * Returns true if the address is in the documentation prefix `2001:db8::/32` ([RFC 3849](https://datatracker.ietf.org/doc/html/rfc3849)).
+	     * Returns true for the IPv6 documentation prefixes `2001:db8::/32`
+	     * ([RFC 3849](https://datatracker.ietf.org/doc/html/rfc3849)) and `3fff::/20`
+	     * ([RFC 9637](https://datatracker.ietf.org/doc/html/rfc9637)). IPv4-mapped
+	     * and NAT64 well-known addresses are checked against the IPv4 TEST-NET ranges.
 	     * @returns {boolean}
 	     */
 	    isDocumentation() {
+	        const embedded = this.embeddedIPv4();
+	        if (embedded) {
+	            return embedded.isDocumentation();
+	        }
 	        return DOCUMENTATION_SUBNETS.some((subnet) => this.isHostInSubnet(subnet));
 	    }
 	    /**
@@ -127436,16 +127466,20 @@ function requireIpv6 () {
 	    /**
 	     * Returns the address as an HTTP URL with the host bracketed, e.g.
 	     * `http://[2001:db8::1]/`. If `optionalPort` is provided it is appended,
-	     * e.g. `http://[2001:db8::1]:8080/`.
+	     * e.g. `http://[2001:db8::1]:8080/`. Throws `AddressError` unless the
+	     * supplied port is an integer from 0 to 65535 or a string of ASCII decimal
+	     * digits representing a value in that range.
 	     */
 	    href(optionalPort) {
-	        if (optionalPort === undefined) {
-	            optionalPort = '';
+	        let suffix = '';
+	        if (optionalPort !== undefined) {
+	            const port = typeof optionalPort === 'number' ? String(optionalPort) : optionalPort;
+	            if (typeof port !== 'string' || !/^[0-9]+$/.test(port) || Number(port) > 65535) {
+	                throw new address_error_1.AddressError('Port must be a decimal integer from 0 to 65535.');
+	            }
+	            suffix = `:${port}`;
 	        }
-	        else {
-	            optionalPort = `:${optionalPort}`;
-	        }
-	        return `http://[${this.correctForm()}]${optionalPort}/`;
+	        return `http://[${this.correctForm()}]${suffix}/`;
 	    }
 	    /**
 	     * Returns an HTML `<a>` element whose `href` encodes the address in a URL
@@ -129093,7 +129127,7 @@ function requireProxy () {
 	const { HttpProxyAgent } = require$$0;
 	const { HttpsProxyAgent } = require$$1;
 	const { SocksProxyAgent } = require$$2;
-	const { LRUCache } = /*@__PURE__*/ requireIndex_min$1();
+	const { LRUCache } = /*@__PURE__*/ requireIndex_min$2();
 	const { InvalidProxyProtocolError } = requireErrors();
 
 	const PROXY_CACHE = new LRUCache({ max: 20 });
@@ -129464,7 +129498,7 @@ function requireLib$2 () {
 	if (hasRequiredLib$2) return lib$1;
 	hasRequiredLib$2 = 1;
 
-	const { LRUCache } = /*@__PURE__*/ requireIndex_min$1();
+	const { LRUCache } = /*@__PURE__*/ requireIndex_min$2();
 	const { normalizeOptions, cacheOptions } = requireOptions();
 	const { getProxy, proxyCache } = requireProxy();
 	const dns = requireDns();
@@ -129533,7 +129567,7 @@ var hasRequiredRemote;
 function requireRemote () {
 	if (hasRequiredRemote) return remote;
 	hasRequiredRemote = 1;
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const fetch = requireLib$9();
 	const { promiseRetry } = requireLib$b();
 	const ssri = requireLib$8();
@@ -129677,7 +129711,7 @@ function requireEntry$2 () {
 	if (hasRequiredEntry$2) return entry$2;
 	hasRequiredEntry$2 = 1;
 	const { Request, Response } = requireLib$9();
-	const { Minipass } = requireCommonjs$6();
+	const { Minipass } = requireCommonjs$2();
 	const MinipassFlush = requireMinipassFlush();
 	const cacache = requireLib$5();
 	const url = require$$0$f;
@@ -133166,3981 +133200,29 @@ var root = {};
 
 var role = {};
 
-var commonjs$3 = {};
+var index_min = {};
 
-var commonjs$2 = {};
+var hasRequiredIndex_min;
 
-var commonjs$1 = {};
-
-var hasRequiredCommonjs$3;
-
-function requireCommonjs$3 () {
-	if (hasRequiredCommonjs$3) return commonjs$1;
-	hasRequiredCommonjs$3 = 1;
+function requireIndex_min () {
+	if (hasRequiredIndex_min) return index_min;
+	hasRequiredIndex_min = 1;
 	(function (exports) {
-		Object.defineProperty(exports, "__esModule", { value: true });
-		exports.range = exports.balanced = void 0;
-		const balanced = (a, b, str) => {
-		    const ma = a instanceof RegExp ? maybeMatch(a, str) : a;
-		    const mb = b instanceof RegExp ? maybeMatch(b, str) : b;
-		    const r = ma !== null && mb != null && (0, exports.range)(ma, mb, str);
-		    return (r && {
-		        start: r[0],
-		        end: r[1],
-		        pre: str.slice(0, r[0]),
-		        body: str.slice(r[0] + ma.length, r[1]),
-		        post: str.slice(r[1] + mb.length),
-		    });
-		};
-		exports.balanced = balanced;
-		const maybeMatch = (reg, str) => {
-		    const m = str.match(reg);
-		    return m ? m[0] : null;
-		};
-		const range = (a, b, str) => {
-		    let begs, beg, left, right = undefined, result;
-		    let ai = str.indexOf(a);
-		    let bi = str.indexOf(b, ai + 1);
-		    let i = ai;
-		    if (ai >= 0 && bi > 0) {
-		        if (a === b) {
-		            return [ai, bi];
-		        }
-		        begs = [];
-		        left = str.length;
-		        while (i >= 0 && !result) {
-		            if (i === ai) {
-		                begs.push(i);
-		                ai = str.indexOf(a, i + 1);
-		            }
-		            else if (begs.length === 1) {
-		                const r = begs.pop();
-		                if (r !== undefined)
-		                    result = [r, bi];
-		            }
-		            else {
-		                beg = begs.pop();
-		                if (beg !== undefined && beg < left) {
-		                    left = beg;
-		                    right = bi;
-		                }
-		                bi = str.indexOf(b, i + 1);
-		            }
-		            i = ai < bi && ai >= 0 ? ai : bi;
-		        }
-		        if (begs.length && right !== undefined) {
-		            result = [left, right];
-		        }
-		    }
-		    return result;
-		};
-		exports.range = range;
+var e=(e,t)=>()=>(t||(e((t={exports:{}}).exports,t,t.exports),e=null),t.exports),t=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.range=e.balanced=void 0,e.balanced=(n,r,i)=>{let a=n instanceof RegExp?t(n,i):n,o=r instanceof RegExp?t(r,i):r,s=a!==null&&o!=null&&(0, e.range)(a,o,i);return s&&{start:s[0],end:s[1],pre:i.slice(0,s[0]),body:i.slice(s[0]+a.length,s[1]),post:i.slice(s[1]+o.length)}};let t=(e,t)=>{let n=t.match(e);return n?n[0]:null};e.range=(e,t,n)=>{let r,i,a,o,s,c=n.indexOf(e),l=n.indexOf(t,c+1),u=c;if(c>=0&&l>0){if(e===t)return [c,l];for(r=[],a=n.length;u>=0&&!s;){if(u===c)r.push(u),c=n.indexOf(e,u+1);else if(r.length===1){let e=r.pop();e!==void 0&&(s=[e,l]);}else (i=r.pop())!==void 0&&i<a&&(a=i,o=l),l=n.indexOf(t,u+1);u=c<l&&c>=0?c:l;}r.length&&o!==void 0&&(s=[a,o]);}return s};})),n=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.EXPANSION_MAX_STEPS=e.EXPANSION_MAX_REWRITES=e.EXPANSION_MAX_DEPTH=e.EXPANSION_MAX_LENGTH=e.EXPANSION_MAX=void 0,e.expand=N,e.default=N;let n=t(),r=`\0SLASH`+Math.random().toFixed(16)+``,i=`\0OPEN`+Math.random().toFixed(16)+``,a=`\0CLOSE`+Math.random().toFixed(16)+``,o=`\0COMMA`+Math.random().toFixed(16)+``,s=`\0PERIOD`+Math.random().toFixed(16)+``,c=`\0RCLOS`+Math.random().toFixed(16)+``,l=new RegExp(r,`g`),u=new RegExp(i,`g`),d=new RegExp(a,`g`),f=new RegExp(o,`g`),p=new RegExp(s,`g`),m=new RegExp(c,`g`),h=/\\\\/g,g=/\\{/g,_=/\\}/g,v=/\\,/g,y=/\\\./g;e.EXPANSION_MAX=1e5,e.EXPANSION_MAX_LENGTH=4e6,e.EXPANSION_MAX_DEPTH=1e3,e.EXPANSION_MAX_REWRITES=1e3,e.EXPANSION_MAX_STEPS=2e7;function b(e){return isNaN(e)?e.charCodeAt(0):parseInt(e,10)}function x(e){return e.indexOf(`\0`)===-1?e:e.replace(l,`\\`).replace(u,`{`).replace(d,`}`).replace(m,`}`).replace(f,`,`).replace(p,`.`)}function S(e,t){for(let n=0;n<t.length;n++)e.push(t[n]);}function C(e,t){return t.escaped||t.rewrote?x(e).length:e.length}function w(e,t,r){if(r.remaining<0)return;let i=(0, n.range)(`{`,`}`,t),a=i!==void 0&&t.indexOf(`{`)<i[0];if(r.remaining-=i&&!a?i[1]+1:e.length,!(!i||r.remaining<0))return {end:i[1],pre:e.slice(0,i[0]),body:e.slice(i[0]+1,i[1]),post:e.slice(i[1]+1),unmatched:a}}function T(e,t){t.remaining-=e.length;let n=[];for(let t=0;t<e.length;t++){let r=e.charCodeAt(t);r===123?n.push(t):r===125&&n.length&&n.pop();}let r=``,i=0;for(let t=0;t<n.length;t++){let a=n[t];r+=e.slice(i,a)+`\0`,i=a+1;}return r+e.slice(i)}function E(e,t){if(t.remaining-=e.length,t.remaining<0)return  false;let n=false;for(let t=e.length-1;t>=0;t--){let r=e.charCodeAt(t);if(r===125)n=true;else if(r===10||r===13||r===8232||r===8233)n=false;else if(r===44&&n&&e.charCodeAt(t+1)!==44)return  true}return  false}let D=/^[-+]?\d+\.\.[-+]?\d+(?:\.\.[-+]?\d+)?$/,O=/^[a-zA-Z]\.\.[a-zA-Z](?:\.\.[-+]?\d+)?$/;function k(e,t,n){if(e.indexOf(`..`)===-1||(n.remaining-=e.length,n.remaining<0))return `none`;let r=[],i=false;for(let n=0;n<e.length;n++){let a=e.charCodeAt(n);if(a===123){let t=r[r.length-1];t&&(t.hasChild=true),r.push({start:n,dollar:n>0&&e.charCodeAt(n-1)===36,hasChild:false,hasSeqDots:false,hasValid:false});}else if(a===125){let a=r.pop();
+		/* c8 ignore start */
+		if(!a)continue;
+		/* c8 ignore stop */
+		let o=r.length+1,s=false;if(!a.dollar){if(a.hasChild)s=!a.hasSeqDots&&a.hasValid;else if(a.hasSeqDots&&o<=t){let t=e.slice(a.start+1,n);s=D.test(t)||O.test(t);}}if(s){let e=r[r.length-1];e?e.hasValid=true:i=true;}}else if(a===46&&e.charCodeAt(n+1)===46){let t=r[r.length-1];if(t)e.charCodeAt(n+2)!==125&&!e.startsWith(c,n+2)&&(t.hasSeqDots=true);else if(n+2<e.length&&!e.startsWith(c,n+2))return `topLevelSeq`}}return i?`nestedSeq`:`none`}function A(e,t){let n=Math.min(e.length,t.remaining+1),r=0,i=false;for(let a=0;a<n;a++){let n=e.charCodeAt(a);if(n===123)r++;else if(n===125){if(r>0)r--;else if(i)return t.remaining-=a+1,a}else r===0&&(n===44||n===46&&e.charCodeAt(a+1)===46&&e.charCodeAt(a+2)!==125&&!e.startsWith(c,a+2))&&(i=true);}return t.remaining-=e.length,-1}function j(e,t){let n=[],r=``;for(;;){let i=w(e,e,t);if(t.remaining<0)return;if(!i){let t=e.split(`,`);return t[0]=r+t[0],S(n,t),n}let{pre:a,body:o,post:s}=i,c=a.split(`,`);if(c[0]=r+c[0],c[c.length-1]+=`{`+o+`}`,!s.length)return S(n,c),n;r=c.pop(),S(n,c),e=s;}}function M(e,t){return e===void 0||isNaN(e)?t:e}function N(t,n={}){var c;if(!t)return [];let l=M(n.max,e.EXPANSION_MAX),u=M(n.maxLength,e.EXPANSION_MAX_LENGTH),d=M(n.maxDepth,e.EXPANSION_MAX_DEPTH),f=M(n.maxRewrites,e.EXPANSION_MAX_REWRITES),p=M(n.maxSteps,e.EXPANSION_MAX_STEPS);t.slice(0,2)===`{}`&&(t=`\\{\\}`+t.slice(2));let m=(c=t).indexOf(`\\`)===-1?c:c.replace(h,r).replace(g,i).replace(_,a).replace(v,o).replace(y,s),b={remaining:p,rewrote:false,escaped:m!==t},S=B(m,l,u,d,0,f,b,true);return m===t&&!b.rewrote?S:S.map(x)}function P(e){return `{`+e+`}`}function F(e){return /^-?0\d/.test(e)}function I(e,t){return e<=t}function L(e,t){return e>=t}function R(e,t,n,r,i,a,o,s,c=[]){let l=[],u=0,d,f=s.escaped||s.rewrote,p=C(n,s),m=[],h=[];e:for(let s=0;s<e.length;s++){let g=e[s]+n,_=f?(t[s]??e[s].length)+p:g.length,v=r,y=m;o&&!g&&(v=d||=r.filter(e=>e),y=h);for(let e=0;e<v.length;e++){if(l.length>=i)break e;let t=v[e],n=_+(f?y[e]??=x(t).length:t.length);if(u+n>a)break e;l.push(g+t),f&&c.push(n),u+=n;}}return s.remaining-=l.length,l}function z(e,t,n,r,i){let a=e.split(/\.\./),o=[];
+		/* c8 ignore start */
+		if(a[0]===void 0||a[1]===void 0)return o;
+		/* c8 ignore stop */
+		let s=b(a[0]),c=b(a[1]),l=Math.max(a[0].length,a[1].length),u=a.length===3&&a[2]!==void 0?Math.max(Math.abs(b(a[2])),1):1,d=I;c<s&&(u*=-1,d=L);let f=F(a[0])||F(a[1]),p=f?l:1,m=0;for(let e=s;d(e,c)&&o.length<n;e+=u){if(i.remaining-=p,i.remaining<0)return;let n;if(t)(n=String.fromCharCode(e))===`\\`&&(n=``);else if(n=String(e),f){let t=l-n.length;if(t>0){let r=Array(t+1).join(`0`);n=e<0?`-`+r+n.slice(1):r+n;}}if(m+n.length>r)break;o.push(n),m+=n.length;}return o}function B(e,t,n,r,i,a,o,s){if(o.remaining-=16,i>r)return [e];let l=[``],u=[],d=0,f=false,p=true,m=e,h=false,g=false,_=``;for(;;){let v=w(e,m,o);if(!v){let r=_+e;return R(l,u,r,[``],t,n,f,o)}v.unmatched&&(m=T(m,o));let y=_+v.pre,b=()=>R(l,u,y+`{`+v.body+`}`+v.post,[``],t,n,f,o);if(/\$$/.test(v.pre)){_=``;let r=[];if(l=R(l,u,y+`{`+v.body+`}`,[``],t,n,f&&!v.post.length,o,r),u=r,p=false,!v.post.length)break;e=v.post,m=m.slice(v.end+1);continue}let x=D.test(v.body),S=O.test(v.body),M=x||S,N=v.body.indexOf(`,`)>=0,F;if(!M&&!N){let x=k(v.body,r-i,o);if(o.remaining<0)return b();if(v.post.length&&x!==`topLevelSeq`){if(!h&&d<a){if(E(v.post,o)){d++,o.rewrote=true,e=v.pre+`{`+v.body+c+v.post,m=m.slice(0,v.end)+c+m.slice(v.end+1),s=true;continue}if(o.remaining<0)return b();h=true;}if(!g){let t=A(v.post,o);if(o.remaining<0)return b();if(t>=0){p=false,_=y+`{`+v.body+`}`+v.post.slice(0,t+1),e=v.post.slice(t+1),m=m.slice(v.end+1+t+1);continue}g=true;}}if(x===`nestedSeq`){let s=B(v.body,t,n,r,i+1,a,o,false);if(o.remaining<0)return b();_=``,p=false;let c=[],d=R(l,u,y,s.map(P),t,n,f&&!v.post.length,o,c);if(o.remaining<0)return b();if(l=d,u=c,!v.post.length)break;e=v.post,m=m.slice(v.end+1);continue}p=false,_=y+`{`+v.body+`}`,e=v.post,m=m.slice(v.end+1);continue}if(_=``,p&&=(f=s&&!M,false),M){if(!(F=z(v.body,S,t,n,o)))return b()}else {let s=j(v.body,o);if(!s)return b();if(s.length===1&&s[0]!==void 0){if(s=B(s[0],t,n,r,i+1,a,o,false).map(P),o.remaining<0)return b();
+		/* c8 ignore start */
+		if(s.length===1){let r=[],i=R(l,u,y+s[0],[``],t,n,f&&!v.post.length,o,r);if(o.remaining<0)return b();if(l=i,u=r,!v.post.length)break;e=v.post,m=m.slice(v.end+1);continue}}let c=f&&!v.post.length&&!y;for(let e=0;c&&e<l.length;e++)l[e]&&(c=false);F=[];let d=0;e:for(let e=0;e<s.length;e++){let l=B(s[e],t,n,r,i+1,a,o,false);if(o.remaining<0)return b();for(let e=0;e<l.length;e++){let r=l[e];if(c&&!r)continue;let i=C(r,o);if(F.length>=t||d+i>n)break e;F.push(r),d+=i;}}}let I=[],L=R(l,u,y,F,t,n,f&&!v.post.length,o,I);if(o.remaining<0)return b();if(l=L,u=I,!v.post.length)break;e=v.post,m=m.slice(v.end+1);}return l}})),r=/* @__PURE__ */ e((e=>{var t=(e,t)=>()=>(t||(e((t={exports:{}}).exports,t,t.exports),e=null),t.exports),n=/* @__PURE__ */ t((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.numericRange=void 0;let t=(e,t)=>e===t?{t:`lit`,ch:String(e)}:{t:`class`,re:RegExp(`^[${e}-${t}]$`)},n=(e,n)=>n.map(n=>[t(e,e),...n]),r=(e,i)=>{let a=0;for(;a<e.length&&e[a]===i[a];)a++;if(a){let n=Array.from(e.slice(0,a),e=>t(+e,+e));return r(e.slice(a),i.slice(a)).map(e=>[...n,...e])}if(!e)return [[]];let o=+e[0],s=+i[0],c=e.slice(1),l=i.slice(1),u=`0`.repeat(c.length),d=`9`.repeat(c.length),f=[];c!==u&&f.push(...n(o++,r(c,d)));let p=l===d?[]:n(s--,r(u,l));return o<=s&&f.push([t(o,s),...Array.from(c,()=>t(0,9))]),f.push(...p),f},i=(e,t,n)=>{if(n)return r(String(e).padStart(n,`0`),String(t).padStart(n,`0`));let i=[];for(let n=String(e).length;n<=String(t).length;n++){let a=Math.max(e,n===1?0:10**(n-1)),o=Math.min(t,10**n-1);i.push(...r(String(a),String(o)));}return i};e.numericRange=(e,t)=>{let n=Number(e),r=Number(t);if(!Number.isSafeInteger(n)||!Number.isSafeInteger(r))return;n>r&&([n,r]=[r,n]);let a=/^-?0\d/.test(e)||/^-?0\d/.test(t)?Math.max(e.length,t.length):0,o=[];if(n<0){let e=i(Math.max(-r,1),-n,a&&a-1);o.push(...e.map(e=>[{t:`lit`,ch:`-`},...e]));}return r>=0&&o.push(...i(Math.max(n,0),r,a)),o};})),r=/* @__PURE__ */ t((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.parseClass=void 0;let t={"[:alnum:]":[`\\p{L}\\p{Nl}\\p{Nd}`],"[:alpha:]":[`\\p{L}\\p{Nl}`],"[:ascii:]":[`\\x00-\\x7f`],"[:blank:]":[`\\p{Zs}\\t`],"[:cntrl:]":[`\\p{Cc}`],"[:digit:]":[`\\p{Nd}`],"[:graph:]":[`\\p{Z}\\p{C}`,true],"[:lower:]":[`\\p{Ll}`],"[:print:]":[`\\p{C}`,true],"[:punct:]":[`\\p{P}\\p{S}`],"[:space:]":[`\\p{Z}\\t\\r\\n\\v\\f`],"[:upper:]":[`\\p{Lu}`],"[:word:]":[`\\p{L}\\p{Nl}\\p{Nd}\\p{Pc}`],"[:xdigit:]":[`A-Fa-f0-9`]},n=e=>e.replace(/[[\]\\^-]/g,`\\$&`),r=/$./;e.parseClass=(e,i,a=false,o)=>{let s=e=>{let t=o?e.normalize(o):e;return [...t].length===1?t:e},c=i;if(e.charAt(c)!==`[`)throw Error(`not in a brace expression`);let l=[],u=[],d=c+1,f=false,p=false,m=false,h=c,g=``;e:for(;d<e.length;){let i=String.fromCodePoint(e.codePointAt(d));if((i===`!`||i===`^`)&&d===c+1){m=true,d++;continue}if(i===`]`&&f&&!p){h=d+1;break}if(f=true,i===`\\`&&!p){p=true,d++;continue}if(i===`[`&&!p){for(let[n,[i,a]]of Object.entries(t))if(e.startsWith(n,d)){if(g)return [r,e.length-c];d+=n.length,a?u.push(i):l.push(i);continue e}}p=false;let a=s(i);g?(a.codePointAt(0)>g.codePointAt(0)?l.push(n(g)+`-`+n(a)):a===g&&l.push(n(a)),g=``,d+=i.length):e.startsWith(`-]`,d+i.length)?(l.push(n(a+`-`)),d+=i.length+1):e.startsWith(`-`,d+i.length)?(g=a,d+=i.length+1):(l.push(n(a)),d+=i.length);}if(h<d)return [r,0];if(!l.length&&!u.length)return [r,e.length-c];let _=`[`+(m?`^`:``)+l.join(``)+`]`,v=`[`+(m?``:`^`)+u.join(``)+`]`,y=`^`+(l.length&&u.length?`(`+_+`|`+v+`)`:l.length?_:v);return [new RegExp(y,a?`iu`:`u`),h-c]};}));Object.defineProperty(e,"__esModule",{value:true}),e.Matcher=void 0;let i=n(),a=r(),o={t:`match`,id:0},s=e=>({t:`lit`,ch:e}),c=e=>e.replace(/[\\^$.*+?()[\]{}|/]/g,`\\$&`),l=e=>RegExp(`^${c(e)}$`,`iu`),u=/* @__PURE__ */ new Map,d=e=>{let t=u.get(e);return t||(t=l(e),u.size>=1e3&&u.clear(),u.set(e,t)),t},f=(e,t)=>{if(t===e.ch)return  true;if(!e.re)return  false;let n=t.charCodeAt(0);if(n>=128)return e.re.test(t);let r=e.ascii??=/* @__PURE__ */ new Uint8Array(128);return r[n]||=e.re.test(t)?1:2,r[n]===1},p=(e,t,n,r,o)=>{let c=[];for(let l=0;l<e.length;){let u=String.fromCodePoint(e.codePointAt(l));if(o){let t=u===`\\`&&e.startsWith(o,l+1)?1:0;if(t||u===o){let n=l+t+o.length,r=e.indexOf(o,n),a=/^(-?\d+)\.\.(-?\d+)$/.exec(e.slice(n,r)),s=r!==-1&&a&&(0, i.numericRange)(a[1],a[2]);if(s){c.push({t:`ext`,type:`@`,alts:s}),l=r+o.length;continue}}}if(u===`\\`){let t=e.codePointAt(l+1),n=t===void 0?u:String.fromCodePoint(t);c.push(s(n)),l+=1+n.length;}else {if(u===`[`){let[n,i]=(0, a.parseClass)(e,l,t,r);if(i){c.push({t:`class`,re:n}),l+=i;continue}}!n&&`!?+*@`.includes(u)&&e[l+1]===`(`?(c.push({t:`open`,type:u}),l+=2):(c.push(!n&&u===`|`?{t:`bar`}:!n&&u===`)`?{t:`close`}:u===`*`?{t:`star`}:u===`?`?{t:`any`}:s(u)),l+=u.length);}}return c},m=e=>{let t=/* @__PURE__ */ new Map,n=[];return e.forEach((e,r)=>{e.t===`open`?n.push(r):e.t===`close`&&n.length&&t.set(n.pop(),r);}),t},h=(e,t,n,r,i)=>{let a=[],o=[a];for(let c=n;c<r;c++){let n=e[c],r=t.get(c);if(n.t===`open`&&r!==void 0){let i=h(e,t,c+1,r,false);a.push({t:`ext`,type:n.type,alts:i}),c=r;}else n.t===`bar`&&!i?o.push(a=[]):n.t===`open`?a.push(s(n.type),s(`(`)):n.t===`bar`?a.push(s(`|`)):n.t===`close`?a.push(s(`)`)):a.push(n);}return o},g=(e,t)=>{let n=[],r=``,i=()=>{for(let e of r.normalize(t))n.push(s(e));r=``;};for(let a of e)a.t===`lit`?r+=a.ch:(i(),n.push(a.t===`ext`?{...a,alts:a.alts.map(e=>g(e,t))}:a));return i(),n},_=(e,t)=>{let n=1,r=e=>({t:`split`,id:n++,out:e}),i=(e,t)=>e.reduceRight((e,t)=>a(t,e),t),a=(e,a)=>{switch(e.t){case `lit`:let r=t?d(e.ch):void 0;return {t:`lit`,id:n++,ch:e.ch,re:r,next:a};case `any`:case `star`:return {t:e.t,id:n++,next:a};case `class`:return {t:`class`,id:n++,re:e.re,next:a}}let s=t=>e.alts.map(e=>i(e,t));switch(e.type){case `@`:return r(s(a));case `?`:return r([a,...s(a)]);case `!`:return {t:`neg`,id:n++,sub:r(s(o)),next:a}}let c=r([]),l=r(s(c));return c.out.push(a,l),e.type===`*`?c:l};return [i(e,o),n]},v=e=>{let t=[],n=/* @__PURE__ */ new Set,r=e=>e.t===`match`?`match`:String(e.id),i=(e,a)=>{if(e.t===`match`||n.has(e))return;n.add(e);let o=n=>t.push(`${a}${e.id}: ${n}`);switch(e.t){case `split`:o(`split -> ${e.out.map(r).join(`, `)}`);for(let t of e.out)i(t,a);return;case `neg`:return o(`!(${r(e.sub)}) -> ${r(e.next)}`),i(e.sub,a+`  `),i(e.next,a);case `lit`:o(`${JSON.stringify(e.ch)} -> ${r(e.next)}`);break;case `class`:o(`${e.re} -> ${r(e.next)}`);break;default:o(`${e.t===`any`?`?`:`*`} -> ${r(e.next)}`);}i(e.next,a);};return i(e,``),[`start -> ${r(e)}`,...t].join(`
+`)};var y=class{gen;threads=[];match=false;runs=[];ids=[];constructor(e){this.gen=e;}get dead(){return !this.threads.length&&!this.match&&!this.runs.length}};let b=0,x=0,S=(e=1)=>{if((b+=e)>x)throw RangeError(`pattern is too complex to match`)},C=(e,t)=>(S(),e.ids.length!==t.ids.length||e.runs.length!==t.runs.length||e.ids.some((e,n)=>e!==t.ids[n])?false:e.runs.every(e=>t.runs.some(t=>t.neg===e.neg&&C(t.state,e.state)))),w=e=>({has:new Float64Array(e),seen:new Float64Array(e),gen:0});var T=class{dots;dotStart;#e;constructor(e,t,n){this.dots=e,this.dotStart=t,this.#e=n;}state(){return new y(++this.#e.gen)}done(e){return S(e.threads.length+1),e.ids=e.threads.map(e=>e.id).sort((e,t)=>e-t),e.match&&e.ids.unshift(o.id),e}#t(e,t){let{seen:n}=this.#e;return n[t.id]!==e.gen&&(n[t.id]=e.gen,true)}#n(e,t){let{has:n}=this.#e;return n[t.id]!==e.gen&&(n[t.id]=e.gen,e.threads.push(t),true)}restricted(e,t){return t&&(this.dots||this.dotStart&&e===0)}add(e,t,n,r){switch(S(),t.t){case `split`:if(!this.#t(e,t))return;for(let i of t.out)this.add(e,i,n,r);return;case `neg`:if(!this.#t(e,t))return;let i=this.state();return this.add(i,t.sub,n,false),this.done(i),this.addRun(e,{t:`run`,neg:t,state:i},n,r);case `star`:if(this.restricted(n,r))return;this.#n(e,t)&&this.add(e,t.next,n,r);return;case `match`:e.match=true;return;default:this.#n(e,t);}}addRun(e,t,n,r){for(let n of e.runs)if(n.neg===t.neg&&C(n.state,t.state))return;e.runs.push(t),t.state.match||this.add(e,t.neg.next,n,r);}step(e,t,n,r){let i=this.state();for(let a of e.threads)switch(a.t){case `lit`:f(a,t)&&this.add(i,a.next,n+1,r);break;case `any`:this.restricted(n,r)||this.add(i,a.next,n+1,r);break;case `class`:!this.restricted(n,r)&&a.re.test(t)&&this.add(i,a.next,n+1,r);break;case `star`:this.restricted(n,r)||this.add(i,a,n+1,r);}if(!this.restricted(n,r))for(let a of e.runs){if(a.state.dead){this.addRun(i,a,n+1,r);continue}let e=this.step(a.state,t,n,false);this.addRun(i,{t:`run`,neg:a.neg,state:e},n+1,r);}return this.done(i)}};let E=e=>{S(e.ids.length+1);let t=e.ids.join();return e.runs.length?`${t}|${e.runs.map(e=>`${e.neg.id}(${E(e.state)})`).sort().join(`|`)}`:t};var D=class{#e;#t=/* @__PURE__ */ new Map;#n=0;#r;#i;#a;#o;constructor(e,t){this.#e=e,this.#a=new T(false,false,t),this.#o=new T(false,true,t);}#s(e){return {state:e,match:e.match,dead:e.dead,next:/* @__PURE__ */ new Map}}#c(e){let t=E(e),n=this.#t.get(t);if(n)return n;this.#n>262144&&this.#l();let r=this.#s(e);return this.#t.set(t,r),this.#n+=t.length+1,r}#l(){this.#t.clear(),this.#n=0,this.#r=void 0,this.#i=void 0;}start(e){if(e){if(this.#i)return this.#i;let e=this.#o.state();return this.#o.add(e,this.#e,0,true),this.#i=this.#s(this.#o.done(e))}if(this.#r)return this.#r;let t=this.#a.state();return this.#a.add(t,this.#e,0,true),this.#r=this.#c(this.#a.done(t))}next(e,t){let n=t.charCodeAt(0),r=n<128?void 0:e.next.get(t);if(r)return r;let i=e===this.#i?this.#c(this.#o.step(e.state,t,0,true)):this.#c(this.#a.step(e.state,t,1,true));return n<128?(e.ascii||(e.ascii=Array(128),this.#n+=128),e.ascii[n]=i):e.next.set(t,i),this.#n++,i}};let O=e=>{let t=[];for(let n=e;n.t!==`match`;n=n.next){if(n.t===`split`||n.t===`neg`)return;t.push(n);}return t},k=(e,t,n,r)=>{let i=e.length-1;for(;i>=0&&e[i].t!==`star`;)i--;let a=0,o=n,s=-1,c=0;for(;o<r;){let n=e[a];if(n?.t===`star`){if(a===i){let t=r-(e.length-++a);if(t<o)return  false;o=t,s=-1;continue}s=a++,c=o;continue}let l=t[o];if(n&&(n.t===`any`||n.t===`lit`&&f(n,l)||n.t===`class`&&n.re.test(l)))a++,o++;else {if(s===-1)return  false;a=s+1,o=++c;}}for(;e[a]?.t===`star`;)a++;return a===e.length},A=e=>{let t=0,n=0;for(let r of e){let[e,i]=j(r);t+=e,n+=i;}return [t,n]},j=e=>{if(e.t===`star`)return [0,1/0];if(e.t!==`ext`)return [1,1];if(e.type===`!`)return [0,1/0];let t=e.alts.map(A),n=Math.min(...t.map(e=>e[0])),r=Math.max(...t.map(e=>e[1])),i=r===0?0:1/0;return e.type===`@`?[n,r]:e.type===`?`?[0,r]:e.type===`*`?[0,i]:[n,i]},M=(e,t,n)=>{for(let r=0;r<e.length;r++)if(!f(e[r],t[n+r]))return  false;return  true},N=/[/\ud800-\udfff]/,P=/[\ud800-\udfff]/,F=e=>P.test(e)?[...e]:e,I=e=>{if(e.includes(`/`))throw Error(`can only match a single path portion, got: `+e)};e.Matcher=class{pattern;options;#e;#t;#n;#r;#i;#a=false;#o;#s;#c=false;#l=0;#u=1/0;#d=[];#f=[];#p;#m;#h=false;#g;#_;constructor(e,t={}){if(e.includes(`/`))throw Error(`can only match a single path portion, got pattern: `+e);this.pattern=e,this.options=t;let{nocase:n=false,noext:r=false,normalize:i}=t;this.#_=i===true?`NFC`:i||void 0;let a=/^[?*+@]\(\)$/.test(e),o=p(e,n,r||a,this.#_,t.rangeMark),[s]=h(o,m(o),0,o.length,true);this.#_&&(s=g(s,this.#_));let[c,l]=_(s,n);if(this.#e=c,this.#t=l,s.every(e=>e.t===`lit`))this.#i=s.map(e=>e.ch).join(``),this.#a=n;else {let e=e=>e.t===`lit`?n?{ch:e.ch,re:d(e.ch)}:{ch:e.ch}:void 0;for(let t of s){let n=e(t);if(!n)break;this.#d.push(n);}for(let t=s.length-1;t>=0;t--){let n=e(s[t]);if(!n)break;this.#f.unshift(n);}this.#h=!!(this.#d.length||this.#f.length),n||(this.#p=this.#d.map(e=>e.ch).join(``),this.#m=this.#f.map(e=>e.ch).join(``)),this.#s=O(this.#e)?.slice(this.#d.length,-this.#f.length||void 0),this.#c=!!this.#s?.every(e=>e.t===`star`||e.t===`any`);let[t,r]=A(s);this.#l=t,this.#u=r;}}test(e){return this.#_?(I(e),this.#v(e.normalize(this.#_))):N.test(e)?(I(e),this.#v(e,[...e])):this.#v(e,e)}testUnchecked(e){return this.#v(this.#_?e.normalize(this.#_):e)}#v(e,t){if(this.#i!==void 0)return this.#a?(this.#o??=l(this.#i)).test(e):e===this.#i;let n=this.#l,r=this.#u;if(t===void 0){let i=e.length,a=i+1>>1;if(i<n||a>r)return  false;(a<n||i>r)&&(t=F(e));}if(t!==void 0&&(t.length<n||t.length>r))return  false;let i=this.#d.length;if(this.#h){if(this.#p!==void 0&&this.#m!==void 0){if(!e.startsWith(this.#p)||!e.endsWith(this.#m))return  false}else {t??=F(e);let n=t.length-this.#f.length;if(!M(this.#d,t,0)||!M(this.#f,t,n))return  false}}let a=!this.options.dot&&e.startsWith(`.`);if(this.#s){if(e===`.`||e===`..`||a&&!i)return  false;if(this.#c)return  true;t??=F(e);let n=t.length-this.#f.length;return k(this.#s,t,i,n)}if(t??=F(e),b=0,x=Math.min(16*(t.length+1)*this.#t,4194304),e===`.`||e===`..`){this.#n??=w(this.#t);let e=this.#r??=new T(true,false,this.#n),n=e.state();e.add(n,this.#e,0,true);let r=e.done(n);for(let n=0;n<t.length;n++)r=e.step(r,t[n],n,true);return r.match}this.#n??=w(this.#t);let o=this.#g??=new D(this.#e,this.#n),s=o.start(a),c=t===e;for(let n=0;n<t.length;n++){if(s.dead)return  false;let r=c?e.charCodeAt(n):t[n].charCodeAt(0);s=s.ascii?.[r]??o.next(s,t[n]);}return s.match}toString(){return v(this.#e)}};})),i=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.assertValidPattern=e.MAX_PATTERN_LENGTH=void 0,e.MAX_PATTERN_LENGTH=65536,e.assertValidPattern=t=>{if(typeof t!=`string`)throw TypeError(`invalid pattern`);if(t.length>e.MAX_PATTERN_LENGTH)throw TypeError(`pattern is too long`)};})),a=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.escape=void 0,e.escape=(e,{windowsPathsNoEscape:t=false,allowWindowsEscape:n,magicalBraces:r=false}={})=>{let i=t||n===false,a=r?i?e.replace(/[?*()[\]{}]/g,`[$&]`):e.replace(/[?*()[\]\\{}]/g,`\\$&`):i?e.replace(/[?*()[\]]/g,`[$&]`):e.replace(/[?*()[\]\\]/g,`\\$&`),o=a.charAt(0);return o===`#`?(i?`[#]`:`\\#`)+a.slice(1):o===`!`?(i?`@(!)`:`\\!`)+a.slice(1):a};})),o=/* @__PURE__ */ e((e=>{Object.defineProperty(e,"__esModule",{value:true}),e.unescape=void 0,e.unescape=(t,{windowsPathsNoEscape:n=false,allowWindowsEscape:r,magicalBraces:i=true}={})=>{let a=n||r===false;return a&&t.startsWith(`@(!)`)?`!`+(0, e.unescape)(t.slice(4),{windowsPathsNoEscape:a,magicalBraces:i}):i?a?t.replace(/\[([^/\\])\]/gu,`$1`):t.replace(/\\.|\[([^/\\])\]/gu,(e,t)=>t??e).replace(/\\([^/])/g,`$1`):a?t.replace(/\[([^/\\{}])\]/gu,`$1`):t.replace(/\\.|\[([^/\\{}])\]/gu,(e,t)=>t??e).replace(/\\([^/{}])/g,`$1`)};}));Object.defineProperty(exports,"__esModule",{value:true}),exports.unescape=exports.escape=exports.Minimatch=exports.match=exports.braceExpand=exports.defaults=exports.filter=exports.GLOBSTAR=exports.sep=exports.minimatch=void 0;const s=n(),c=r(),l=i(),u=a(),d=o(),f=1e5,p=e=>Number.isFinite(e)?e:void 0,m=`allowWindowsEscape`,h=(e,t,n)=>((0, l.assertValidPattern)(t),!n?.nocomment&&t.charAt(0)===`#`?false:O(t,n).match(e));exports.minimatch=h;let g=/* @__PURE__ */ new Map,_=/* @__PURE__ */ new Map,v=0,y=0;const b=4096,x=e=>{let t=0;for(let n of e.globSet)if((t+=n.length+1)>b)return t;let n=0;for(let t of e.globParts){for(let e of t)n+=e.length+1;if(n>b)return n}return e.pattern.length+Math.max(t,n)},S=e=>e===void 0?0:e?2:1,C=new Map(Object.keys({nobrace:0,nocomment:0,nonegate:0,noglobstar:0,noext:0,nonull:0,partial:0,dot:0,nocase:0,nocaseMagicOnly:0,magicalBraces:0,matchBase:0,flipNegate:0,preserveMultipleSlashes:0,windowsNoMagicRoot:0}).map((e,t)=>[e,24*3**t])),w=e=>JSON.stringify(E(e),(e,t)=>typeof t==`string`?`s`+t:typeof t==`number`&&!Number.isFinite(t)?`n`+t:t),T=e=>{let t=0,n=false;for(let r in e){let i=e[r];switch(r){case `windowsPathsNoEscape`:i&&(n=true);break;case m:i===false&&(n=true);break;case `platform`:{let n=i||k;if(n===k)break;if(n===`darwin`)t+=3;else if(n===`win32`)t+=6;else if(n===`linux`)t+=9;else return w(e);break}case `optimizationLevel`:if(i===void 0)break;t+=i>=2?1:i>=1?0:2;break;case `braceExpandMax`:if((p(i)??f)!==f)return w(e);break;case `maxGlobstarRecursion`:if((p(i)??200)!==200)return w(e);break;case `normalize`:if(i!==void 0)return w(e);break;default:t+=(C.get(r)??0)*S(i);}}return n?t+12:t},E=e=>{let t=Object.create(null);for(let n in e)t[n]=e[n];return t},D={},O=(e,t)=>{t||=D;let n=T(t),r=g.get(n)?.get(e);if(r)return r;r=_.get(n)?.get(e)??new $(e,E(t));let i=x(r);if(i>b)return r;(v>=256||y+i>32768)&&(_=g,g=/* @__PURE__ */ new Map,v=0,y=0);let a=g.get(n);return a||g.set(n,a=/* @__PURE__ */ new Map),a.set(e,r),v++,y+=i,r},k=typeof process==`object`&&process?process.env?.__MINIMATCH_TESTING_PLATFORM__||process.platform:`posix`,A={win32:{sep:`\\`},posix:{sep:`/`}};exports.sep=k===`win32`?A.win32.sep:A.posix.sep,exports.minimatch.sep=exports.sep,exports.GLOBSTAR=Symbol(`globstar **`),exports.minimatch.GLOBSTAR=exports.GLOBSTAR;const j=(e,t)=>{let n;return r=>(n??=O(e,t)).match(r)};exports.filter=j,exports.minimatch.filter=exports.filter;const M=(e,t={})=>{let n={};for(let r of [e,t])for(let e in r){let t=r[e];e===`__proto__`?Object.assign(n,{[e]:t}):n[e]=t;}return n},N=e=>{let t=true;if(e&&typeof e==`object`)for(let n in e){t=false;break}if(t)return exports.minimatch;let n=exports.minimatch;return Object.assign((t,r,i={})=>n(t,r,M(e,i)),{Minimatch:class extends n.Minimatch{constructor(t,n={}){super(t,M(e,n));}static defaults(t){return n.defaults(M(e,t)).Minimatch}},unescape:(t,r={})=>n.unescape(t,M(e,r)),escape:(t,r={})=>n.escape(t,M(e,r)),filter:(t,r={})=>n.filter(t,M(e,r)),defaults:t=>n.defaults(M(e,t)),braceExpand:(t,r={})=>n.braceExpand(t,M(e,r)),match:(t,r,i={})=>n.match(t,r,M(e,i)),sep:n.sep,GLOBSTAR:exports.GLOBSTAR})};exports.defaults=N,exports.minimatch.defaults=exports.defaults;const P=(e,t={})=>{if((0, l.assertValidPattern)(e),t.nobrace||!/\{(?:(?!\{).)*\}/.test(e))return [e];let n=e.replace(/\\\\/g,`\\\\\\\\`);return (t.windowsPathsNoEscape||t[m]===false)&&(n=n.replace(/\[([{}])\]/g,`[\\$1]`)),(0, s.expand)(n,{max:p(t.braceExpandMax)})};exports.braceExpand=P,exports.minimatch.braceExpand=exports.braceExpand;const F=/(?<![\\$])\{(-?\d+)\.\.(-?\d+)\}/g,I=(e,t)=>{let n=[];for(let r=0;r<e.length;r++){let i=e.charAt(r);if(i===`\\`)r++;else if(i===t){if(n.some(e=>e!==`@`&&e!==`?`))return  true}else e.charAt(r+1)===`(`&&`!?+*@`.includes(i)?(n.push(i),r++):i===`)`&&n.pop();}return  false},L=(e,t,n={})=>{let r=new $(t,n);return e=e.filter(e=>r.match(e)),r.options.nonull&&!e.length&&e.push(t),e};exports.match=L,exports.minimatch.match=exports.match;const R=/[?*]|[+@!]\(.*?\)|\[|\]/,z=(e,t)=>{let n=t+1;(e.charAt(n)===`!`||e.charAt(n)===`^`)&&n++;let r=false;for(;n<e.length;n++){let t=e.charAt(n);if(t===`]`&&r)return n;r=true,t===`\\`&&n++;}return  -1},B=(e,t)=>{if(!t&&/^[?*+@]\(\)$/.test(e))return e;let n=``;for(let r=0;r<e.length;r++){let i=e.charAt(r);if(i===`\\`)n+=e.charAt(++r)||i;else if(i===`*`||i===`?`)return;else if(i===`[`){let t=z(e,r);if(t===-1){n+=i;continue}let a=e.slice(r+1,t);if(a.startsWith(`\\`)&&(a=a.slice(1)),[...a].length!==1||`!^`.includes(e.charAt(r+1)))return;n+=a,r=t;}else if(!t&&`+@!`.includes(i)&&e.charAt(r+1)===`(`&&e.includes(`)`,r+2))return;else n+=i;}return n},V=e=>{let t=0;for(let n=0;n<e.length-1;n++){let r=e.charAt(n);r===`\\`?n++:`+@!?*`.includes(r)&&e.charAt(n+1)===`(`&&(t++,n++);}return t},ee=e=>{if(V(e)>256)throw TypeError(`pattern has too many extglobs`)},te=e=>{if(/^[?*+@]\(\)$/.test(e)||e.includes(`[:`))return  false;let t=0;for(let n=0;n<e.length;n++){let r=e.charAt(n);if(r===`\\`){if(++n===e.length)return  false}else if(r===`[`){let t=z(e,n);if(t===-1)return  false;n=t;}else if(`+@!?*`.includes(r)&&e.charAt(n+1)===`(`)t++,n++;else if(r===`)`){if(!t--)return  false}else if(r===`|`&&!t)return  false}return !t};let H,ne;const U=(e,t)=>typeof e==`string`?t===e:t!==``&&e.testUnchecked(t),re=(e,t,n,r,i)=>U(e,t)?n:r!==void 0&&U(e,r)?i:-1,W=e=>e===`.`||e===`..`,G=e=>typeof e==`string`&&/^[a-z]:$/i.test(e),K=e=>typeof e==`string`&&/^unc$/i.test(e),q=e=>{if(e[0]!==``||e[1]!==``)return  -1;let t=e[2]===`?`?K(e[3])?4:-1:2,n=e[t],r=e[t+1];return t!==-1&&n!==void 0&&n!==``&&n!==exports.GLOBSTAR&&r!==void 0&&r!==``&&r!==exports.GLOBSTAR?t:-1},J=(e,t)=>!W(e)&&(t||!e.startsWith(`.`)),Y=(e,t,n,r,i)=>{for(let a=t;a<n;){if(e.charCodeAt(a)===46){if(!r)return  true;let t=e.charCodeAt(a+1)===46?a+2:a+1;if(t>=n||X(e.charCodeAt(t),i))return  true}let t=Z(e,a,i);if(t===-1)return  false;for(a=t+1;a<n&&X(e.charCodeAt(a),i);)a++;}return  false},X=(e,t)=>t===`/`?e===47:t===`\\`?e===92:e===47||e===92,Z=(e,t,n)=>{if(n!==`both`)return e.indexOf(n,t);let r=e.indexOf(`/`,t),i=e.indexOf(`\\`,t);return r===-1?i:i===-1?r:Math.min(r,i)},ie=(e,t,n)=>n===`both`?Math.max(e.lastIndexOf(`/`,t),e.lastIndexOf(`\\`,t)):e.lastIndexOf(n,t),Q={};var $=class{options;set;pattern;windowsPathsNoEscape;nonegate;negate;comment;empty;preserveMultipleSlashes;partial;globSet;globParts;nocase;isWindows;platform;windowsNoMagicRoot;maxGlobstarRecursion;#e;#t;#n;#r;#i=[];#a=[];#o=[];#s=/* @__PURE__ */ new Map;#c=false;#l;#u=/* @__PURE__ */ new WeakMap;constructor(e,t={}){(0, l.assertValidPattern)(e),t||={},this.options=t,this.maxGlobstarRecursion=p(t.maxGlobstarRecursion)??200,this.pattern=e,this.platform=t.platform||k,this.isWindows=this.platform===`win32`,this.windowsPathsNoEscape=!!t.windowsPathsNoEscape||t[m]===false,this.windowsPathsNoEscape&&(this.pattern=this.pattern.replace(/\\/g,`/`)),this.preserveMultipleSlashes=!!t.preserveMultipleSlashes,this.negate=false,this.nonegate=!!t.nonegate,this.comment=false,this.empty=false,this.partial=!!t.partial,this.nocase=!!this.options.nocase,this.windowsNoMagicRoot=t.windowsNoMagicRoot===void 0?!!(this.isWindows&&this.nocase):t.windowsNoMagicRoot,this.globSet=[],this.globParts=[],this.set=[],this.#e=!this.preserveMultipleSlashes,this.#n=(t.optimizationLevel??1)>=2;let n=t.normalize;this.#r=n===true?`NFC`:n||void 0,this.make();let r=this.set.map(e=>this.#f(e));this.#o=this.set.map((e,t)=>this.#e&&e.length-1>r[t]),this.#i=this.set.map((e,t)=>{let n=this.#o[t]?e.length-1:e.length,i=e.slice(r[t]+1,n).filter(e=>typeof e==`string`&&!!e);return [...new Set(i)]}),this.#t=this.#i.some(e=>e.length),this.#a=this.set.map((e,n)=>{let[i,a,o]=e;if(this.#o[n]&&e.length===2&&i===exports.GLOBSTAR&&a!==exports.GLOBSTAR)return `tail`;if(this.#o[n]&&t.matchBase&&e.length===1&&i!==exports.GLOBSTAR&&i!==``)return `base`;if(this.#e&&r[n]===-1){if(e.length===3&&i===exports.GLOBSTAR&&o===exports.GLOBSTAR&&a!==exports.GLOBSTAR&&a!==``&&this.maxGlobstarRecursion>0)return `mid`;if(e.length===2&&a===exports.GLOBSTAR&&i!==exports.GLOBSTAR&&i!==``)return `head`}});}#d(e){return this.#r?e.normalize(this.#r):e}#f(e){if(!this.isWindows)return  -1;if(G(e[0]))return 0;if(e[0]===``&&e[1]===``&&e[2]===`?`&&G(e[3]))return 3;let t=q(e);return t===-1?-1:t+1}hasMagic(){if(this.options.magicalBraces&&this.set.length>1)return  true;for(let e of this.set)for(let t of e)if(typeof t!=`string`)return  true;return  false}make(){let e=this.pattern,t=this.options;if(!t.nocomment&&e.charAt(0)===`#`){this.comment=true;return}if(!e){this.empty=true;return}this.parseNegate(),this.globSet=[...new Set(this.#E())];let n=this.globSet.map(e=>this.#D(e));this.globParts=this.preprocess(n),this.#c=true;let r=this.globParts.map((e,t,n)=>{if(this.isWindows&&this.windowsNoMagicRoot){let t=e[2]===`?`&&K(e[3])?6:4,n=e[0]===``&&e[1]===``&&(e[2]===`?`||!R.test(e[2]))&&e.slice(3,t).every(e=>!R.test(e)),r=/^[a-z]:/i.test(e[0]);if(n)return [...e.slice(0,t).map(e=>this.#d(e)),...e.slice(t).map(e=>this.parse(e))];if(r)return [this.#d(e[0]),...e.slice(1).map(e=>this.parse(e))]}return e.map(e=>this.parse(e))});if(this.set=r.filter(e=>e.indexOf(false)===-1),this.isWindows)for(let e=0;e<this.set.length;e++){let t=this.set[e];t[0]===``&&t[1]===``&&this.globParts[e][2]===`?`&&(G(t[3])||K(this.globParts[e][3]))&&(K(this.globParts[e][3])&&(t[3]=`UNC`),t[2]=`?`);}t.noext||this.mergeRows(),this.#c=false,this.set.forEach((e,t)=>{for(let n=0;n<e.length;n++)e[n]===Q&&(e[n]=this.parse(this.globParts[t][n]));});}mergeRows(){let e=true;for(;e;){if(e=false,this.set.length<2)return;let t=this.#p(),n=Math.max(0,...this.set.map(e=>e.length));for(let r=0;r<n;r++){let n=/* @__PURE__ */ new Map,i=this.set.length+1;this.set.forEach((e,a)=>{if(!(e[r]instanceof c.Matcher||e[r]===Q)||!te(this.globParts[a][r]))return;let{pre:o,suf:s}=t[a],l=o[r]*i+s[r+1],u=n.get(l);u?u.push(a):n.set(l,[a]);});let a=/* @__PURE__ */ new Set;for(let e of n.values()){if(e.length<2)continue;let[t,...n]=e,i=`@(${e.map(e=>this.globParts[e][r]).join(`|`)})`;if(!(i.length>l.MAX_PATTERN_LENGTH||V(i)>256)){this.globParts[t][r]=i,this.set[t][r]=this.parse(i);for(let e of n)a.add(e);}}if(a.size){if(e=true,this.set=this.set.filter((e,t)=>!a.has(t)),this.globParts=this.globParts.filter((e,t)=>!a.has(t)),this.set.length<2)return;t=this.#p();}}}}#p(){let e=/* @__PURE__ */ new Map,t=this.globParts.map(t=>t.map(t=>{let n=e.get(t);return n===void 0&&e.set(t,n=e.size),n})),n=e.size,r=Math.max(0,...t.map(e=>e.length)),i=t.map(e=>({pre:[0],suf:Array(e.length+1).fill(0)}));for(let e=0;e<r;e++){let r=/* @__PURE__ */ new Map;t.forEach((t,a)=>{if(e>=t.length)return;let{pre:o}=i[a],s=o[e]*n+t[e],c=r.get(s);c===void 0&&r.set(s,c=r.size+1),o.push(c);});}for(let e=r-1;e>=0;e--){let r=/* @__PURE__ */ new Map;t.forEach((t,a)=>{if(e>=t.length)return;let{suf:o}=i[a],s=o[e+1]*n+t[e],c=r.get(s);c===void 0&&r.set(s,c=r.size+1),o[e]=c;});}return i}preprocess(e){if(this.options.noglobstar)for(let t of e)for(let e=0;e<t.length;e++)t[e]===`**`&&(t[e]=`*`);let{optimizationLevel:t=1}=this.options;return t>=2?(e=this.firstPhasePreProcess(e),e=this.secondPhasePreProcess(e)):e=t>=1?this.levelOneOptimize(e):this.adjascentGlobstarOptimize(e),e}adjascentGlobstarOptimize(e){return e.map(e=>{let t=-1;for(;(t=e.indexOf(`**`,t+1))!==-1;){let n=t;for(;e[n+1]===`**`;)n++;n!==t&&e.splice(t,n-t);}return e})}levelOneOptimize(e){return e.map(e=>{let t=this.#f(e)+1;return (e=e.reduce((e,n)=>{let r=e[e.length-1];return n===`**`&&r===`**`?e:n===`..`&&e.length>t&&r&&r!==`..`&&r!==`.`&&r!==`**`?(e.pop(),e):(e.push(n),e)},[])).length===0?[``]:e})}#m(e){let t=!this.isWindows||!e.includes(`\\`)?`/`:e.includes(`/`)?`both`:`\\`,n=this.#e?0:-1,r=``,i=0,a,o=0,s=!!this.options.dot;e:for(let c=0;c<this.set.length;c++){let l=this.set[c],u=l[l.length-1],d=n!==-1&&this.#o[c]&&u!==exports.GLOBSTAR;if(d&&n===0){let s=ie(e,e.length,t);if(i=s+1,(r=e.slice(i))===``&&s>=0){let n=s;for(;n>0&&X(e.charCodeAt(n-1),t);)n--;o=n===0?0:ie(e,n-1,t)+1,a=e.slice(o,n);}let c=this.#n&&(W(r)||r===``&&a!==void 0&&W(a));n=c?-1:1,d=!c;}let f=-1;if(d&&typeof u==`string`&&(f=re(u,r,i,a,o))===-1)continue;if(this.#t){for(let t of this.#i[c])if(!e.includes(t))continue e}if(d&&typeof u==`object`&&(f=re(u,r,i,a,o))===-1)continue;let p=this.#a[c];if(p===`base`&&d)return `yes`;if(p===`tail`&&d){if(this.#n&&Y(e,0,f,true,t))return `maybe`;if(!Y(e,0,f,s,t))return `yes`}else if(p===`mid`||p===`head`){let n=this.#g(e,l,p===`head`,s,t);if(n!==`no`)return n}else return `maybe`}return `no`}#h(e,t,n){let r=!!this.options.dot,i=e.length;if(n===`head`){if(i<2||!U(t[0],e[0]))return  false;for(let t=1;t<i;t++)if(!J(e[t],r))return  false;return  true}let a=t[1];if(n===`tail`){let t=i-1;if(!U(a,e[t])&&(e[t]!==``||i===1||!U(a,e[--t])))return  false;for(let n=0;n<t;n++)if(!J(e[n],r))return  false;return  true}for(let t=0;t<i;t++){if(U(a,e[t])&&t+1<i){let n=t+1;for(;n<i&&J(e[n],r);)n++;if(n===i)return  true}if(!J(e[t],r))return  false}return  false}#g(e,t,n,r,i){if(this.#n&&Y(e,0,e.length,true,i))return `maybe`;let a=t[+!n],o=0;for(let t=Z(e,o,i);t!==-1;t=Z(e,o,i)){let s=t+1;for(;s<e.length&&X(e.charCodeAt(s),i);)s++;if((typeof a==`string`?t-o===a.length&&e.startsWith(a,o):t>o&&a.testUnchecked(e.slice(o,t)))&&!Y(e,s,e.length,r,i))return `yes`;if(n||Y(e,o,s,r,i))return `no`;o=s;}return `no`}#_(e){let t=H;return t?.f===e&&t.isWindows===this.isWindows&&t.preserveMultipleSlashes===this.preserveMultipleSlashes&&t.normalize===this.#r?t:void 0}#v(e){let{isWindows:t,preserveMultipleSlashes:n}=this,r=this.#D(t?e.split(`\\`).join(`/`):e),i=this.#r;return i&&(r=r.map(e=>e.normalize(i))),H={f:e,isWindows:t,preserveMultipleSlashes:n,normalize:i,parts:r}}#y(e,t){return this.isWindows&&t===2&&e[t]===`.`&&e[0]===``&&e[1]===``}#b(e){let t=[...e],n=false;do{if(n=false,!this.preserveMultipleSlashes){for(let e=1;e<t.length-1;e++){let r=t[e];e===1&&r===``&&t[0]===``||this.#y(t,e)||(r===`.`||r===``)&&(n=true,t.splice(e,1),e--);}t[0]===`.`&&t.length===2&&(t[1]===`.`||t[1]===``)&&(n=true,t.pop());}let e=this.#f(t)+1,r=e;for(;(r=t.indexOf(`..`,r+1))!==-1;){let i=t[r-1];i&&i!==`.`&&i!==`..`&&(n=true,t.splice(r-1,2),r=Math.max(r-2,e));}}while(n);return t.length===0?[``]:t}firstPhasePreProcess(e){let t=p(this.options.braceExpandMax)??f,n=0,r=false;do{r=false;for(let i of e){let a=-1;for(;(a=i.indexOf(`**`,a+1))!==-1;){let o=a;for(;i[o+1]===`**`;)o++;o>a&&i.splice(a+1,o-a);let s=i[a+1],c=i[a+2],l=i[a+3];if(s!==`..`||!c||c===`.`||c===`..`||!l||l===`.`||l===`..`)continue;let u=i.length-1;if(e.length>=t||n+u>1e6)throw RangeError(`optimizationLevel 2: too many patterns from '**/..'`);r=true,i.splice(a,1);let d=i.slice(0);d[a]=`**`,n+=u,e.push(d),a--;}if(!this.preserveMultipleSlashes){for(let e=1;e<i.length-1;e++){let t=i[e];e===1&&t===``&&i[0]===``||this.#y(i,e)||(t===`.`||t===``)&&(r=true,i.splice(e,1),e--);}i[0]===`.`&&i.length===2&&(i[1]===`.`||i[1]===``)&&(r=true,i.pop());}let o=this.#f(i)+1,s=o;for(;(s=i.indexOf(`..`,s+1))!==-1;){let e=i[s-1];if(e&&e!==`.`&&e!==`..`&&e!==`**`){r=true;let e=s===1&&i[s+1]===`**`?[`.`]:[];i.splice(s-1,2,...e),i.length===0&&i.push(``),s=Math.max(s-2,o);}}}}while(r);return e}secondPhasePreProcess(e){let t=/* @__PURE__ */ new Set,n=e.filter(e=>{let n=e.join(`/`);return !t.has(n)&&(t.add(n),true)}),r=/* @__PURE__ */ new Map;for(let e of n){let t=[];for(let n=0;n<e.length;n++)e[n]===`*`&&t.push(n);t.length&&r.set(t.join(`,`),t);}if(!r.size||n.length*r.size>1e5)return n;let{dot:i}=this.options;return n.filter(e=>{for(let n of r.values()){if(n[n.length-1]>=e.length)continue;let r=[...e],a=true,o=false;for(let t of n){let n=e[t];if(n!==`*`){if(!n||n===`**`||n===`.`||n===`..`||!i&&n.startsWith(`.`)){a=false;break}r[t]=`*`,o=true;}}if(a&&o&&t.has(r.join(`/`)))return  false}return  true})}parseNegate(){if(this.nonegate)return;let e=this.pattern,t=false,n=0;for(let r=0;r<e.length&&e.charAt(r)===`!`;r++)t=!t,n++;n&&(this.pattern=e.slice(n)),this.negate=t;}#x(e,t,n,r){let i=0,a=0,o=this.isWindows?q(t):-1,s=o===-1?-1:q(n);if(s!==-1){let e=n[s],r=n[s+1];typeof e!=`string`||typeof r!=`string`?(i=o,a=s):t[o].toLowerCase()===e.toLowerCase()&&t[o+1].toLowerCase()===r.toLowerCase()&&(i=o+2,a=s+2);}else if(this.isWindows){let t=typeof e[0]==`string`&&/^[a-z]:$/i.test(e[0]),r=!t&&e[0]===``&&e[1]===``&&e[2]===`?`&&/^[a-z]:$/i.test(e[3]),o=typeof n[0]==`string`&&/^[a-z]:$/i.test(n[0]),s=!o&&n[0]===``&&n[1]===``&&n[2]===`?`&&typeof n[3]==`string`&&/^[a-z]:$/i.test(n[3]),c=r?3:t?0:void 0,l=s?3:o?0:void 0;if(typeof c==`number`&&typeof l==`number`){let[t,r]=[e[c],n[l]];t.toLowerCase()===r.toLowerCase()&&(a=l+1,i=c+1);}}return e=t,n.includes(exports.GLOBSTAR)?this.#S(e,n,r,i,a):this.#T(e,n,r,i,a)}#S(e,t,n,r,i){let{head:a,body:o,tail:s,segments:c}=this.#C(t,n,i);if(a.length){let t=r+a.length;if(!this.#T(e,a,n,r,0,t))return  false;r+=a.length,i+=a.length;}let l=0;if(s.length){if(s.length+r>e.length)return  false;let t=e.length-s.length;if(this.#T(e,s,n,t,0))l=s.length;else {if(e[e.length-1]!==``||r+s.length===e.length||(t--,!this.#T(e,s,n,t,0)))return  false;l=s.length+1;}}if(!o.length){let t=!!l;for(let n=r;n<e.length-l;n++){let r=String(e[n]);if(t=true,r===`.`||r===`..`||!this.options.dot&&r.startsWith(`.`))return  false}return n||t}return !!this.#w(e,c,e.length-l,r,0,n,0,!!l,Array(c.length).fill(-1))}#C(e,t,n){let r=this.#u.get(e);r||(r=[],this.#u.set(e,r));let i=n*2+ +!!t,a=r[i];if(a)return a;let o=e.indexOf(exports.GLOBSTAR,n),s=e.lastIndexOf(exports.GLOBSTAR),c=e.slice(n,o),l=e.slice(o+1,t?void 0:s),u=t?[]:e.slice(s+1),d=[[[],0]],f=d[0],p=0,m=[0];for(let e of l)e===exports.GLOBSTAR?(m.push(p),f=[[],0],d.push(f)):(f[0].push(e),p++);d.forEach((e,t)=>{e[1]=p-m[t];});let h={head:c,body:l,tail:u,segments:d};return r[i]=h,h}#w(e,t,n,r,i,a,o,s,c){let l=t[i];if(!l){if(a)return r>=n||r===n-1&&e[r]===``;for(let t=r;t<n;t++){s=true;let n=e[t];if(n===`.`||n===`..`||!this.options.dot&&n.startsWith(`.`))return  false}return s}let[u,d]=l,f=a?n:n-d;for(;r<=f;){if(r<=c[i])return  false;if(c[i]=r,this.#T(e,u,a,r,0,r+u.length)&&o<this.maxGlobstarRecursion){let l=this.#w(e,t,n,r+u.length,i+1,a,o+1,s,c);if(l!==false)return l}if(r===f)break;let l=e[r];if(l===`.`||l===`..`||!this.options.dot&&l.startsWith(`.`))return  false;r++;}return a||null}#T(e,t,n,r,i,a=e.length){let o,s,c,l;for(o=r,s=i,l=Math.min(a,e.length),c=t.length;o<l&&s<c;o++,s++){let n=t[s],r=e[o];if(n===false||n===exports.GLOBSTAR||!U(n,r))return  false}if(o===l&&s===c)return  true;if(o===l)return n;if(s===c)return o===l-1&&e[o]===``;throw Error(`wtf?`)}braceExpand(){return (0, exports.braceExpand)(this.pattern,this.options)}#E(){let{pattern:e}=this;if(this.options.nobrace)return this.braceExpand();let t=57344;for(;e.includes(String.fromCharCode(t));)if(++t>63743)return this.braceExpand();let n=String.fromCharCode(t),r=false,i=e.replace(F,(e,t,i)=>{let a=Number(t),o=Number(i);return !Number.isSafeInteger(a)||!Number.isSafeInteger(o)||Math.abs(a-o)+1<100?e:(r=true,`${n}${t}..${i}${n}`)});if(!r)return this.braceExpand();let a=(0, exports.braceExpand)(i,this.options);for(let e of a)for(let t of e.split(`/`)){let e=t.indexOf(`[`);if(e!==-1&&e<t.lastIndexOf(n)||!this.options.noext&&I(t,n))return this.braceExpand()}return this.#l=n,a}parse(e){(0, l.assertValidPattern)(e);let t=this.options;if(e===`**`)return exports.GLOBSTAR;if(e===``)return ``;let{nocase:n,nocaseMagicOnly:r,noext:i=false,dot:a,normalize:o}=t,s=this.#l,u=s&&e.includes(s)?void 0:B(e,i);if(u!==void 0&&(!n||r||e.toUpperCase()===e.toLowerCase()))return this.#d(u);if(this.#c)return Q;let d=this.#s.get(e);return d||(i||ee(e),d=new c.Matcher(e,{nocase:n,noext:i,dot:a,normalize:o,...s&&{rangeMark:s}}),this.#s.set(e,d)),d}#D(e){return this.preserveMultipleSlashes?e.split(`/`):this.isWindows&&/^\/\/[^/]+/.test(e)?[``,...e.split(/\/+/)]:e.split(/\/+/)}match(e,t=this.partial){if(this.comment)return  false;if(this.empty)return e===``;if(e===`/`&&t)return  true;let n=this.options,r=this.#_(e);if(!r){if(!t&&!this.#r&&(this.#e||this.#t)&&ne!==e){ne=e;let t=this.#m(e);if(t===`no`)return !n.flipNegate&&this.negate;if(t===`yes`)return n.flipNegate?true:!this.negate}r=this.#v(e);}let i=r.parts,a=this.#n?r.resolved??=this.#b(i):i,o=this.set,s=i[i.length-1];if(!s)for(let e=i.length-2;!s&&e>=0;e--)s=i[e];for(let e=0;e<o.length;e++){let r=o[e],c=t?void 0:this.#a[e];if(c===`base`?U(r[0],s):c?this.#h(a,r,c):n.matchBase&&r.length===1?this.#x([s],[s],r,t):this.#x(i,a,r,t))return n.flipNegate?true:!this.negate}return !n.flipNegate&&this.negate}static defaults(e){return exports.minimatch.defaults(e).Minimatch}};exports.Minimatch=$;var ae=a();Object.defineProperty(exports,"escape",{enumerable:true,get:function(){return ae.escape}});var oe=o();Object.defineProperty(exports,"unescape",{enumerable:true,get:function(){return oe.unescape}}),exports.minimatch.Minimatch=$,exports.minimatch.escape=u.escape,exports.minimatch.unescape=d.unescape;
 		
-	} (commonjs$1));
-	return commonjs$1;
-}
-
-var hasRequiredCommonjs$2;
-
-function requireCommonjs$2 () {
-	if (hasRequiredCommonjs$2) return commonjs$2;
-	hasRequiredCommonjs$2 = 1;
-	(function (exports) {
-		Object.defineProperty(exports, "__esModule", { value: true });
-		exports.EXPANSION_MAX_STEPS = exports.EXPANSION_MAX_REWRITES = exports.EXPANSION_MAX_DEPTH = exports.EXPANSION_MAX_LENGTH = exports.EXPANSION_MAX = void 0;
-		exports.expand = expand;
-		exports.default = expand;
-		const balanced_match_1 = requireCommonjs$3();
-		const escSlash = '\0SLASH' + Math.random().toFixed(16) + '\x01';
-		const escOpen = '\0OPEN' + Math.random().toFixed(16) + '\x01';
-		const escClose = '\0CLOSE' + Math.random().toFixed(16) + '\x01';
-		const escComma = '\0COMMA' + Math.random().toFixed(16) + '\x01';
-		const escPeriod = '\0PERIOD' + Math.random().toFixed(16) + '\x01';
-		const escRewrittenClose = '\0RCLOS' + Math.random().toFixed(16) + '\x01';
-		const escSlashPattern = new RegExp(escSlash, 'g');
-		const escOpenPattern = new RegExp(escOpen, 'g');
-		const escClosePattern = new RegExp(escClose, 'g');
-		const escCommaPattern = new RegExp(escComma, 'g');
-		const escPeriodPattern = new RegExp(escPeriod, 'g');
-		const escRewrittenClosePattern = new RegExp(escRewrittenClose, 'g');
-		const slashPattern = /\\\\/g;
-		const openPattern = /\\{/g;
-		const closePattern = /\\}/g;
-		const commaPattern = /\\,/g;
-		const periodPattern = /\\\./g;
-		exports.EXPANSION_MAX = 100_000;
-		// `EXPANSION_MAX` caps the *number* of expansions, but not their length. An
-		// input like `'{a,b}'.repeat(1500)` stays under that count - its output is
-		// truncated to 100k results - while making every result ~1500 characters
-		// long. The result set, and the intermediate arrays built while combining
-		// brace sets, then grow large enough to exhaust memory and crash the process
-		// (CVE-2026-14257). `EXPANSION_MAX_LENGTH` bounds the total number of
-		// characters the accumulator may hold at any point, so memory stays flat no
-		// matter how many brace groups are chained. The limit sits well above any
-		// realistic expansion (100k results hitting `EXPANSION_MAX` measure ~1M
-		// characters) so legitimate input is unaffected.
-		exports.EXPANSION_MAX_LENGTH = 4_000_000;
-		// `expand_` recurses once per level of brace *nesting* - both when expanding a
-		// set's comma members and when re-wrapping a set whose body is a single part.
-		// The CVE-2026-14257 fix made the *tail* iterative (recursion on `m.post`, one
-		// level per chained group), which left nesting depth unbounded: about 3,100
-		// levels of `{{{...a,b...}}}` - only ~6KB of input - exhausted the native stack
-		// and crashed the process. `EXPANSION_MAX_DEPTH` bounds how deep the parser
-		// will follow nesting. It sits far above any realistic pattern and well below
-		// the depth at which the stack runs out.
-		exports.EXPANSION_MAX_DEPTH = 1_000;
-		// Bash keeps a quirk where a brace group followed by a comma set still expands
-		// (`{a},b}`). The parser implements it by rewriting the string and restarting
-		// the scan, absorbing one `}` per pass. `n` trailing braces therefore cost `n`
-		// full passes over a string that itself grows by one `escClose` sentinel each
-		// time - quadratic in `n`, with a ~26x constant from the sentinel's length.
-		// 128KB of `'{a}' + '}'.repeat(n) + ',z}'` blocked the event loop for 27
-		// seconds to produce two results. `EXPANSION_MAX_REWRITES` bounds how many
-		// times the scan may restart. Real `{a},b}` input needs a handful.
-		exports.EXPANSION_MAX_REWRITES = 1_000;
-		// `EXPANSION_MAX_STEPS` bounds the work one `expand` call does, which `max`,
-		// `maxLength` and `maxDepth` don't: nested sets are rescanned at every level
-		// and chained groups each rebuild up to `max` results, so 2KB of input could
-		// block the event loop for over 30 seconds. Each character scanned, result
-		// built and sequence value generated is a step, and each `expand_` call costs
-		// `CALL_STEPS` more. Past the budget, the set being expanded and everything
-		// after it stay literal. A glob needs a few hundred steps, and nesting all the
-		// way to `EXPANSION_MAX_DEPTH` about 4M.
-		exports.EXPANSION_MAX_STEPS = 20_000_000;
-		// What one `expand_` call costs on top of what it scans and builds. Setting
-		// one up takes about as long as scanning 16 characters, and a set whose
-		// results are wrapped to be expanded again makes one call per result, each
-		// scanning and building next to nothing: 64KB of
-		// `('{{' + ','.repeat(316) + '}{' + ','.repeat(316) + '}}').repeat(n)` made
-		// 4M such calls, which spent the budget three times as slowly as anything
-		// else.
-		const CALL_STEPS = 16;
-		function numeric(str) {
-		    return !isNaN(str) ? parseInt(str, 10) : str.charCodeAt(0);
-		}
-		function escapeBraces(str) {
-		    if (str.indexOf('\\') === -1) {
-		        return str;
-		    }
-		    return str
-		        .replace(slashPattern, escSlash)
-		        .replace(openPattern, escOpen)
-		        .replace(closePattern, escClose)
-		        .replace(commaPattern, escComma)
-		        .replace(periodPattern, escPeriod);
-		}
-		function unescapeBraces(str) {
-		    if (str.indexOf('\0') === -1) {
-		        return str;
-		    }
-		    return str
-		        .replace(escSlashPattern, '\\')
-		        .replace(escOpenPattern, '{')
-		        .replace(escClosePattern, '}')
-		        .replace(escRewrittenClosePattern, '}')
-		        .replace(escCommaPattern, ',')
-		        .replace(escPeriodPattern, '.');
-		}
-		// Like `target.push(...items)` but doesn't overflow the stack
-		function pushAll(target, items) {
-		    for (let i = 0; i < items.length; i++) {
-		        target.push(items[i]);
-		    }
-		}
-		// The length `str` will have once unescaped, which is what `maxLength` bounds.
-		// Each sentinel stands for one character but is about 25 long, so counting it
-		// as is truncated escaped input far below the limit. A string can only hold a
-		// sentinel if escaping or the rewrite put one in; otherwise its length is
-		// taken as is, since searching it would flatten every concatenated result.
-		function unescapedLength(str, budget) {
-		    return budget.escaped || budget.rewrote ?
-		        unescapeBraces(str).length
-		        : str.length;
-		}
-		// `balanced`, run on `masked` (see `maskUnmatchedOpens`), sliced from `str`
-		// and charged for the characters it walks: up to the group's `}`, or the
-		// whole string when there is no match or unmatched `{` come first, which
-		// `unmatched` then flags for masking. Once a call overdraws the budget, it
-		// and every later one return undefined, so the rest stays literal.
-		function balancedWithBudget(str, masked, budget) {
-		    if (budget.remaining < 0) {
-		        return undefined;
-		    }
-		    const r = (0, balanced_match_1.range)('{', '}', masked);
-		    const unmatched = r !== undefined && masked.indexOf('{') < r[0];
-		    budget.remaining -= r && !unmatched ? r[1] + 1 : str.length;
-		    if (!r || budget.remaining < 0) {
-		        return undefined;
-		    }
-		    return {
-		        end: r[1],
-		        pre: str.slice(0, r[0]),
-		        body: str.slice(r[0] + 1, r[1]),
-		        post: str.slice(r[1] + 1),
-		        unmatched,
-		    };
-		}
-		// `masked` with every `{` that has no matching `}` swapped for a `\0`, which
-		// keeps the length, so a scan of it still lines up with the string it was
-		// made from. Such a `{` is literal either way, but `balanced` only learns that
-		// one is unmatched by reading to the end of the string, so with one at the
-		// head of every group (`'{a,{b,c}'.repeat(n)`) each scan read the rest of the
-		// input. That was quadratic, and once the step budget charged for it, it ran
-		// out partway through and left the rest literal. A scan of the masked copy
-		// stops at the group's `}`. It is one pass, charged as such.
-		function maskUnmatchedOpens(masked, budget) {
-		    budget.remaining -= masked.length;
-		    const open = [];
-		    for (let i = 0; i < masked.length; i++) {
-		        const c = masked.charCodeAt(i);
-		        if (c === 0x7b) {
-		            open.push(i);
-		        }
-		        else if (c === 0x7d && open.length) {
-		            open.pop();
-		        }
-		    }
-		    let out = '';
-		    let last = 0;
-		    for (let i = 0; i < open.length; i++) {
-		        const at = open[i];
-		        out += masked.slice(last, at) + '\0';
-		        last = at + 1;
-		    }
-		    return out + masked.slice(last);
-		}
-		// Whether `str` has a `,` not followed by another `,`, with a `}` after it on
-		// the same line - what `/,(?!,).*\}/.test(str)` asks, answered in one pass from
-		// the end. The regex tries every `,` and backtracks through the rest of its
-		// line from each, which is quadratic, and the `{a},b}` rewrite asks again on
-		// every pass. Like a scan, it is charged for the whole string and refused if
-		// that overdraws the budget.
-		function commaSetFollows(str, budget) {
-		    budget.remaining -= str.length;
-		    if (budget.remaining < 0) {
-		        return false;
-		    }
-		    // Whether a `}` follows the current position before the line ends
-		    let close = false;
-		    for (let i = str.length - 1; i >= 0; i--) {
-		        const c = str.charCodeAt(i);
-		        if (c === 0x7d) {
-		            close = true;
-		        }
-		        else if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) {
-		            // A line terminator, which `.` does not match
-		            close = false;
-		        }
-		        else if (c === 0x2c && close && str.charCodeAt(i + 1) !== 0x2c) {
-		            return true;
-		        }
-		    }
-		    return false;
-		}
-		const numericSequencePattern = /^[-+]?\d+\.\.[-+]?\d+(?:\.\.[-+]?\d+)?$/;
-		const alphaSequencePattern = /^[a-zA-Z]\.\.[a-zA-Z](?:\.\.[-+]?\d+)?$/;
-		// Inspect the body of a group that is neither a sequence nor a comma set
-		// (so `body` has balanced braces and no `,`), charged against `budget`:
-		// - `'topLevelSeq'`: `body` has a top-level `..` not directly before `}`
-		//   (including a `}` escaped by the `{a},b}` rewrite). In bash's
-		//   `brace_gobbler`, such a group closes at its own `}` and stays literal
-		//   along with anything nested in it.
-		// - `'nestedSeq'`: no top-level `..`, and `body` holds a nested valid
-		//   sequence reachable within `maxInnerDepth` (not preceded by `$` and not
-		//   inside an enclosing group whose own body has a top-level `..`).
-		// - `'none'`: neither, so the group cannot expand anything inside it.
-		function scanLiteralBody(body, maxInnerDepth, budget) {
-		    if (body.indexOf('..') === -1) {
-		        return 'none';
-		    }
-		    budget.remaining -= body.length;
-		    if (budget.remaining < 0) {
-		        // Budget exhausted; caller checks `budget.remaining < 0` before using this.
-		        return 'none';
-		    }
-		    const frames = [];
-		    let hasNested = false;
-		    for (let i = 0; i < body.length; i++) {
-		        const c = body.charCodeAt(i);
-		        if (c === 0x7b) {
-		            const top = frames[frames.length - 1];
-		            if (top) {
-		                top.hasChild = true;
-		            }
-		            frames.push({
-		                start: i,
-		                dollar: i > 0 && body.charCodeAt(i - 1) === 0x24,
-		                hasChild: false,
-		                hasSeqDots: false,
-		                hasValid: false,
-		            });
-		        }
-		        else if (c === 0x7d) {
-		            const frame = frames.pop();
-		            // `body` has balanced braces, so `frames` is non-empty here.
-		            /* c8 ignore start */
-		            if (!frame) {
-		                continue;
-		            }
-		            /* c8 ignore stop */
-		            const frameDepth = frames.length + 1;
-		            let expands = false;
-		            if (!frame.dollar) {
-		                if (frame.hasChild) {
-		                    expands = !frame.hasSeqDots && frame.hasValid;
-		                }
-		                else if (frame.hasSeqDots && frameDepth <= maxInnerDepth) {
-		                    const inner = body.slice(frame.start + 1, i);
-		                    expands =
-		                        numericSequencePattern.test(inner) ||
-		                            alphaSequencePattern.test(inner);
-		                }
-		            }
-		            if (expands) {
-		                const parent = frames[frames.length - 1];
-		                if (parent) {
-		                    parent.hasValid = true;
-		                }
-		                else {
-		                    hasNested = true;
-		                }
-		            }
-		        }
-		        else if (c === 0x2e && body.charCodeAt(i + 1) === 0x2e) {
-		            const top = frames[frames.length - 1];
-		            if (!top) {
-		                if (i + 2 < body.length &&
-		                    !body.startsWith(escRewrittenClose, i + 2)) {
-		                    return 'topLevelSeq';
-		                }
-		            }
-		            else if (body.charCodeAt(i + 2) !== 0x7d &&
-		                !body.startsWith(escRewrittenClose, i + 2)) {
-		                top.hasSeqDots = true;
-		            }
-		        }
-		    }
-		    return hasNested ? 'nestedSeq' : 'none';
-		}
-		// Bash closes a group at a later `}` when a top-level `,` or `..` (not
-		// directly before `}`) comes first (`{a}..{1..2}}`). Returns the index of that
-		// `}`, or -1 if none is found. Charged for the prefix scanned; overdrawing
-		// leaves `budget.remaining` negative so the caller keeps the rest literal.
-		function runsPast(str, budget) {
-		    const limit = Math.min(str.length, budget.remaining + 1);
-		    let depth = 0;
-		    let separated = false;
-		    for (let i = 0; i < limit; i++) {
-		        const c = str.charCodeAt(i);
-		        if (c === 0x7b) {
-		            depth++;
-		        }
-		        else if (c === 0x7d) {
-		            if (depth > 0) {
-		                depth--;
-		            }
-		            else if (separated) {
-		                budget.remaining -= i + 1;
-		                return i;
-		            }
-		        }
-		        else if (depth === 0) {
-		            if (c === 0x2c ||
-		                (c === 0x2e &&
-		                    str.charCodeAt(i + 1) === 0x2e &&
-		                    str.charCodeAt(i + 2) !== 0x7d &&
-		                    !str.startsWith(escRewrittenClose, i + 2))) {
-		                separated = true;
-		            }
-		        }
-		    }
-		    budget.remaining -= str.length;
-		    return -1;
-		}
-		/**
-		 * Basically just str.split(","), but handling cases
-		 * where we have nested braced sections, which should be
-		 * treated as individual members, like {a,{b,c},d}
-		 *
-		 * Returns `undefined` if the step budget runs out before the whole set is
-		 * split, since splitting what is left on every comma would tear apart the
-		 * nested sets it still holds.
-		 */
-		function parseCommaParts(str, budget) {
-		    const parts = [];
-		    // Walk the brace groups iteratively. Recursing on `post` once per group let a
-		    // chain of them exhaust the stack - the parsing-side counterpart to
-		    // the `expand_` overflow fixed for CVE-2026-14257, and not something `max` or
-		    // `maxLength` can bound, since it happens before expansion.
-		    //
-		    // The part the next chunk continues
-		    let carry = '';
-		    for (;;) {
-		        // A set's body holds no unmatched `{`, so there is nothing to mask.
-		        const m = balancedWithBudget(str, str, budget);
-		        if (budget.remaining < 0) {
-		            return undefined;
-		        }
-		        if (!m) {
-		            const tail = str.split(',');
-		            tail[0] = carry + tail[0];
-		            pushAll(parts, tail);
-		            return parts;
-		        }
-		        const { pre, body, post } = m;
-		        const p = pre.split(',');
-		        p[0] = carry + p[0];
-		        p[p.length - 1] += '{' + body + '}';
-		        if (!post.length) {
-		            pushAll(parts, p);
-		            return parts;
-		        }
-		        carry = p.pop();
-		        pushAll(parts, p);
-		        str = post;
-		    }
-		}
-		// An option that is left out, or that is NaN, gets its default. Every
-		// comparison against NaN is false, so a NaN bound would never be reached:
-		// `{ maxSteps: NaN }` let 15KB of input block the event loop for 16 seconds,
-		// and `{ maxDepth: NaN }` overflowed the stack again (CVE-2026-102278). Pass
-		// `Infinity` to lift a bound.
-		function bound(value, fallback) {
-		    return value === undefined || isNaN(value) ? fallback : value;
-		}
-		function expand(str, options = {}) {
-		    if (!str) {
-		        return [];
-		    }
-		    const max = bound(options.max, exports.EXPANSION_MAX);
-		    const maxLength = bound(options.maxLength, exports.EXPANSION_MAX_LENGTH);
-		    const maxDepth = bound(options.maxDepth, exports.EXPANSION_MAX_DEPTH);
-		    const maxRewrites = bound(options.maxRewrites, exports.EXPANSION_MAX_REWRITES);
-		    const maxSteps = bound(options.maxSteps, exports.EXPANSION_MAX_STEPS);
-		    // I don't know why Bash 4.3 does this, but it does.
-		    // Anything starting with {} will have the first two bytes preserved
-		    // but *only* at the top level, so {},a}b will not expand to anything,
-		    // but a{},b}c will be expanded to [a}c,abc].
-		    // One could argue that this is a bug in Bash, but since the goal of
-		    // this module is to match Bash's rules, we escape a leading {}
-		    if (str.slice(0, 2) === '{}') {
-		        str = '\\{\\}' + str.slice(2);
-		    }
-		    const escaped = escapeBraces(str);
-		    const budget = {
-		        remaining: maxSteps,
-		        rewrote: false,
-		        escaped: escaped !== str,
-		    };
-		    const out = expand_(escaped, max, maxLength, maxDepth, 0, maxRewrites, budget, true);
-		    // A sentinel can only come from escaping or from the `{a},b}` rewrite (input
-		    // cannot hold one, since each has a random part), and every result is built
-		    // from the escaped string, braces, commas and sequence values, so with
-		    // neither there is nothing to unescape.
-		    if (escaped === str && !budget.rewrote) {
-		        return out;
-		    }
-		    return out.map(unescapeBraces);
-		}
-		function embrace(str) {
-		    return '{' + str + '}';
-		}
-		function isPadded(el) {
-		    return /^-?0\d/.test(el);
-		}
-		function lte(i, y) {
-		    return i <= y;
-		}
-		function gte(i, y) {
-		    return i >= y;
-		}
-		// Build `{ acc[a] + pre + values[v] }` for every combination, capping the
-		// number of results at `max` and the total number of characters at `maxLength`.
-		// This is the one place output grows, so bounding it here keeps the single
-		// accumulator - and therefore memory - flat regardless of how many brace groups
-		// are combined (CVE-2026-14257). Each result built is a step, since `max` and
-		// `maxLength` bound one combination, not how many brace groups are combined.
-		// Once a string can hold a sentinel, its length is no longer its output length,
-		// and measuring `acc` again for every brace group would be quadratic. So from
-		// then on the output length of each result is pushed onto `lengths`, and is
-		// read back from `accLengths` when `acc` is combined in turn. A string in `acc`
-		// that has none there was built before any sentinel could be in it.
-		function combine(acc, accLengths, pre, values, max, maxLength, dropEmpties, budget, lengths = []) {
-		    const out = [];
-		    let length = 0;
-		    // Bash drops empty results at the top level, and they don't count against
-		    // `max`, so `max` bounds the number of *kept* results. Only an empty
-		    // `acc[a] + pre` can make one, so for those the empty values are skipped
-		    // without being visited. Visiting them one at a time let a set of empties
-		    // cost `acc.length * values.length` while keeping nothing.
-		    let nonEmpty;
-		    const measure = budget.escaped || budget.rewrote;
-		    const preLength = unescapedLength(pre, budget);
-		    // The output length of each value, measured the first time it is used rather
-		    // than once for every prefix it is combined with.
-		    const valueLengths = [];
-		    const nonEmptyLengths = [];
-		    outer: for (let a = 0; a < acc.length; a++) {
-		        const prefix = acc[a] + pre;
-		        const prefixLength = measure ?
-		            (accLengths[a] ?? acc[a].length) + preLength
-		            : prefix.length;
-		        let vs = values;
-		        let vLengths = valueLengths;
-		        if (dropEmpties && !prefix) {
-		            if (!nonEmpty)
-		                nonEmpty = values.filter(v => v);
-		            vs = nonEmpty;
-		            vLengths = nonEmptyLengths;
-		        }
-		        for (let v = 0; v < vs.length; v++) {
-		            if (out.length >= max)
-		                break outer;
-		            const value = vs[v];
-		            const valueLength = measure ?
-		                (vLengths[v] ??= unescapeBraces(value).length)
-		                : value.length;
-		            const expansionLength = prefixLength + valueLength;
-		            if (length + expansionLength > maxLength)
-		                break outer;
-		            out.push(prefix + value);
-		            if (measure)
-		                lengths.push(expansionLength);
-		            length += expansionLength;
-		        }
-		    }
-		    budget.remaining -= out.length;
-		    return out;
-		}
-		// The expansion values of a single numeric (`1..5`) or alphabetic (`a..e..2`)
-		// sequence body, or `undefined` if the step budget runs out generating them.
-		function expandSequence(body, isAlphaSequence, max, maxLength, budget) {
-		    const n = body.split(/\.\./);
-		    const N = [];
-		    // A sequence body always splits into two or three parts, but the compiler
-		    // can't know that.
-		    /* c8 ignore start */
-		    if (n[0] === undefined || n[1] === undefined) {
-		        return N;
-		    }
-		    /* c8 ignore stop */
-		    const x = numeric(n[0]);
-		    const y = numeric(n[1]);
-		    const width = Math.max(n[0].length, n[1].length);
-		    let incr = n.length === 3 && n[2] !== undefined ?
-		        Math.max(Math.abs(numeric(n[2])), 1)
-		        : 1;
-		    let test = lte;
-		    const reverse = y < x;
-		    if (reverse) {
-		        incr *= -1;
-		        test = gte;
-		    }
-		    // Like Bash, only the endpoints set the width: `{1..10..02}` is `1 3 5 7 9`.
-		    const pad = isPadded(n[0]) || isPadded(n[1]);
-		    // A padded value is built a character at a time to `width`, which the input
-		    // sets, so it costs one step per character: 64KB of
-		    // `('{' + '0'.repeat(100) + '..99999}').repeat(n)` took 7 seconds charged
-		    // one step per value.
-		    const cost = pad ? width : 1;
-		    let length = 0;
-		    for (let i = x; test(i, y) && N.length < max; i += incr) {
-		        // Each value is a step. `max` and `maxLength` bound one sequence, but a
-		        // chain of them still generated up to `max` values each, however few
-		        // combining could keep.
-		        budget.remaining -= cost;
-		        if (budget.remaining < 0) {
-		            return undefined;
-		        }
-		        let c;
-		        if (isAlphaSequence) {
-		            c = String.fromCharCode(i);
-		            if (c === '\\') {
-		                c = '';
-		            }
-		        }
-		        else {
-		            c = String(i);
-		            if (pad) {
-		                const need = width - c.length;
-		                if (need > 0) {
-		                    const z = new Array(need + 1).join('0');
-		                    if (i < 0) {
-		                        c = '-' + z + c.slice(1);
-		                    }
-		                    else {
-		                        c = z + c;
-		                    }
-		                }
-		            }
-		        }
-		        if (length + c.length > maxLength)
-		            break;
-		        N.push(c);
-		        length += c.length;
-		    }
-		    return N;
-		}
-		function expand_(str, max, maxLength, maxDepth, depth, maxRewrites, budget, isTop) {
-		    // An overdraft here makes the first scan refuse, so `str` stays literal.
-		    budget.remaining -= CALL_STEPS;
-		    // Too deeply nested to keep following: treat the rest as literal, the same
-		    // way a group that cannot expand is already handled. Truncating rather than
-		    // throwing keeps `expand` total, matching `max` and `maxLength`.
-		    if (depth > maxDepth) {
-		        return [str];
-		    }
-		    // Consume the string's top-level brace groups left to right, threading a
-		    // running set of combined prefixes (`acc`). Expanding the tail iteratively -
-		    // rather than recursing on `m.post` once per group - keeps the native stack
-		    // depth constant, so deeply chained input (`'{a,b}'.repeat(3000)`) can no
-		    // longer overflow the stack, and leaves a single accumulator whose size
-		    // `maxLength` bounds directly (CVE-2026-14257).
-		    let acc = [''];
-		    let accLengths = [];
-		    // Bash drops empty results, but only when the *first* top-level group is a
-		    // comma set - a sequence like `{a..\}` may legitimately yield ''. The drop
-		    // is on the final strings, so it is applied to whichever `combine` produces
-		    // them (the one with no brace set left in the tail).
-		    // How many times the `{a},b}` rewrite below has restarted the scan. Each pass
-		    // re-reads the whole string, so leaving this unbounded is quadratic.
-		    let rewrites = 0;
-		    let dropEmpties = false;
-		    let firstGroup = true;
-		    // `str` with its unmatched `{` masked, once a scan has run into them
-		    let masked = str;
-		    // Each suffix check stays false for every later tail once it fails once.
-		    let noCommaSet = false;
-		    let noRunsPast = false;
-		    // Literal text joined onto the next prefix, as in `{a}{1..3}`.
-		    let pending = '';
-		    for (;;) {
-		        const m = balancedWithBudget(str, masked, budget);
-		        // No brace set left, or no step budget left to look for one: the rest of
-		        // the string is literal.
-		        if (!m) {
-		            const tail = pending + str;
-		            return combine(acc, accLengths, tail, [''], max, maxLength, dropEmpties, budget);
-		        }
-		        if (m.unmatched) {
-		            masked = maskUnmatchedOpens(masked, budget);
-		        }
-		        // no need to expand pre, since it is guaranteed to be free of brace-sets
-		        const pre = pending + m.pre;
-		        // This set and the rest of the string, literal: for a set that cannot
-		        // expand, and for one the step budget runs out on. Once it is overdrawn,
-		        // every set still being expanded, at every level, stays literal like this -
-		        // otherwise each level above would go on combining, and wrapping and
-		        // expanding again, results the budget was too small for.
-		        const literal = () => combine(acc, accLengths, pre + '{' + m.body + '}' + m.post, [''], max, maxLength, dropEmpties, budget);
-		        // Test `m.pre`, not `pre`: `pre` carries every literal group so far.
-		        if (/\$$/.test(m.pre)) {
-		            pending = '';
-		            const lengths = [];
-		            acc = combine(acc, accLengths, pre + '{' + m.body + '}', [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
-		            accLengths = lengths;
-		            firstGroup = false;
-		            if (!m.post.length)
-		                break;
-		            str = m.post;
-		            masked = masked.slice(m.end + 1);
-		            continue;
-		        }
-		        const isNumericSequence = numericSequencePattern.test(m.body);
-		        const isAlphaSequence = alphaSequencePattern.test(m.body);
-		        const isSequence = isNumericSequence || isAlphaSequence;
-		        const isOptions = m.body.indexOf(',') >= 0;
-		        if (!isSequence && !isOptions) {
-		            const bodyInfo = scanLiteralBody(m.body, maxDepth - depth, budget);
-		            if (budget.remaining < 0) {
-		                return literal();
-		            }
-		            // {a},b}, and a group bash would close later than this `}`. A body that
-		            // already has a top-level `..` (not directly before `}`) closes at its
-		            // own `}` in bash, so it skips both checks.
-		            if (m.post.length && bodyInfo !== 'topLevelSeq') {
-		                if (!noCommaSet && rewrites < maxRewrites) {
-		                    if (commaSetFollows(m.post, budget)) {
-		                        rewrites++;
-		                        budget.rewrote = true;
-		                        str = m.pre + '{' + m.body + escRewrittenClose + m.post;
-		                        // Taking a `}` away never gives an unmatched `{` a partner, so what
-		                        // is masked stays unmatched. The `{` it closed can be left without
-		                        // one, and the next scan masks it.
-		                        masked =
-		                            masked.slice(0, m.end) +
-		                                escRewrittenClose +
-		                                masked.slice(m.end + 1);
-		                        isTop = true;
-		                        continue;
-		                    }
-		                    if (budget.remaining < 0) {
-		                        return literal();
-		                    }
-		                    noCommaSet = true;
-		                }
-		                if (!noRunsPast) {
-		                    const past = runsPast(m.post, budget);
-		                    if (budget.remaining < 0) {
-		                        return literal();
-		                    }
-		                    if (past >= 0) {
-		                        firstGroup = false;
-		                        pending = pre + '{' + m.body + '}' + m.post.slice(0, past + 1);
-		                        str = m.post.slice(past + 1);
-		                        masked = masked.slice(m.end + 1 + past + 1);
-		                        continue;
-		                    }
-		                    noRunsPast = true;
-		                }
-		            }
-		            // The group is not a set or a sequence, but bash still expands valid
-		            // sequences nested in it and keeps its braces: {a{1..2}} ==> {a1} {a2}.
-		            // A body with a top-level `..` stays literal, as {{1..2}..3} does in
-		            // bash. Only recurse when `scanLiteralBody` found an expandable nested
-		            // sequence, so deep nests with no valid sequence aren't rescanned at
-		            // every level.
-		            if (bodyInfo === 'nestedSeq') {
-		                const inner = expand_(m.body, max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
-		                // The step budget ran out expanding the body.
-		                if (budget.remaining < 0) {
-		                    return literal();
-		                }
-		                pending = '';
-		                firstGroup = false;
-		                const lengths = [];
-		                const next = combine(acc, accLengths, pre, inner.map(embrace), max, maxLength, dropEmpties && !m.post.length, budget, lengths);
-		                // The step budget ran out combining the body's results in.
-		                if (budget.remaining < 0) {
-		                    return literal();
-		                }
-		                acc = next;
-		                accLengths = lengths;
-		                if (!m.post.length)
-		                    break;
-		                str = m.post;
-		                masked = masked.slice(m.end + 1);
-		                continue;
-		            }
-		            // Nothing in this group expands, but the groups after it still can.
-		            firstGroup = false;
-		            pending = pre + '{' + m.body + '}';
-		            str = m.post;
-		            masked = masked.slice(m.end + 1);
-		            continue;
-		        }
-		        pending = '';
-		        if (firstGroup) {
-		            dropEmpties = isTop && !isSequence;
-		            firstGroup = false;
-		        }
-		        let values;
-		        if (isSequence) {
-		            values = expandSequence(m.body, isAlphaSequence, max, maxLength, budget);
-		            if (!values) {
-		                return literal();
-		            }
-		        }
-		        else {
-		            let n = parseCommaParts(m.body, budget);
-		            // The step budget ran out partway through the set.
-		            if (!n) {
-		                return literal();
-		            }
-		            if (n.length === 1 && n[0] !== undefined) {
-		                // x{{a,b}}y ==> x{a}y x{b}y
-		                n = expand_(n[0], max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false).map(embrace);
-		                // The step budget ran out expanding the set's only part.
-		                if (budget.remaining < 0) {
-		                    return literal();
-		                }
-		                //XXX is this necessary? Can't seem to hit it in tests.
-		                /* c8 ignore start */
-		                if (n.length === 1) {
-		                    const lengths = [];
-		                    const next = combine(acc, accLengths, pre + n[0], [''], max, maxLength, dropEmpties && !m.post.length, budget, lengths);
-		                    if (budget.remaining < 0) {
-		                        return literal();
-		                    }
-		                    acc = next;
-		                    accLengths = lengths;
-		                    if (!m.post.length)
-		                        break;
-		                    str = m.post;
-		                    masked = masked.slice(m.end + 1);
-		                    continue;
-		                }
-		                /* c8 ignore stop */
-		            }
-		            // Values that `combine` is going to drop as empty produce no result, so
-		            // they must not count against `max` - otherwise `{a,,b}` with `max: 2`
-		            // would stop at `['a', '']` and yield one result instead of two. Skipping
-		            // them outright keeps `values` bounded while leaving `max` a bound on
-		            // *kept* results.
-		            let dropsEmpties = dropEmpties && !m.post.length && !pre;
-		            for (let d = 0; dropsEmpties && d < acc.length; d++) {
-		                if (acc[d]) {
-		                    dropsEmpties = false;
-		                }
-		            }
-		            values = [];
-		            let valuesLength = 0;
-		            outer: for (let j = 0; j < n.length; j++) {
-		                const expanded = expand_(n[j], max, maxLength, maxDepth, depth + 1, maxRewrites, budget, false);
-		                // The step budget ran out expanding a member.
-		                if (budget.remaining < 0) {
-		                    return literal();
-		                }
-		                for (let k = 0; k < expanded.length; k++) {
-		                    const v = expanded[k];
-		                    if (dropsEmpties && !v)
-		                        continue;
-		                    const vLength = unescapedLength(v, budget);
-		                    if (values.length >= max || valuesLength + vLength > maxLength) {
-		                        break outer;
-		                    }
-		                    values.push(v);
-		                    valuesLength += vLength;
-		                }
-		            }
-		        }
-		        const lengths = [];
-		        const next = combine(acc, accLengths, pre, values, max, maxLength, dropEmpties && !m.post.length, budget, lengths);
-		        // The step budget ran out combining the set's values in.
-		        if (budget.remaining < 0) {
-		            return literal();
-		        }
-		        acc = next;
-		        accLengths = lengths;
-		        if (!m.post.length)
-		            break;
-		        str = m.post;
-		        masked = masked.slice(m.end + 1);
-		    }
-		    return acc;
-		}
-		
-	} (commonjs$2));
-	return commonjs$2;
-}
-
-var commonjs = {};
-
-var numericRange = {};
-
-var hasRequiredNumericRange;
-
-function requireNumericRange () {
-	if (hasRequiredNumericRange) return numericRange;
-	hasRequiredNumericRange = 1;
-	Object.defineProperty(numericRange, "__esModule", { value: true });
-	numericRange.numericRange = void 0;
-	// One digit, or a class of digits from a to b.
-	const digit = (a, b) => a === b
-	    ? { t: 'lit', ch: String(a) }
-	    : { t: 'class', re: new RegExp(`^[${a}-${b}]$`) };
-	const prefix = (d, alts) => alts.map(s => [digit(d, d), ...s]);
-	// The digit strings from a to b, which have the same length.
-	const fixed = (a, b) => {
-	    // Take off the equal leading digits in one step. Then the depth of
-	    // the recursion is at most the number of digits in b without its
-	    // leading zeros, however long the padding is.
-	    let i = 0;
-	    while (i < a.length && a[i] === b[i])
-	        i++;
-	    if (i) {
-	        const head = Array.from(a.slice(0, i), d => digit(+d, +d));
-	        return fixed(a.slice(i), b.slice(i)).map(s => [...head, ...s]);
-	    }
-	    if (!a)
-	        return [[]];
-	    let lo = +a[0];
-	    let hi = +b[0];
-	    const ra = a.slice(1);
-	    const rb = b.slice(1);
-	    const zeros = '0'.repeat(ra.length);
-	    const nines = '9'.repeat(ra.length);
-	    const out = [];
-	    if (ra !== zeros)
-	        out.push(...prefix(lo++, fixed(ra, nines)));
-	    const last = rb === nines ? [] : prefix(hi--, fixed(zeros, rb));
-	    if (lo <= hi) {
-	        out.push([digit(lo, hi), ...Array.from(ra, () => digit(0, 9))]);
-	    }
-	    out.push(...last);
-	    return out;
-	};
-	// The numbers from a to b, where 0 <= a <= b. If width is set, each
-	// one has leading zeros to make it that many digits.
-	const nonneg = (a, b, width) => {
-	    if (width) {
-	        return fixed(String(a).padStart(width, '0'), String(b).padStart(width, '0'));
-	    }
-	    const out = [];
-	    for (let len = String(a).length; len <= String(b).length; len++) {
-	        const lo = Math.max(a, len === 1 ? 0 : 10 ** (len - 1));
-	        const hi = Math.min(b, 10 ** len - 1);
-	        out.push(...fixed(String(lo), String(hi)));
-	    }
-	    return out;
-	};
-	/**
-	 * The strings that the bash brace expansion `{lo..hi}` makes, as
-	 * the alternatives of an `@(...)` extglob. Each one is a sequence of
-	 * digits and digit classes, so there are only a few of them, even for
-	 * a large range.
-	 *
-	 * If either end has a leading zero, such as `{01..10}`, each number
-	 * has leading zeros to make it as long as the longer end, counting a
-	 * `-` sign. So `{-05..3}` makes `-05` to `-01`, then `000` to `003`.
-	 *
-	 * Returns undefined if either end is not a safe integer.
-	 */
-	const numericRange$1 = (loStr, hiStr) => {
-	    let lo = Number(loStr);
-	    let hi = Number(hiStr);
-	    if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi))
-	        return;
-	    if (lo > hi)
-	        [lo, hi] = [hi, lo];
-	    const padded = /^-?0\d/.test(loStr) || /^-?0\d/.test(hiStr);
-	    const width = padded ? Math.max(loStr.length, hiStr.length) : 0;
-	    const out = [];
-	    if (lo < 0) {
-	        const neg = nonneg(Math.max(-hi, 1), -lo, width && width - 1);
-	        out.push(...neg.map(s => [{ t: 'lit', ch: '-' }, ...s]));
-	    }
-	    if (hi >= 0)
-	        out.push(...nonneg(Math.max(lo, 0), hi, width));
-	    return out;
-	};
-	numericRange.numericRange = numericRange$1;
-	
-	return numericRange;
-}
-
-var parseClass = {};
-
-var hasRequiredParseClass;
-
-function requireParseClass () {
-	if (hasRequiredParseClass) return parseClass;
-	hasRequiredParseClass = 1;
-	// translate the various posix character classes into unicode properties
-	// this works across all unicode locales
-	Object.defineProperty(parseClass, "__esModule", { value: true });
-	parseClass.parseClass = void 0;
-	// { <posix class>: [<translation>, negated]
-	const posixClasses = {
-	    '[:alnum:]': ['\\p{L}\\p{Nl}\\p{Nd}'],
-	    '[:alpha:]': ['\\p{L}\\p{Nl}'],
-	    '[:ascii:]': ['\\x' + '00-\\x' + '7f'],
-	    '[:blank:]': ['\\p{Zs}\\t'],
-	    '[:cntrl:]': ['\\p{Cc}'],
-	    '[:digit:]': ['\\p{Nd}'],
-	    '[:graph:]': ['\\p{Z}\\p{C}', true],
-	    '[:lower:]': ['\\p{Ll}'],
-	    '[:print:]': ['\\p{C}', true],
-	    '[:punct:]': ['\\p{P}\\p{S}'],
-	    '[:space:]': ['\\p{Z}\\t\\r\\n\\v\\f'],
-	    '[:upper:]': ['\\p{Lu}'],
-	    '[:word:]': ['\\p{L}\\p{Nl}\\p{Nd}\\p{Pc}'],
-	    '[:xdigit:]': ['A-Fa-f0-9'],
-	};
-	// only need to escape a few things inside of brace expressions
-	// escapes: [ \ ] -
-	const braceEscape = (s) => s.replace(/[[\]\\-]/g, '\\$&');
-	const noMatch = /$./;
-	// Takes a glob string at a posix brace expression. Returns a RegExp
-	// that tests one character, and the number of glob chars consumed.
-	// If the class is not closed, consumed is 0, and the `[` must be
-	// treated as a literal character.
-	// Out of order ranges are removed. If nothing is left, the RegExp
-	// is `/$./`, and the rest of the glob is consumed, so that the
-	// whole glob cannot match.
-	const parseClass$1 = (glob, position, nocase = false, form) => {
-	    // normalize one class member, if it stays one code point
-	    const norm = (c) => {
-	        const n = form ? c.normalize(form) : c;
-	        return [...n].length === 1 ? n : c;
-	    };
-	    const pos = position;
-	    // ubq: not measured: the only caller calls it at a `[`
-	    if (glob.charAt(pos) !== '[') {
-	        throw new Error('not in a brace expression');
-	    }
-	    const ranges = [];
-	    const negs = [];
-	    let i = pos + 1;
-	    let sawStart = false;
-	    let escaping = false;
-	    let negate = false;
-	    let endPos = pos;
-	    let rangeStart = '';
-	    WHILE: while (i < glob.length) {
-	        const c = String.fromCodePoint(glob.codePointAt(i));
-	        if ((c === '!' || c === '^') && i === pos + 1) {
-	            negate = true;
-	            i++;
-	            continue;
-	        }
-	        if (c === ']' && sawStart && !escaping) {
-	            endPos = i + 1;
-	            break;
-	        }
-	        sawStart = true;
-	        if (c === '\\') {
-	            if (!escaping) {
-	                escaping = true;
-	                i++;
-	                continue;
-	            }
-	            // escaped \ char, fall through and treat like normal char
-	        }
-	        if (c === '[' && !escaping) {
-	            // either a posix class, a collation equivalent, or just a [
-	            for (const [cls, [unip, neg]] of Object.entries(posixClasses)) {
-	                if (glob.startsWith(cls, i)) {
-	                    // invalid, [a-[] is fine, but not [a-[:alpha]]
-	                    if (rangeStart) {
-	                        return [noMatch, glob.length - pos];
-	                    }
-	                    i += cls.length;
-	                    if (neg)
-	                        negs.push(unip);
-	                    else
-	                        ranges.push(unip);
-	                    continue WHILE;
-	                }
-	            }
-	        }
-	        // now it's just a normal character, effectively
-	        escaping = false;
-	        const n = norm(c);
-	        if (rangeStart) {
-	            // throw this range away if it's not valid, but others
-	            // can still match.
-	            if (n.codePointAt(0) > rangeStart.codePointAt(0)) {
-	                ranges.push(braceEscape(rangeStart) + '-' + braceEscape(n));
-	            }
-	            else if (n === rangeStart) {
-	                ranges.push(braceEscape(n));
-	            }
-	            rangeStart = '';
-	            i += c.length;
-	            continue;
-	        }
-	        // now might be the start of a range.
-	        // can be either c-d or c-] or c<more...>] or c] at this point
-	        if (glob.startsWith('-]', i + c.length)) {
-	            ranges.push(braceEscape(n + '-'));
-	            i += c.length + 1;
-	            continue;
-	        }
-	        if (glob.startsWith('-', i + c.length)) {
-	            rangeStart = n;
-	            i += c.length + 1;
-	            continue;
-	        }
-	        // not the start of a range, just a single character
-	        ranges.push(braceEscape(n));
-	        i += c.length;
-	    }
-	    if (endPos < i) {
-	        // didn't see the end of the class, not a valid class,
-	        // but might still be valid as a literal match.
-	        return [noMatch, 0];
-	    }
-	    // if we got no ranges and no negates, then we have a range that
-	    // cannot possibly match anything, and that poisons the whole glob
-	    if (!ranges.length && !negs.length) {
-	        return [noMatch, glob.length - pos];
-	    }
-	    const sranges = '[' + (negate ? '^' : '') + ranges.join('') + ']';
-	    const snegs = '[' + (negate ? '' : '^') + negs.join('') + ']';
-	    const comb = '^' +
-	        (ranges.length && negs.length
-	            ? '(' + sranges + '|' + snegs + ')'
-	            : ranges.length
-	                ? sranges
-	                : snegs);
-	    return [new RegExp(comb, nocase ? 'iu' : 'u'), endPos - pos];
-	};
-	parseClass.parseClass = parseClass$1;
-	
-	return parseClass;
-}
-
-var hasRequiredCommonjs$1;
-
-function requireCommonjs$1 () {
-	if (hasRequiredCommonjs$1) return commonjs;
-	hasRequiredCommonjs$1 = 1;
-	Object.defineProperty(commonjs, "__esModule", { value: true });
-	commonjs.Matcher = void 0;
-	const numeric_range_js_1 = requireNumericRange();
-	const parse_class_js_1 = requireParseClass();
-	// the end of the pattern, or of a negated sub-pattern
-	const MATCH = { t: 'match', id: 0 };
-	const extTypes = '!?+*@';
-	const lit = (ch) => ({ t: 'lit', ch });
-	const reEscape = (s) => s.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&');
-	// a RegExp that only matches `s`, with unicode case folding
-	const newFoldRe = (s) => new RegExp(`^${reEscape(s)}$`, 'iu');
-	// foldRe for one literal char. The same chars are in most patterns,
-	// so keep them. A RegExp without the `g` or `y` flag has no state to
-	// share.
-	const foldCache = new Map();
-	const foldRe = (ch) => {
-	    let re = foldCache.get(ch);
-	    if (!re) {
-	        re = newFoldRe(ch);
-	        if (foldCache.size >= 1000)
-	            foldCache.clear();
-	        foldCache.set(ch, re);
-	    }
-	    return re;
-	};
-	const litMatch = (l, c) => {
-	    if (c === l.ch)
-	        return true;
-	    if (!l.re)
-	        return false;
-	    const code = c.charCodeAt(0);
-	    if (code >= 128)
-	        return l.re.test(c);
-	    const ascii = (l.ascii ??= new Uint8Array(128));
-	    ascii[code] ||= l.re.test(c) ? 1 : 2;
-	    return ascii[code] === 1;
-	};
-	const tokenize = (p, nocase, noext, form, mark) => {
-	    const toks = [];
-	    for (let i = 0; i < p.length;) {
-	        const c = String.fromCodePoint(p.codePointAt(i));
-	        if (mark) {
-	            // a \ before a range would only escape its first char
-	            const m = c === '\\' && p.startsWith(mark, i + 1) ? 1 : 0;
-	            if (m || c === mark) {
-	                const start = i + m + mark.length;
-	                const end = p.indexOf(mark, start);
-	                const r = /^(-?\d+)\.\.(-?\d+)$/.exec(p.slice(start, end));
-	                const alts = end !== -1 && r && (0, numeric_range_js_1.numericRange)(r[1], r[2]);
-	                if (alts) {
-	                    toks.push({ t: 'ext', type: '@', alts });
-	                    i = end + mark.length;
-	                    continue;
-	                }
-	            }
-	        }
-	        if (c === '\\') {
-	            // a trailing \ is a literal \
-	            const e = p.codePointAt(i + 1);
-	            const ch = e === undefined ? c : String.fromCodePoint(e);
-	            toks.push(lit(ch));
-	            i += 1 + ch.length;
-	            continue;
-	        }
-	        if (c === '[') {
-	            const [re, consumed] = (0, parse_class_js_1.parseClass)(p, i, nocase, form);
-	            if (consumed) {
-	                toks.push({ t: 'class', re });
-	                i += consumed;
-	                continue;
-	            }
-	        }
-	        if (!noext && extTypes.includes(c) && p[i + 1] === '(') {
-	            toks.push({ t: 'open', type: c });
-	            i += 2;
-	            continue;
-	        }
-	        toks.push(!noext && c === '|'
-	            ? { t: 'bar' }
-	            : !noext && c === ')'
-	                ? { t: 'close' }
-	                : c === '*'
-	                    ? { t: 'star' }
-	                    : c === '?'
-	                        ? { t: 'any' }
-	                        : lit(c));
-	        i += c.length;
-	    }
-	    return toks;
-	};
-	// map each open token index to the index of its close token
-	const pair = (toks) => {
-	    const pairs = new Map();
-	    const stack = [];
-	    toks.forEach((tok, i) => {
-	        if (tok.t === 'open')
-	            stack.push(i);
-	        else if (tok.t === 'close' && stack.length)
-	            pairs.set(stack.pop(), i);
-	    });
-	    return pairs;
-	};
-	// build the alternatives between start and end. An open token that
-	// is not closed is never inside a closed extglob, so bar and close
-	// tokens are only literal at the top level.
-	const build = (toks, pairs, start, end, top) => {
-	    let seq = [];
-	    const alts = [seq];
-	    for (let i = start; i < end; i++) {
-	        const tok = toks[i];
-	        const close = pairs.get(i);
-	        if (tok.t === 'open' && close !== undefined) {
-	            const sub = build(toks, pairs, i + 1, close, false);
-	            seq.push({ t: 'ext', type: tok.type, alts: sub });
-	            i = close;
-	        }
-	        else if (tok.t === 'bar' && !top) {
-	            alts.push((seq = []));
-	        }
-	        else if (tok.t === 'open') {
-	            seq.push(lit(tok.type), lit('('));
-	        }
-	        else if (tok.t === 'bar') {
-	            seq.push(lit('|'));
-	        }
-	        else if (tok.t === 'close') {
-	            seq.push(lit(')'));
-	        }
-	        else {
-	            seq.push(tok);
-	        }
-	    }
-	    return alts;
-	};
-	// normalize each run of literal chars as one string, so that a char
-	// and the combining marks after it compose (or decompose) together.
-	// Syntax is already parsed, so a char that normalizes to a syntax
-	// char (such as full-width `＊` in NFKC) stays a literal.
-	const normalize = (items, form) => {
-	    const out = [];
-	    let run = '';
-	    const flush = () => {
-	        for (const ch of run.normalize(form))
-	            out.push(lit(ch));
-	        run = '';
-	    };
-	    for (const it of items) {
-	        if (it.t === 'lit') {
-	            run += it.ch;
-	            continue;
-	        }
-	        flush();
-	        out.push(it.t === 'ext'
-	            ? { ...it, alts: it.alts.map(a => normalize(a, form)) }
-	            : it);
-	    }
-	    flush();
-	    return out;
-	};
-	// the start node, and the number of node ids. Ids are dense, from 0
-	// for the match node.
-	const compile = (items, nocase) => {
-	    let id = 1;
-	    const split = (out) => ({ t: 'split', id: id++, out });
-	    const seq = (items, next) => items.reduceRight((next, it) => item(it, next), next);
-	    const item = (it, next) => {
-	        switch (it.t) {
-	            case 'lit':
-	                const re = nocase ? foldRe(it.ch) : undefined;
-	                return { t: 'lit', id: id++, ch: it.ch, re, next };
-	            case 'any':
-	            case 'star':
-	                return { t: it.t, id: id++, next };
-	            case 'class':
-	                return { t: 'class', id: id++, re: it.re, next };
-	        }
-	        const alts = (next) => it.alts.map(a => seq(a, next));
-	        switch (it.type) {
-	            case '@':
-	                return split(alts(next));
-	            case '?':
-	                return split([next, ...alts(next)]);
-	            case '!':
-	                return { t: 'neg', id: id++, sub: split(alts(MATCH)), next };
-	        }
-	        // * and +, loop back after each match
-	        const after = split([]);
-	        const entry = split(alts(after));
-	        after.out.push(next, entry);
-	        return it.type === '*' ? after : entry;
-	    };
-	    const start = seq(items, MATCH);
-	    return [start, id];
-	};
-	// one line per node, in the order that a walk from the start
-	// reaches them. Edges point to node ids. The nodes of a negated
-	// sub-pattern are indented under their negation.
-	const show = (start) => {
-	    const lines = [];
-	    const seen = new Set();
-	    const ref = (n) => (n.t === 'match' ? 'match' : String(n.id));
-	    const walk = (n, indent) => {
-	        if (n.t === 'match' || seen.has(n))
-	            return;
-	        seen.add(n);
-	        const line = (desc) => lines.push(`${indent}${n.id}: ${desc}`);
-	        switch (n.t) {
-	            case 'split':
-	                line(`split -> ${n.out.map(ref).join(', ')}`);
-	                for (const o of n.out)
-	                    walk(o, indent);
-	                return;
-	            case 'neg':
-	                line(`!(${ref(n.sub)}) -> ${ref(n.next)}`);
-	                walk(n.sub, indent + '  ');
-	                return walk(n.next, indent);
-	            case 'lit':
-	                line(`${JSON.stringify(n.ch)} -> ${ref(n.next)}`);
-	                break;
-	            case 'class':
-	                line(`${n.re} -> ${ref(n.next)}`);
-	                break;
-	            default:
-	                line(`${n.t === 'any' ? '?' : '*'} -> ${ref(n.next)}`);
-	        }
-	        walk(n.next, indent);
-	    };
-	    walk(start, '');
-	    return [`start -> ${ref(start)}`, ...lines].join('\n');
-	};
-	// The threads at one position in the string. Each node thread is
-	// only kept once, and runs with the same state are only kept once,
-	// so that identical threads merge. The match node is not in
-	// `threads`, because it can not step. It sets `match` instead.
-	class State {
-	    // set by the Sim, to mark the nodes that this state has
-	    gen;
-	    threads = [];
-	    match = false;
-	    runs = [];
-	    // the sorted ids of the threads, with 0 for a match, once the
-	    // state is done
-	    ids = [];
-	    constructor(gen) {
-	        this.gen = gen;
-	    }
-	    // no threads, so nothing more can match
-	    get dead() {
-	        return !this.threads.length && !this.match && !this.runs.length;
-	    }
-	}
-	// The steps of the simulation in one test() call, and the most that
-	// it may take. Nested negations can make the number of distinct runs
-	// grow very fast, so without a limit, a short pattern could take
-	// minutes and GBs for one short string. Normal patterns take about 1
-	// step for each char and node.
-	let work = 0;
-	let maxWork = 0;
-	const WORK_PER_CHAR_NODE = 16;
-	const MAX_WORK = 1 << 22;
-	const tick = (n = 1) => {
-	    if ((work += n) > maxWork) {
-	        throw new RangeError('pattern is too complex to match');
-	    }
-	};
-	// true if the two states hold the same threads
-	const sameState = (a, b) => {
-	    tick();
-	    if (a.ids.length !== b.ids.length)
-	        return false;
-	    if (a.runs.length !== b.runs.length)
-	        return false;
-	    if (a.ids.some((id, i) => id !== b.ids[i]))
-	        return false;
-	    return a.runs.every(r => b.runs.some(o => o.neg === r.neg && sameState(o.state, r.state)));
-	};
-	const marks = (size) => ({
-	    has: new Float64Array(size),
-	    seen: new Float64Array(size),
-	    gen: 0,
-	});
-	class Sim {
-	    // `.` and `..` only match literal dots, even with `dot:true`
-	    dots;
-	    // the string starts with `.`, and `dot:true` is not set
-	    dotStart;
-	    #marks;
-	    constructor(dots, dotStart, marks) {
-	        this.dots = dots;
-	        this.dotStart = dotStart;
-	        this.#marks = marks;
-	    }
-	    state() {
-	        return new State(++this.#marks.gen);
-	    }
-	    // sort the ids of a state, once it has all of its threads
-	    done(state) {
-	        tick(state.threads.length + 1);
-	        state.ids = state.threads.map(n => n.id).sort((a, b) => a - b);
-	        if (state.match)
-	            state.ids.unshift(MATCH.id);
-	        return state;
-	    }
-	    // true the first time that the state walks through the node, so
-	    // that loops in the graph stop
-	    #visit(state, node) {
-	        const { seen } = this.#marks;
-	        if (seen[node.id] === state.gen)
-	            return false;
-	        seen[node.id] = state.gen;
-	        return true;
-	    }
-	    #addThread(state, node) {
-	        const { has } = this.#marks;
-	        if (has[node.id] === state.gen)
-	            return false;
-	        has[node.id] = state.gen;
-	        state.threads.push(node);
-	        return true;
-	    }
-	    // wildcards only match a leading dot if `dot:true`. In a negated
-	    // sub-pattern, this does not apply, because the negation itself
-	    // can not match a leading dot.
-	    restricted(i, top) {
-	        return top && (this.dots || (this.dotStart && i === 0));
-	    }
-	    add(state, node, i, top) {
-	        tick();
-	        switch (node.t) {
-	            case 'split':
-	                if (!this.#visit(state, node))
-	                    return;
-	                for (const o of node.out)
-	                    this.add(state, o, i, top);
-	                return;
-	            case 'neg':
-	                if (!this.#visit(state, node))
-	                    return;
-	                const sub = this.state();
-	                this.add(sub, node.sub, i, false);
-	                this.done(sub);
-	                return this.addRun(state, { t: 'run', neg: node, state: sub }, i, top);
-	            case 'star':
-	                // a * can not start a dotfile, even if it matches nothing
-	                if (this.restricted(i, top))
-	                    return;
-	                if (this.#addThread(state, node))
-	                    this.add(state, node.next, i, top);
-	                return;
-	            case 'match':
-	                state.match = true;
-	                return;
-	            default:
-	                this.#addThread(state, node);
-	        }
-	    }
-	    addRun(state, run, i, top) {
-	        for (const r of state.runs) {
-	            if (r.neg === run.neg && sameState(r.state, run.state))
-	                return;
-	        }
-	        state.runs.push(run);
-	        if (!run.state.match) {
-	            this.add(state, run.neg.next, i, top);
-	        }
-	    }
-	    // the threads after char `c`, at index `i`
-	    step(state, c, i, top) {
-	        const next = this.state();
-	        for (const th of state.threads) {
-	            switch (th.t) {
-	                case 'lit':
-	                    if (litMatch(th, c)) {
-	                        this.add(next, th.next, i + 1, top);
-	                    }
-	                    break;
-	                case 'any':
-	                    if (!this.restricted(i, top))
-	                        this.add(next, th.next, i + 1, top);
-	                    break;
-	                case 'class':
-	                    if (!this.restricted(i, top) && th.re.test(c)) {
-	                        this.add(next, th.next, i + 1, top);
-	                    }
-	                    break;
-	                case 'star':
-	                    if (!this.restricted(i, top))
-	                        this.add(next, th, i + 1, top);
-	            }
-	        }
-	        if (!this.restricted(i, top)) {
-	            for (const run of state.runs) {
-	                // a sub-pattern with no threads can not match again, so the
-	                // run stays the same
-	                if (run.state.dead) {
-	                    this.addRun(next, run, i + 1, top);
-	                    continue;
-	                }
-	                const sub = this.step(run.state, c, i, false);
-	                this.addRun(next, { t: 'run', neg: run.neg, state: sub }, i + 1, top);
-	            }
-	        }
-	        return this.done(next);
-	    }
-	}
-	// A canonical key for the threads in a state. States with the same
-	// key hold the same threads, so they match the same strings.
-	const stateKey = (state) => {
-	    // runs can share a nested state, so the key can be much longer than
-	    // the steps that made the state
-	    tick(state.ids.length + 1);
-	    const ids = state.ids.join();
-	    if (!state.runs.length)
-	        return ids;
-	    const runs = state.runs.map(r => `${r.neg.id}(${stateKey(r.state)})`);
-	    return `${ids}|${runs.sort().join('|')}`;
-	};
-	// The cache can hold about this many chars of state keys and
-	// transitions. When it is full, it is cleared, so that a pattern
-	// can not use an unbounded amount of memory.
-	const DFA_BUDGET = 1 << 18;
-	// A cache of the states that the simulation reaches, built as the
-	// matcher is used. Each char of a string is then one Map lookup,
-	// once the states that it leads to are known.
-	//
-	// The dot rules only restrict the first char of a dotfile (strings
-	// that are only `.` or `..` do not use the cache). So a dotfile
-	// starts at its own state, which takes its first step with the
-	// restriction, and every other state takes steps without it.
-	class Dfa {
-	    #start;
-	    #states = new Map();
-	    #size = 0;
-	    #plain;
-	    #dotStart;
-	    #sim;
-	    #dotSim;
-	    constructor(start, marks) {
-	        this.#start = start;
-	        this.#sim = new Sim(false, false, marks);
-	        this.#dotSim = new Sim(false, true, marks);
-	    }
-	    #make(state) {
-	        return {
-	            state,
-	            match: state.match,
-	            dead: state.dead,
-	            next: new Map(),
-	        };
-	    }
-	    #intern(state) {
-	        const key = stateKey(state);
-	        const found = this.#states.get(key);
-	        if (found)
-	            return found;
-	        if (this.#size > DFA_BUDGET)
-	            this.#clear();
-	        const d = this.#make(state);
-	        this.#states.set(key, d);
-	        this.#size += key.length + 1;
-	        return d;
-	    }
-	    #clear() {
-	        this.#states.clear();
-	        this.#size = 0;
-	        this.#plain = undefined;
-	        this.#dotStart = undefined;
-	    }
-	    start(dotStart) {
-	        if (dotStart) {
-	            if (this.#dotStart)
-	                return this.#dotStart;
-	            const state = this.#dotSim.state();
-	            this.#dotSim.add(state, this.#start, 0, true);
-	            return (this.#dotStart = this.#make(this.#dotSim.done(state)));
-	        }
-	        if (this.#plain)
-	            return this.#plain;
-	        const state = this.#sim.state();
-	        this.#sim.add(state, this.#start, 0, true);
-	        return (this.#plain = this.#intern(this.#sim.done(state)));
-	    }
-	    // the next state, after a miss in `d.ascii`
-	    next(d, c) {
-	        const code = c.charCodeAt(0);
-	        const found = code < 128 ? undefined : d.next.get(c);
-	        if (found)
-	            return found;
-	        // the dotfile start is not in the cache, so it is never shared
-	        const n = d === this.#dotStart
-	            ? this.#intern(this.#dotSim.step(d.state, c, 0, true))
-	            : this.#intern(this.#sim.step(d.state, c, 1, true));
-	        if (code < 128) {
-	            if (!d.ascii) {
-	                d.ascii = new Array(128);
-	                this.#size += 128;
-	            }
-	            d.ascii[code] = n;
-	        }
-	        else {
-	            d.next.set(c, n);
-	        }
-	        this.#size++;
-	        return n;
-	    }
-	}
-	// the nodes in order, if the graph is a single chain
-	const linear = (start) => {
-	    const nodes = [];
-	    for (let n = start; n.t !== 'match'; n = n.next) {
-	        if (n.t === 'split' || n.t === 'neg')
-	            return undefined;
-	        nodes.push(n);
-	    }
-	    return nodes;
-	};
-	// Match a chain of nodes. Each node other than `*` matches exactly
-	// one char, so on a failure it is enough to go back to the last `*`
-	// and let it match one more char. This takes at most
-	// nodes.length * chars.length steps.
-	const testLinear = (nodes, chars, start, end) => {
-	    // After the last star, each node matches one char at the end, so
-	    // there is only one place to try them.
-	    let lastStar = nodes.length - 1;
-	    while (lastStar >= 0 && nodes[lastStar].t !== 'star')
-	        lastStar--;
-	    let ni = 0;
-	    let ci = start;
-	    let starNi = -1;
-	    let starCi = 0;
-	    while (ci < end) {
-	        const n = nodes[ni];
-	        if (n?.t === 'star') {
-	            if (ni === lastStar) {
-	                const at = end - (nodes.length - ++ni);
-	                if (at < ci)
-	                    return false;
-	                ci = at;
-	                starNi = -1;
-	                continue;
-	            }
-	            starNi = ni++;
-	            starCi = ci;
-	            continue;
-	        }
-	        const c = chars[ci];
-	        if (n &&
-	            (n.t === 'any' ||
-	                (n.t === 'lit' && litMatch(n, c)) ||
-	                (n.t === 'class' && n.re.test(c)))) {
-	            ni++;
-	            ci++;
-	            continue;
-	        }
-	        if (starNi === -1)
-	            return false;
-	        ni = starNi + 1;
-	        ci = ++starCi;
-	    }
-	    while (nodes[ni]?.t === 'star')
-	        ni++;
-	    return ni === nodes.length;
-	};
-	// The least and most chars that the items can match. These are only
-	// bounds: a negation can match a string of any length, so it counts
-	// as 0 to Infinity.
-	const lengths = (items) => {
-	    let min = 0;
-	    let max = 0;
-	    for (const it of items) {
-	        const [lo, hi] = itemLengths(it);
-	        min += lo;
-	        max += hi;
-	    }
-	    return [min, max];
-	};
-	const itemLengths = (it) => {
-	    if (it.t === 'star')
-	        return [0, Infinity];
-	    if (it.t !== 'ext')
-	        return [1, 1];
-	    if (it.type === '!')
-	        return [0, Infinity];
-	    const alts = it.alts.map(lengths);
-	    const min = Math.min(...alts.map(a => a[0]));
-	    const max = Math.max(...alts.map(a => a[1]));
-	    // a loop of alternatives that only match the empty string is empty
-	    const loop = max === 0 ? 0 : Infinity;
-	    return it.type === '@'
-	        ? [min, max]
-	        : it.type === '?'
-	            ? [0, max]
-	            : it.type === '*'
-	                ? [0, loop]
-	                : [min, loop];
-	};
-	// true if the chars from `start` match the literals
-	const hasAffix = (lits, chars, start) => {
-	    for (let j = 0; j < lits.length; j++) {
-	        if (!litMatch(lits[j], chars[start + j]))
-	            return false;
-	    }
-	    return true;
-	};
-	// a `/`, or half of a surrogate pair
-	const slashOrSurrogate = /[/\ud800-\udfff]/;
-	const surrogate = /[\ud800-\udfff]/;
-	// a string can be indexed by code point, unless it has surrogate
-	// pairs
-	const codePoints = (s) => surrogate.test(s) ? [...s] : s;
-	const noSlash = (s) => {
-	    if (s.includes('/')) {
-	        throw new Error('can only match a single path portion, got: ' + s);
-	    }
-	};
-	class Matcher {
-	    pattern;
-	    options;
-	    #start;
-	    // the number of node ids
-	    #size;
-	    #marks;
-	    // the Sim for strings that are only `.` or `..`
-	    #dotsSim;
-	    // the string to compare, if the pattern has no magic. With
-	    // `nocase:true`, the RegExp that folds case is made when it is
-	    // first used.
-	    #literal;
-	    #literalFold = false;
-	    #literalRe;
-	    // the nodes between the prefix and suffix, if the graph is a
-	    // single chain
-	    #linear;
-	    // the linear nodes are only `*` and `?`, so the length bounds and
-	    // the prefix and suffix decide the match
-	    #wild = false;
-	    // the least and most chars that a match can have
-	    #min = 0;
-	    #max = Infinity;
-	    // the literals that a match must start and end with. Each one
-	    // matches exactly one char, and they are distinct items in the
-	    // pattern, so a string that does not have them can not match.
-	    #prefix = [];
-	    #suffix = [];
-	    // the prefix and suffix as strings, if they do not fold case
-	    #prefixStr;
-	    #suffixStr;
-	    // there is a prefix or suffix to check
-	    #affix = false;
-	    #dfa;
-	    #form;
-	    constructor(pattern, options = {}) {
-	        if (pattern.includes('/')) {
-	            throw new Error('can only match a single path portion, got pattern: ' + pattern);
-	        }
-	        this.pattern = pattern;
-	        this.options = options;
-	        const { nocase = false, noext = false, normalize: n } = options;
-	        this.#form = n === true ? 'NFC' : n || undefined;
-	        // a pattern that is only an empty extglob is a literal string,
-	        // except for `!()`, which matches any non-empty string
-	        const literal = /^[?*+@]\(\)$/.test(pattern);
-	        const toks = tokenize(pattern, nocase, noext || literal, this.#form, options.rangeMark);
-	        let [items] = build(toks, pair(toks), 0, toks.length, true);
-	        if (this.#form)
-	            items = normalize(items, this.#form);
-	        const [start, size] = compile(items, nocase);
-	        this.#start = start;
-	        this.#size = size;
-	        if (items.every(it => it.t === 'lit')) {
-	            this.#literal = items.map(it => it.ch).join('');
-	            this.#literalFold = nocase;
-	        }
-	        else {
-	            const lit = (it) => it.t !== 'lit'
-	                ? undefined
-	                : nocase
-	                    ? { ch: it.ch, re: foldRe(it.ch) }
-	                    : { ch: it.ch };
-	            for (const it of items) {
-	                const l = lit(it);
-	                if (!l)
-	                    break;
-	                this.#prefix.push(l);
-	            }
-	            for (let j = items.length - 1; j >= 0; j--) {
-	                const l = lit(items[j]);
-	                if (!l)
-	                    break;
-	                this.#suffix.unshift(l);
-	            }
-	            this.#affix = !!(this.#prefix.length || this.#suffix.length);
-	            if (!nocase) {
-	                this.#prefixStr = this.#prefix.map(l => l.ch).join('');
-	                this.#suffixStr = this.#suffix.map(l => l.ch).join('');
-	            }
-	            this.#linear = linear(this.#start)?.slice(this.#prefix.length, -this.#suffix.length || undefined);
-	            this.#wild = !!this.#linear?.every(n => n.t === 'star' || n.t === 'any');
-	            const [min, max] = lengths(items);
-	            this.#min = min;
-	            this.#max = max;
-	        }
-	    }
-	    test(s) {
-	        // The `/` check uses the string as given, so with normalization it
-	        // is a separate step. Otherwise, one scan finds both a `/` and the
-	        // surrogate pairs that stop the string being indexed by code point.
-	        if (this.#form) {
-	            noSlash(s);
-	            return this.#test(s.normalize(this.#form));
-	        }
-	        if (slashOrSurrogate.test(s)) {
-	            noSlash(s);
-	            return this.#test(s, [...s]);
-	        }
-	        return this.#test(s, s);
-	    }
-	    /**
-	     * The same as {@link Matcher#test}, but the string is not checked
-	     * for `/` chars, so the result for a string that has one is not
-	     * defined. Only use it for a string that is known to be one path
-	     * portion, such as a part of a path that was split on `/`. It can
-	     * be faster, because some patterns do not need to look at each char
-	     * of the string.
-	     */
-	    testUnchecked(s) {
-	        return this.#test(this.#form ? s.normalize(this.#form) : s);
-	    }
-	    // Test a string that has no `/`. `chars` indexes it by code point.
-	    // If it is not given, it is only found if a step needs it.
-	    #test(s, chars) {
-	        if (this.#literal !== undefined) {
-	            return this.#literalFold
-	                ? (this.#literalRe ??= newFoldRe(this.#literal)).test(s)
-	                : s === this.#literal;
-	        }
-	        // the length check means that the prefix and suffix do not
-	        // overlap. Without the chars, the length in code points is from
-	        // half of the UTF-16 length (if each one is a surrogate pair) to
-	        // all of it, which is often enough to know.
-	        const min = this.#min;
-	        const max = this.#max;
-	        if (chars === undefined) {
-	            const most = s.length;
-	            const least = (most + 1) >> 1;
-	            if (most < min || least > max)
-	                return false;
-	            if (least < min || most > max)
-	                chars = codePoints(s);
-	        }
-	        if (chars !== undefined &&
-	            (chars.length < min || chars.length > max)) {
-	            return false;
-	        }
-	        const prefix = this.#prefix.length;
-	        if (this.#affix) {
-	            if (this.#prefixStr !== undefined && this.#suffixStr !== undefined) {
-	                if (!s.startsWith(this.#prefixStr) ||
-	                    !s.endsWith(this.#suffixStr)) {
-	                    return false;
-	                }
-	            }
-	            else {
-	                chars ??= codePoints(s);
-	                const end = chars.length - this.#suffix.length;
-	                if (!hasAffix(this.#prefix, chars, 0) ||
-	                    !hasAffix(this.#suffix, chars, end)) {
-	                    return false;
-	                }
-	            }
-	        }
-	        const dotStart = !this.options.dot && s.startsWith('.');
-	        if (this.#linear) {
-	            // `.` and `..` only match literal dots, even with `dot:true`
-	            if (s === '.' || s === '..')
-	                return false;
-	            // only a literal can match the leading dot. A `*` can not
-	            // start a dotfile, even if it matches nothing.
-	            if (dotStart && !prefix)
-	                return false;
-	            if (this.#wild)
-	                return true;
-	            chars ??= codePoints(s);
-	            const end = chars.length - this.#suffix.length;
-	            return testLinear(this.#linear, chars, prefix, end);
-	        }
-	        chars ??= codePoints(s);
-	        work = 0;
-	        maxWork = Math.min(WORK_PER_CHAR_NODE * (chars.length + 1) * this.#size, MAX_WORK);
-	        if (s === '.' || s === '..') {
-	            this.#marks ??= marks(this.#size);
-	            const sim = (this.#dotsSim ??= new Sim(true, false, this.#marks));
-	            const start = sim.state();
-	            sim.add(start, this.#start, 0, true);
-	            let state = sim.done(start);
-	            for (let i = 0; i < chars.length; i++) {
-	                state = sim.step(state, chars[i], i, true);
-	            }
-	            return state.match;
-	        }
-	        this.#marks ??= marks(this.#size);
-	        const dfa = (this.#dfa ??= new Dfa(this.#start, this.#marks));
-	        let d = dfa.start(dotStart);
-	        // read char codes from the string, so that a one-char string is
-	        // only made for a cache miss
-	        const str = chars === s;
-	        for (let i = 0; i < chars.length; i++) {
-	            if (d.dead)
-	                return false;
-	            const code = str ? s.charCodeAt(i) : chars[i].charCodeAt(0);
-	            d = d.ascii?.[code] ?? dfa.next(d, chars[i]);
-	        }
-	        return d.match;
-	    }
-	    /** a readable listing of the state machine */
-	    toString() {
-	        return show(this.#start);
-	    }
-	}
-	commonjs.Matcher = Matcher;
-	
-	return commonjs;
-}
-
-var assertValidPattern = {};
-
-var hasRequiredAssertValidPattern;
-
-function requireAssertValidPattern () {
-	if (hasRequiredAssertValidPattern) return assertValidPattern;
-	hasRequiredAssertValidPattern = 1;
-	Object.defineProperty(assertValidPattern, "__esModule", { value: true });
-	assertValidPattern.assertValidPattern = void 0;
-	const MAX_PATTERN_LENGTH = 1024 * 64;
-	const assertValidPattern$1 = (pattern) => {
-	    if (typeof pattern !== 'string') {
-	        throw new TypeError('invalid pattern');
-	    }
-	    if (pattern.length > MAX_PATTERN_LENGTH) {
-	        throw new TypeError('pattern is too long');
-	    }
-	};
-	assertValidPattern.assertValidPattern = assertValidPattern$1;
-	
-	return assertValidPattern;
-}
-
-var _escape = {};
-
-var hasRequired_escape;
-
-function require_escape () {
-	if (hasRequired_escape) return _escape;
-	hasRequired_escape = 1;
-	Object.defineProperty(_escape, "__esModule", { value: true });
-	_escape.escape = void 0;
-	/**
-	 * Escape all magic characters in a glob pattern.
-	 *
-	 * If the {@link MinimatchOptions.windowsPathsNoEscape}
-	 * option is used, then characters are escaped by wrapping in `[]`, because
-	 * a magic character wrapped in a character class can only be satisfied by
-	 * that exact character.  In this mode, `\` is _not_ escaped, because it is
-	 * not interpreted as a magic character, but instead as a path separator.
-	 *
-	 * If the {@link MinimatchOptions.magicalBraces} option is used,
-	 * then braces (`{` and `}`) will be escaped.
-	 *
-	 * A leading `#` or `!` is escaped as well, so that the result is never a
-	 * comment or a negated pattern. In `windowsPathsNoEscape` mode, a leading
-	 * `!` is written as `@(!)`, because `[!` starts a negated class.
-	 */
-	const escape = (s, { windowsPathsNoEscape = false, magicalBraces = false, } = {}) => {
-	    // don't need to escape +@! because we escape the parens
-	    // that make those magic, and escaping ! as [!] isn't valid,
-	    // because [!]] is a valid glob class meaning not ']'.
-	    // However, at the start of the pattern, '!' negates the pattern and
-	    // '#' makes it a comment, so the first character is handled below.
-	    const e = magicalBraces
-	        ? windowsPathsNoEscape
-	            ? s.replace(/[?*()[\]{}]/g, '[$&]')
-	            : s.replace(/[?*()[\]\\{}]/g, '\\$&')
-	        : windowsPathsNoEscape
-	            ? s.replace(/[?*()[\]]/g, '[$&]')
-	            : s.replace(/[?*()[\]\\]/g, '\\$&');
-	    const c = e.charAt(0);
-	    if (c === '#') {
-	        return (windowsPathsNoEscape ? '[#]' : '\\#') + e.slice(1);
-	    }
-	    if (c === '!') {
-	        // '[!]' can not be used, because '[!' starts a negated class, and
-	        // '\' is a path separator in windowsPathsNoEscape mode. '@(!)'
-	        // matches only '!'. If extglobs are disabled with `noext`, it
-	        // matches nothing, rather than everything.
-	        return (windowsPathsNoEscape ? '@(!)' : '\\!') + e.slice(1);
-	    }
-	    return e;
-	};
-	_escape.escape = escape;
-	
-	return _escape;
-}
-
-var _unescape = {};
-
-var hasRequired_unescape;
-
-function require_unescape () {
-	if (hasRequired_unescape) return _unescape;
-	hasRequired_unescape = 1;
-	(function (exports) {
-		Object.defineProperty(exports, "__esModule", { value: true });
-		exports.unescape = void 0;
-		/**
-		 * Un-escape a string that has been escaped with {@link escape}.
-		 *
-		 * If the {@link MinimatchOptions.windowsPathsNoEscape} option is used, then
-		 * square-bracket escapes are removed, but not backslash escapes.
-		 *
-		 * For example, it will turn the string `'[*]'` into `*`, but it will not
-		 * turn `'\\*'` into `'*'`, because `\` is a path separator in
-		 * `windowsPathsNoEscape` mode.
-		 *
-		 * When `windowsPathsNoEscape` is not set, then both square-bracket escapes and
-		 * backslash escapes are removed.
-		 *
-		 * Slashes (and backslashes in `windowsPathsNoEscape` mode) cannot be escaped
-		 * or unescaped.
-		 *
-		 * When `magicalBraces` is not set, escapes of braces (`{` and `}`) will not be
-		 * unescaped.
-		 */
-		const unescape = (s, { windowsPathsNoEscape = false, magicalBraces = true, } = {}) => {
-		    // escape() writes a leading '!' as '@(!)' in windowsPathsNoEscape mode
-		    if (windowsPathsNoEscape && s.startsWith('@(!)')) {
-		        return ('!' + (0, exports.unescape)(s.slice(4), { windowsPathsNoEscape, magicalBraces }));
-		    }
-		    // Skip backslash escapes while finding bracket escapes, without
-		    // consuming the character before a bracket (which may close the
-		    // previous escape).
-		    if (magicalBraces) {
-		        return windowsPathsNoEscape
-		            ? s.replace(/\[([^/\\])\]/g, '$1')
-		            : s
-		                .replace(/\\.|\[([^/\\])\]/g, (match, value) => value ?? match)
-		                .replace(/\\([^/])/g, '$1');
-		    }
-		    return windowsPathsNoEscape
-		        ? s.replace(/\[([^/\\{}])\]/g, '$1')
-		        : s
-		            .replace(/\\.|\[([^/\\{}])\]/g, (match, value) => value ?? match)
-		            .replace(/\\([^/{}])/g, '$1');
-		};
-		exports.unescape = unescape;
-		
-	} (_unescape));
-	return _unescape;
-}
-
-var hasRequiredCommonjs;
-
-function requireCommonjs () {
-	if (hasRequiredCommonjs) return commonjs$3;
-	hasRequiredCommonjs = 1;
-	(function (exports) {
-		Object.defineProperty(exports, "__esModule", { value: true });
-		exports.unescape = exports.escape = exports.Minimatch = exports.match = exports.braceExpand = exports.defaults = exports.filter = exports.GLOBSTAR = exports.sep = exports.minimatch = void 0;
-		const brace_expansion_1 = requireCommonjs$2();
-		const nonrecursive_glob_match_1 = requireCommonjs$1();
-		const assert_valid_pattern_js_1 = requireAssertValidPattern();
-		const escape_js_1 = require_escape();
-		const unescape_js_1 = require_unescape();
-		const DEFAULT_BRACE_EXPAND_MAX = 100_000;
-		const DEFAULT_GLOB_STAR_RECURSION_MAX = 200;
-		// A limit option must be a finite number. Any other value, such as
-		// null, NaN or Infinity, is the same as undefined.
-		const limit = (v) => Number.isFinite(v) ? v : undefined;
-		// avoid the annoying deprecation flag lol
-		const AWE_KEY = ('allowWindow' + 'sEscape');
-		const minimatch = (p, pattern, options) => {
-		    (0, assert_valid_pattern_js_1.assertValidPattern)(pattern);
-		    // shortcut: comments match nothing.
-		    if (!options?.nocomment && pattern.charAt(0) === '#') {
-		        return false;
-		    }
-		    return cachedMinimatch(pattern, options).match(p);
-		};
-		exports.minimatch = minimatch;
-		// The Minimatch objects that minimatch() used most recently, by options
-		// and then by pattern. When the cache is full, it becomes the old one,
-		// and the objects used from the old one are moved back to a new one.
-		// So it keeps 256 to 512 objects.
-		// The patterns can come from users, so the cache is also bounded by
-		// the total weight of the objects (see cacheWeight()), and an object
-		// that is too heavy is never kept. Otherwise a few unique patterns
-		// with large brace expansions would fill the heap.
-		let cache = new Map();
-		let oldCache = new Map();
-		let cacheSize = 0;
-		let cacheTotalWeight = 0;
-		const cacheMax = 256;
-		const cacheMaxWeight = 1 << 15;
-		const cacheMaxEntryWeight = 1 << 12;
-		// About the memory that a compiled object keeps: the pattern, and the
-		// expanded patterns or the rows of which set is made. Each row is about
-		// the size of the pattern it came from, but with optimizationLevel 2
-		// there can be many more rows than patterns.
-		const cacheWeight = (mm) => {
-		    let s = 0;
-		    for (const g of mm.globSet) {
-		        s += g.length + 1;
-		        if (s > cacheMaxEntryWeight)
-		            return s;
-		    }
-		    let r = 0;
-		    for (const parts of mm.globParts) {
-		        for (const p of parts)
-		            r += p.length + 1;
-		        if (r > cacheMaxEntryWeight)
-		            return r;
-		    }
-		    return mm.pattern.length + Math.max(s, r);
-		};
-		// 0, 1 or 2 for undefined, falsy or truthy.
-		const tri = (v) => (v === undefined ? 0 : v ? 2 : 1);
-		// The weight of each boolean option's base-3 digit in the key. The
-		// weights below 24 are for optimizationLevel (1), platform (3) and
-		// windowsPathsNoEscape (12). tsc fails here if a boolean option is
-		// not in the list.
-		const booleanWeights = new Map(Object.keys({
-		    nobrace: 0,
-		    nocomment: 0,
-		    nonegate: 0,
-		    noglobstar: 0,
-		    noext: 0,
-		    nonull: 0,
-		    partial: 0,
-		    dot: 0,
-		    nocase: 0,
-		    nocaseMagicOnly: 0,
-		    magicalBraces: 0,
-		    matchBase: 0,
-		    flipNegate: 0,
-		    preserveMultipleSlashes: 0,
-		    windowsNoMagicRoot: 0,
-		}).map((k, i) => [k, 24 * 3 ** i]));
-		// JSON.stringify() only reads own keys, so the key is made from the
-		// copy that Minimatch gets, which has the inherited keys as its own.
-		// It writes NaN and Infinity as null, so those get a string with a
-		// prefix. Each string gets a prefix too, so that it is not equal to
-		// one of those.
-		const jsonKey = (o) => JSON.stringify(copyOptions(o), (_, v) => typeof v === 'string'
-		    ? 's' + v
-		    : typeof v === 'number' && !Number.isFinite(v)
-		        ? 'n' + v
-		        : v);
-		// The cache key for a set of options. It is a number, unless an
-		// option is set to a value that the number can not show, such as
-		// normalize or an uncommon platform. Then it is a JSON string.
-		// The defaults give 0, the same key as no options.
-		// It only reads the keys that are set, so that the speed does not
-		// depend on the shape of the options object.
-		const optionsKey = (o) => {
-		    let n = 0;
-		    let wpe = false;
-		    // inherited keys too, because Minimatch reads them
-		    // oxlint-disable-next-line guard-for-in
-		    for (const k in o) {
-		        const v = o[k];
-		        switch (k) {
-		            // the same test as the Minimatch constructor
-		            case 'windowsPathsNoEscape':
-		                if (v)
-		                    wpe = true;
-		                break;
-		            case AWE_KEY:
-		                if (v === false)
-		                    wpe = true;
-		                break;
-		            case 'platform': {
-		                // the same test as the Minimatch constructor
-		                const p = v || defaultPlatform;
-		                if (p === defaultPlatform)
-		                    break;
-		                if (p === 'darwin')
-		                    n += 3;
-		                else if (p === 'win32')
-		                    n += 6;
-		                else if (p === 'linux')
-		                    n += 9;
-		                else
-		                    return jsonKey(o);
-		                break;
-		            }
-		            case 'optimizationLevel':
-		                // The same tests as Minimatch: 1 when undefined, then >= 2,
-		                // >= 1, or else 0. The default level 1 adds 0.
-		                if (v === undefined)
-		                    break;
-		                n += v >= 2 ? 1 : v >= 1 ? 0 : 2;
-		                break;
-		            // the same test as Minimatch: only a finite number is a limit
-		            case 'braceExpandMax':
-		                if ((limit(v) ?? DEFAULT_BRACE_EXPAND_MAX) !==
-		                    DEFAULT_BRACE_EXPAND_MAX) {
-		                    return jsonKey(o);
-		                }
-		                break;
-		            case 'maxGlobstarRecursion':
-		                if ((limit(v) ?? DEFAULT_GLOB_STAR_RECURSION_MAX) !==
-		                    DEFAULT_GLOB_STAR_RECURSION_MAX) {
-		                    return jsonKey(o);
-		                }
-		                break;
-		            case 'normalize':
-		                if (v !== undefined)
-		                    return jsonKey(o);
-		                break;
-		            default:
-		                // unknown keys have no weight
-		                n += (booleanWeights.get(k) ?? 0) * tri(v);
-		        }
-		    }
-		    return wpe ? n + 12 : n;
-		};
-		// A copy, so a later change to the options can not change it. It has
-		// the inherited keys as its own keys, and no prototype. So Minimatch
-		// reads from it only the values that optionsKey() read, and a
-		// `__proto__` key is a plain key.
-		const copyOptions = (o) => {
-		    const copy = Object.create(null);
-		    // oxlint-disable-next-line guard-for-in
-		    for (const k in o)
-		        copy[k] = o[k];
-		    return copy;
-		};
-		// Used when there are no options, so that keys inherited from
-		// Object.prototype are read the same as Minimatch reads them.
-		const noOptions = {};
-		const cachedMinimatch = (pattern, options) => {
-		    options ||= noOptions;
-		    const key = optionsKey(options);
-		    let mm = cache.get(key)?.get(pattern);
-		    if (mm)
-		        return mm;
-		    mm =
-		        oldCache.get(key)?.get(pattern) ??
-		            new Minimatch(pattern, copyOptions(options));
-		    const weight = cacheWeight(mm);
-		    // too big to keep, so it is compiled again each time
-		    if (weight > cacheMaxEntryWeight)
-		        return mm;
-		    if (cacheSize >= cacheMax ||
-		        cacheTotalWeight + weight > cacheMaxWeight) {
-		        oldCache = cache;
-		        cache = new Map();
-		        cacheSize = 0;
-		        cacheTotalWeight = 0;
-		    }
-		    let byPattern = cache.get(key);
-		    if (!byPattern)
-		        cache.set(key, (byPattern = new Map()));
-		    byPattern.set(pattern, mm);
-		    cacheSize++;
-		    cacheTotalWeight += weight;
-		    return mm;
-		};
-		const defaultPlatform = (typeof process === 'object' && process
-		    ? process.env?.__MINIMATCH_TESTING_PLATFORM__ || process.platform
-		    : // ubq: not measured: tests always run where process exists
-		        'posix');
-		const path = {
-		    win32: { sep: '\\' },
-		    posix: { sep: '/' },
-		};
-		exports.sep = defaultPlatform === 'win32' ? path.win32.sep : path.posix.sep;
-		exports.minimatch.sep = exports.sep;
-		exports.GLOBSTAR = Symbol('globstar **');
-		exports.minimatch.GLOBSTAR = exports.GLOBSTAR;
-		const filter = (pattern, options) => {
-		    let mm;
-		    return (p) => (mm ??= cachedMinimatch(pattern, options)).match(p);
-		};
-		exports.filter = filter;
-		exports.minimatch.filter = exports.filter;
-		const ext = (a, b = {}) => Object.assign({}, a, b);
-		const defaults = (def) => {
-		    if (!def || typeof def !== 'object' || !Object.keys(def).length) {
-		        return exports.minimatch;
-		    }
-		    const orig = exports.minimatch;
-		    const m = (p, pattern, options = {}) => orig(p, pattern, ext(def, options));
-		    return Object.assign(m, {
-		        Minimatch: class Minimatch extends orig.Minimatch {
-		            constructor(pattern, options = {}) {
-		                super(pattern, ext(def, options));
-		            }
-		            static defaults(options) {
-		                return orig.defaults(ext(def, options)).Minimatch;
-		            }
-		        },
-		        unescape: (s, options = {}) => orig.unescape(s, ext(def, options)),
-		        escape: (s, options = {}) => orig.escape(s, ext(def, options)),
-		        filter: (pattern, options = {}) => orig.filter(pattern, ext(def, options)),
-		        defaults: (options) => orig.defaults(ext(def, options)),
-		        braceExpand: (pattern, options = {}) => orig.braceExpand(pattern, ext(def, options)),
-		        match: (list, pattern, options = {}) => orig.match(list, pattern, ext(def, options)),
-		        sep: orig.sep,
-		        GLOBSTAR: exports.GLOBSTAR,
-		    });
-		};
-		exports.defaults = defaults;
-		exports.minimatch.defaults = exports.defaults;
-		// Brace expansion:
-		// a{b,c}d -> abd acd
-		// a{b,}c -> abc ac
-		// a{0..3}d -> a0d a1d a2d a3d
-		// a{b,c{d,e}f}g -> abg acdfg acefg
-		// a{b,c}d{e,f}g -> abdeg acdeg abdeg abdfg
-		//
-		// Invalid sets are not expanded.
-		// a{2..}b -> a{2..}b
-		// a{b}c -> a{b}c
-		const braceExpand = (pattern, options = {}) => {
-		    (0, assert_valid_pattern_js_1.assertValidPattern)(pattern);
-		    // Thanks to Yeting Li <https://github.com/yetingli> for
-		    // improving this regexp to avoid a ReDOS vulnerability.
-		    if (options.nobrace || !/\{(?:(?!\{).)*\}/.test(pattern)) {
-		        // shortcut. no need to expand.
-		        return [pattern];
-		    }
-		    // brace-expansion turns each escaped backslash '\\' into a single '\',
-		    // which then escapes the next character instead, and can turn an
-		    // escaped magic character (for example '\\\*') into a live one.
-		    // Double every pair, so an escaped backslash comes back out still
-		    // escaped. The parity of each run of backslashes is unchanged.
-		    let p = pattern.replace(/\\\\/g, '\\\\\\\\');
-		    // brace-expansion does not know about [...] classes. In
-		    // windowsPathsNoEscape mode, escape() writes a literal brace as '[{]'
-		    // or '[}]'. Escape the brace for brace-expansion, which removes that
-		    // backslash again, leaving '[{]' or '[}]'.
-		    if (options.windowsPathsNoEscape || options[AWE_KEY] === false) {
-		        p = p.replace(/\[([{}])\]/g, '[\\$1]');
-		    }
-		    return (0, brace_expansion_1.expand)(p, { max: limit(options.braceExpandMax) });
-		};
-		exports.braceExpand = braceExpand;
-		exports.minimatch.braceExpand = exports.braceExpand;
-		// A numeric range with at least this many values is matched as one
-		// pattern portion, rather than expanded. For a glob walk, that is
-		// one directory read, in place of a stat for each value.
-		const RANGE_MIN = 100;
-		// a {lo..hi} range that is not escaped, and not a ${...} variable
-		const rangeRe = /(?<![\\$])\{(-?\d+)\.\.(-?\d+)\}/g;
-		// true if a range mark in this portion is inside a `!(...)`,
-		// `*(...)` or `+(...)` extglob. Those repeat or negate their
-		// contents, so one Matcher for the whole range does not match the
-		// same strings as the union of one pattern per value. For example,
-		// `*({1..100})` would match `510` as `5` then `10`, and `!({1..100})`
-		// would not match `5`, but every expanded pattern except `!(5)` does.
-		// `@(...)` and `?(...)` are fine: they pick one value at most.
-		const inRepeatOrNegExt = (portion, mark) => {
-		    const stack = [];
-		    for (let i = 0; i < portion.length; i++) {
-		        const c = portion.charAt(i);
-		        if (c === '\\') {
-		            i++;
-		        }
-		        else if (c === mark) {
-		            if (stack.some(t => t !== '@' && t !== '?'))
-		                return true;
-		        }
-		        else if (portion.charAt(i + 1) === '(' && '!?+*@'.includes(c)) {
-		            stack.push(c);
-		            i++;
-		        }
-		        else if (c === ')') {
-		            stack.pop();
-		        }
-		    }
-		    return false;
-		};
-		const match = (list, pattern, options = {}) => {
-		    const mm = new Minimatch(pattern, options);
-		    list = list.filter(f => mm.match(f));
-		    if (mm.options.nonull && !list.length) {
-		        list.push(pattern);
-		    }
-		    return list;
-		};
-		exports.match = match;
-		exports.minimatch.match = exports.match;
-		const globMagic = /[?*]|[+@!]\(.*?\)|\[|\]/;
-		// Index of the `]` that closes the class that starts at `start`,
-		// or -1 if it is not closed. Posix classes such as `[:alpha:]` are
-		// not skipped, so this can find a `]` before the real end. That
-		// only makes a class look less like a literal.
-		const classEnd = (pattern, start) => {
-		    let i = start + 1;
-		    if (pattern.charAt(i) === '!' || pattern.charAt(i) === '^')
-		        i++;
-		    let sawStart = false;
-		    for (; i < pattern.length; i++) {
-		        const c = pattern.charAt(i);
-		        if (c === ']' && sawStart)
-		            return i;
-		        sawStart = true;
-		        if (c === '\\')
-		            i++;
-		    }
-		    return -1;
-		};
-		// If a path portion pattern has no magic, return the string it
-		// matches. Otherwise, return undefined. This can report magic for
-		// a pattern that is in fact literal (eg, `[]`), but never the
-		// reverse, so a string result is always safe to compare directly.
-		const literal = (pattern, noext) => {
-		    if (!noext && (pattern === '+()' || pattern === '@()'))
-		        return pattern;
-		    let lit = '';
-		    for (let i = 0; i < pattern.length; i++) {
-		        const c = pattern.charAt(i);
-		        if (c === '\\') {
-		            // a trailing \ is a literal \
-		            lit += pattern.charAt(++i) || c;
-		        }
-		        else if (c === '*' || c === '?') {
-		            return undefined;
-		        }
-		        else if (c === '[') {
-		            const close = classEnd(pattern, i);
-		            if (close === -1) {
-		                // not closed, so the [ is a literal
-		                lit += c;
-		                continue;
-		            }
-		            // a class of one char, such as `[*]` or `[\b]`, is a literal
-		            let body = pattern.slice(i + 1, close);
-		            if (body.startsWith('\\'))
-		                body = body.slice(1);
-		            if ([...body].length !== 1 || '!^'.includes(pattern.charAt(i + 1))) {
-		                return undefined;
-		            }
-		            lit += body;
-		            i = close;
-		        }
-		        else if (!noext &&
-		            '+@!'.includes(c) &&
-		            pattern.charAt(i + 1) === '(' &&
-		            pattern.includes(')', i + 2)) {
-		            return undefined;
-		        }
-		        else {
-		            lit += c;
-		        }
-		    }
-		    return lit;
-		};
-		// The matching engine compiles and walks extglobs recursively, so a
-		// path portion with very many extglobs (nested, such as `*(*(*(a)))`,
-		// or in a row, such as `?(a)?(a)?(a)`) can exhaust the call stack.
-		// Portions with more than this many extglobs are rejected.
-		const MAX_EXTGLOBS = 256;
-		// The number of extglob openers, such as `*(`, in a path portion
-		// pattern. Chars in a class are counted too, so this can be more than
-		// the number of extglobs, but never less.
-		const extglobCount = (pattern) => {
-		    let n = 0;
-		    for (let i = 0; i < pattern.length - 1; i++) {
-		        const c = pattern.charAt(i);
-		        if (c === '\\') {
-		            i++;
-		        }
-		        else if ('+@!?*'.includes(c) && pattern.charAt(i + 1) === '(') {
-		            n++;
-		            i++;
-		        }
-		    }
-		    return n;
-		};
-		const assertValidExtglobs = (pattern) => {
-		    if (extglobCount(pattern) > MAX_EXTGLOBS) {
-		        throw new TypeError('pattern has too many extglobs');
-		    }
-		};
-		// True if the portion pattern has the same meaning as an alternative
-		// inside `@(...)`. It must not have a `|` or `)` that is not in a
-		// closed extglob (those are literal at the top level), an extglob
-		// that is not closed (the `)` of the `@(...)` would close it), a
-		// trailing `\` (it would escape the next `|`), or a `[` that is not
-		// closed (a `]` in a later alternative could close it). A pattern
-		// that is only an empty extglob, such as `?()`, is literal on its
-		// own, but not in `@(...)`. Posix classes such as `[:alpha:]` can
-		// hide a `]` from classEnd, so patterns with them are not merged.
-		const extSafe = (pattern) => {
-		    if (/^[?*+@]\(\)$/.test(pattern) || pattern.includes('[:'))
-		        return false;
-		    let depth = 0;
-		    for (let i = 0; i < pattern.length; i++) {
-		        const c = pattern.charAt(i);
-		        if (c === '\\') {
-		            if (++i === pattern.length)
-		                return false;
-		        }
-		        else if (c === '[') {
-		            const close = classEnd(pattern, i);
-		            // A `]` in a later alternative could close this class.
-		            if (close === -1)
-		                return false;
-		            i = close;
-		        }
-		        else if ('+@!?*'.includes(c) && pattern.charAt(i + 1) === '(') {
-		            depth++;
-		            i++;
-		        }
-		        else if (c === ')') {
-		            if (!depth--)
-		                return false;
-		        }
-		        else if (c === '|' && !depth) {
-		            return false;
-		        }
-		    }
-		    return !depth;
-		};
-		// The last path that Minimatch#match split, and its parts. A path is
-		// often tested against many patterns in a row (such as a list of
-		// ignore patterns), so this saves splitting it again. The parts are
-		// never changed, so they can be shared.
-		let lastSplit;
-		// The last path that Minimatch#match checked before splitting it. If
-		// the same path is checked again, it is being tested against many
-		// patterns, so it is split and the parts are kept for the others.
-		let lastChecked;
-		// true if a pattern portion that is not ** matches a path portion.
-		// An empty path portion only matches an empty pattern portion. A path
-		// portion never has a `/`, so the Matcher does not need to check it.
-		const portionMatch = (p, f) => typeof p === 'string' ? f === p : f !== '' && p.testUnchecked(f);
-		// Where the last portion of a row matches in a path: the start of the
-		// last portion of the path, or of the one before a trailing `/`. -1 if
-		// it matches neither.
-		const endIndex = (p, last, lastStart, prev, prevStart) => portionMatch(p, last)
-		    ? lastStart
-		    : prev !== undefined && portionMatch(p, prev)
-		        ? prevStart
-		        : -1;
-		const isDots = (p) => p === '.' || p === '..';
-		// a Windows drive letter portion, like `c:`
-		const isDrive = (p) => typeof p === 'string' && /^[a-z]:$/i.test(p);
-		// true for the `UNC` portion of a long UNC root, //?/UNC/host/share
-		const isLongUNC = (p) => typeof p === 'string' && /^unc$/i.test(p);
-		// The index of the host in a row or split path that starts with a
-		// Windows UNC root: 2 for `//host/share`, and 4 for
-		// `//?/UNC/host/share`. Otherwise -1. `//?/c:` is not one.
-		const uncHost = (p) => {
-		    if (p[0] !== '' || p[1] !== '')
-		        return -1;
-		    const h = p[2] !== '?' ? 2 : isLongUNC(p[3]) ? 4 : -1;
-		    const host = p[h];
-		    const share = p[h + 1];
-		    return h !== -1 &&
-		        host !== undefined &&
-		        host !== '' &&
-		        host !== exports.GLOBSTAR &&
-		        share !== undefined &&
-		        share !== '' &&
-		        share !== exports.GLOBSTAR
-		        ? h
-		        : -1;
-		};
-		// true if ** can walk the path portion: not `.` or `..`, and not a
-		// dotfile unless `dot` is set
-		const walkable = (p, dot) => !isDots(p) && (dot || !p.startsWith('.'));
-		// True if a portion of the path from `start` to `end` can not be
-		// walked by **: one that starts with `.`, or with `dot`, one that is
-		// `.` or `..`. `start` is the start of a portion, and `end` is the end
-		// of the path, or just after a separator.
-		const dotPortion = (f, start, end, dot, sep) => {
-		    for (let k = start; k < end;) {
-		        if (f.charCodeAt(k) === 46) {
-		            if (!dot)
-		                return true;
-		            const n = f.charCodeAt(k + 1) === 46 ? k + 2 : k + 1;
-		            if (n >= end || isSep(f.charCodeAt(n), sep))
-		                return true;
-		        }
-		        // the start of the next portion, after any run of separators
-		        const s = nextSep(f, k, sep);
-		        if (s === -1)
-		            return false;
-		        k = s + 1;
-		        while (k < end && isSep(f.charCodeAt(k), sep))
-		            k++;
-		    }
-		    return false;
-		};
-		const isSep = (c, sep) => sep === '/' ? c === 47 : sep === '\\' ? c === 92 : c === 47 || c === 92;
-		// the index of the first separator at or after `from`, or -1
-		const nextSep = (f, from, sep) => {
-		    if (sep !== 'both')
-		        return f.indexOf(sep, from);
-		    const s = f.indexOf('/', from);
-		    const b = f.indexOf('\\', from);
-		    return s === -1 ? b : b === -1 ? s : Math.min(s, b);
-		};
-		// the index of the last separator at or before `from`, or -1
-		const lastSep = (f, from, sep) => sep !== 'both'
-		    ? f.lastIndexOf(sep, from)
-		    : Math.max(f.lastIndexOf('/', from), f.lastIndexOf('\\', from));
-		// What parse() returns in place of a Matcher while make() builds and
-		// merges the rows. Most of the Matchers in rows that are merged would
-		// never be used, so they are only made for the rows that are left.
-		const PENDING = {};
-		class Minimatch {
-		    options;
-		    set;
-		    pattern;
-		    windowsPathsNoEscape;
-		    nonegate;
-		    negate;
-		    comment;
-		    empty;
-		    preserveMultipleSlashes;
-		    partial;
-		    globSet;
-		    globParts;
-		    nocase;
-		    isWindows;
-		    platform;
-		    windowsNoMagicRoot;
-		    maxGlobstarRecursion;
-		    // the path can be checked against the last portion, and the string
-		    // portions, of each row before it is split. See #canMatch.
-		    #endCheck;
-		    #literalCheck;
-		    // level 2 resolves `.` and `..` portions in the path
-		    #level2;
-		    // the unicode normalization form, if any
-		    #form;
-		    // the string portions of each row in the set
-		    #literals = [];
-		    // the rows that #canMatch can match without splitting the path
-		    #shapes = [];
-		    // the rows whose last portion can be checked against the path's
-		    #endRows = [];
-		    // brace expansion can make the same portion in many rows, so they
-		    // share one Matcher, and the states that it caches
-		    #matchers = new Map();
-		    // parse() returns PENDING in place of a Matcher
-		    #pending = false;
-		    // the char that marks numeric ranges in globSet, if any
-		    #rangeMark;
-		    // the GlobstarParts of each pattern row, by start index and partial
-		    #globstarParts = new WeakMap();
-		    constructor(pattern, options = {}) {
-		        (0, assert_valid_pattern_js_1.assertValidPattern)(pattern);
-		        options = options || {};
-		        this.options = options;
-		        this.maxGlobstarRecursion =
-		            limit(options.maxGlobstarRecursion) ??
-		                DEFAULT_GLOB_STAR_RECURSION_MAX;
-		        this.pattern = pattern;
-		        this.platform = options.platform || defaultPlatform;
-		        this.isWindows = this.platform === 'win32';
-		        this.windowsPathsNoEscape =
-		            !!options.windowsPathsNoEscape || options[AWE_KEY] === false;
-		        if (this.windowsPathsNoEscape) {
-		            this.pattern = this.pattern.replace(/\\/g, '/');
-		        }
-		        this.preserveMultipleSlashes = !!options.preserveMultipleSlashes;
-		        this.negate = false;
-		        this.nonegate = !!options.nonegate;
-		        this.comment = false;
-		        this.empty = false;
-		        this.partial = !!options.partial;
-		        this.nocase = !!this.options.nocase;
-		        this.windowsNoMagicRoot =
-		            options.windowsNoMagicRoot !== undefined
-		                ? options.windowsNoMagicRoot
-		                : !!(this.isWindows && this.nocase);
-		        this.globSet = [];
-		        this.globParts = [];
-		        this.set = [];
-		        this.#endCheck = !this.preserveMultipleSlashes;
-		        this.#level2 = (options.optimizationLevel ?? 1) >= 2;
-		        const n = options.normalize;
-		        this.#form = n === true ? 'NFC' : n || undefined;
-		        // make the set of Matchers etc.
-		        this.make();
-		        // On Windows, the portions of a row up to its drive letter or UNC
-		        // share are skipped or compared without case, if the path has one
-		        // too. So the checks only use the portions after it.
-		        const drives = this.set.map(row => this.#rootIndex(row));
-		        this.#endRows = this.set.map((row, r) => this.#endCheck && row.length - 1 > drives[r]);
-		        // with the end check, the last portion is already checked
-		        this.#literals = this.set.map((row, r) => {
-		            const end = this.#endRows[r] ? row.length - 1 : row.length;
-		            const lits = row
-		                .slice(drives[r] + 1, end)
-		                .filter((p) => typeof p === 'string' && !!p);
-		            return [...new Set(lits)];
-		        });
-		        this.#literalCheck = this.#literals.some(l => l.length);
-		        this.#shapes = this.set.map((row, r) => {
-		            const [p0, p1, p2] = row;
-		            if (this.#endRows[r] && row.length === 2) {
-		                if (p0 === exports.GLOBSTAR && p1 !== exports.GLOBSTAR)
-		                    return 'tail';
-		            }
-		            // the basename of a path that is split on / is its last portion,
-		            // or the one before a trailing /, the same as the end check
-		            if (this.#endRows[r] &&
-		                options.matchBase &&
-		                row.length === 1 &&
-		                p0 !== exports.GLOBSTAR &&
-		                p0 !== '') {
-		                return 'base';
-		            }
-		            // the portion must not be a root, or '', which can be a
-		            // different portion on Windows (where //x paths get an extra '')
-		            if (!this.#endCheck || drives[r] !== -1)
-		                return undefined;
-		            if (row.length === 3 &&
-		                p0 === exports.GLOBSTAR &&
-		                p2 === exports.GLOBSTAR &&
-		                p1 !== exports.GLOBSTAR &&
-		                p1 !== '' &&
-		                // the portion between is only matched below this limit
-		                this.maxGlobstarRecursion > 0) {
-		                return 'mid';
-		            }
-		            if (row.length === 2 &&
-		                p1 === exports.GLOBSTAR &&
-		                p0 !== exports.GLOBSTAR &&
-		                p0 !== '') {
-		                return 'head';
-		            }
-		            return undefined;
-		        });
-		    }
-		    // a string portion of a pattern, normalized if the option is set
-		    #norm(p) {
-		        return this.#form ? p.normalize(this.#form) : p;
-		    }
-		    // On Windows, the index of the last root portion of a row, as
-		    // #matchRow finds it: 0 for `c:/...`, 3 for `//?/c:/...` and
-		    // `//host/share/...`, and 5 for `//?/UNC/host/share/...`. Otherwise
-		    // -1.
-		    #rootIndex(row) {
-		        if (!this.isWindows)
-		            return -1;
-		        if (isDrive(row[0]))
-		            return 0;
-		        const uncDrive = row[0] === '' && row[1] === '' && row[2] === '?' && isDrive(row[3]);
-		        if (uncDrive)
-		            return 3;
-		        const h = uncHost(row);
-		        return h === -1 ? -1 : h + 1;
-		    }
-		    hasMagic() {
-		        if (this.options.magicalBraces && this.set.length > 1) {
-		            return true;
-		        }
-		        for (const pattern of this.set) {
-		            for (const part of pattern) {
-		                if (typeof part !== 'string')
-		                    return true;
-		            }
-		        }
-		        return false;
-		    }
-		    make() {
-		        const pattern = this.pattern;
-		        const options = this.options;
-		        // empty patterns and comments match nothing.
-		        if (!options.nocomment && pattern.charAt(0) === '#') {
-		            this.comment = true;
-		            return;
-		        }
-		        if (!pattern) {
-		            this.empty = true;
-		            return;
-		        }
-		        // step 1: figure out negation, etc.
-		        this.parseNegate();
-		        // step 2: expand braces
-		        this.globSet = [...new Set(this.#expandBraces())];
-		        // step 3: now we have a set, so turn each one into a series of
-		        // path-portion matching patterns.
-		        // These will be Matchers, except in the case of "**", which is
-		        // set to the GLOBSTAR object for globstar behavior,
-		        // and will not contain any / characters
-		        //
-		        // First, we preprocess to make the glob pattern sets a bit simpler
-		        // and deduped.  There are some perf-killing patterns that can cause
-		        // problems with a glob walk, but we can simplify them down a bit.
-		        const rawGlobParts = this.globSet.map(s => this.#slashSplit(s));
-		        this.globParts = this.preprocess(rawGlobParts);
-		        // glob --> Matchers
-		        this.#pending = true;
-		        let set = this.globParts.map((s, _, __) => {
-		            if (this.isWindows && this.windowsNoMagicRoot) {
-		                // check if it's a drive or unc path. The root of a long UNC
-		                // path, //?/UNC/host/share, is 6 portions.
-		                const n = s[2] === '?' && isLongUNC(s[3]) ? 6 : 4;
-		                const isUNC = s[0] === '' &&
-		                    s[1] === '' &&
-		                    (s[2] === '?' || !globMagic.test(s[2])) &&
-		                    s.slice(3, n).every(p => !globMagic.test(p));
-		                const isDrive = /^[a-z]:/i.test(s[0]);
-		                if (isUNC) {
-		                    return [
-		                        ...s.slice(0, n).map(p => this.#norm(p)),
-		                        ...s.slice(n).map(ss => this.parse(ss)),
-		                    ];
-		                }
-		                else if (isDrive) {
-		                    return [
-		                        this.#norm(s[0]),
-		                        ...s.slice(1).map(ss => this.parse(ss)),
-		                    ];
-		                }
-		            }
-		            return s.map(ss => this.parse(ss));
-		        });
-		        // filter out everything that didn't compile properly.
-		        this.set = set.filter(s => s.indexOf(false) === -1);
-		        // do not treat the ? in UNC paths as magic
-		        if (this.isWindows) {
-		            for (let i = 0; i < this.set.length; i++) {
-		                const p = this.set[i];
-		                if (p[0] === '' &&
-		                    p[1] === '' &&
-		                    this.globParts[i][2] === '?' &&
-		                    (isDrive(p[3]) || isLongUNC(this.globParts[i][3]))) {
-		                    if (isLongUNC(this.globParts[i][3]))
-		                        p[3] = 'UNC';
-		                    p[2] = '?';
-		                }
-		            }
-		        }
-		        // with noext, `@(...)` would be literal
-		        if (!options.noext)
-		            this.mergeRows();
-		        this.#pending = false;
-		        this.set.forEach((row, i) => {
-		            for (let k = 0; k < row.length; k++) {
-		                if (row[k] === PENDING) {
-		                    row[k] = this.parse(this.globParts[i][k]);
-		                }
-		            }
-		        });
-		    }
-		    // Merge rows that only differ in one portion, where each of them
-		    // is a Matcher, into one row that matches any of them with
-		    // `@(a|b|...)`. Then a path is only walked once for all of them,
-		    // for example with `**/*.{js,ts}`.
-		    mergeRows() {
-		        let merged = true;
-		        while (merged) {
-		            merged = false;
-		            // a single row cannot be merged with anything
-		            if (this.set.length < 2)
-		                return;
-		            let keys = this.#mergeKeys();
-		            const len = Math.max(0, ...this.set.map(r => r.length));
-		            for (let k = 0; k < len; k++) {
-		                // the rows that are the same other than at portion k, keyed
-		                // by the ids of the parts before k and the parts after k,
-		                // which are at most the number of rows
-		                const groups = new Map();
-		                const R = this.set.length + 1;
-		                this.set.forEach((row, i) => {
-		                    if (!(row[k] instanceof nonrecursive_glob_match_1.Matcher || row[k] === PENDING) ||
-		                        !extSafe(this.globParts[i][k])) {
-		                        return;
-		                    }
-		                    const { pre, suf } = keys[i];
-		                    const key = pre[k] * R + suf[k + 1];
-		                    const g = groups.get(key);
-		                    if (g)
-		                        g.push(i);
-		                    else
-		                        groups.set(key, [i]);
-		                });
-		                const drop = new Set();
-		                for (const g of groups.values()) {
-		                    if (g.length < 2)
-		                        continue;
-		                    const [first, ...rest] = g;
-		                    const alts = g.map(i => this.globParts[i][k]);
-		                    const glob = `@(${alts.join('|')})`;
-		                    // merging is only an optimization, so leave the rows as they
-		                    // are if the merged portion would have too many extglobs
-		                    if (extglobCount(glob) > MAX_EXTGLOBS)
-		                        continue;
-		                    this.globParts[first][k] = glob;
-		                    this.set[first][k] = this.parse(glob);
-		                    for (const i of rest)
-		                        drop.add(i);
-		                }
-		                if (drop.size) {
-		                    merged = true;
-		                    this.set = this.set.filter((_, i) => !drop.has(i));
-		                    this.globParts = this.globParts.filter((_, i) => !drop.has(i));
-		                    // every merge drops a row, so this happens at most once per row
-		                    if (this.set.length < 2)
-		                        return;
-		                    keys = this.#mergeKeys();
-		                }
-		            }
-		        }
-		    }
-		    // For each row, number ids for its prefixes and suffixes, such that
-		    // pre[k] identifies parts[0..k) and suf[k] identifies parts[k..n).
-		    // Two rows are the same other than at portion k exactly when they
-		    // have the same pre[k] and suf[k + 1]. This is linear in the size of
-		    // the rows, where joining the whole row for every k was quadratic.
-		    #mergeKeys() {
-		        const partIds = new Map();
-		        const ids = this.globParts.map(parts => parts.map(s => {
-		            let id = partIds.get(s);
-		            if (id === undefined)
-		                partIds.set(s, (id = partIds.size));
-		            return id;
-		        }));
-		        // ids are only compared at the same k, so they are numbered per
-		        // portion, with 0 for the empty prefix or suffix. Then they are
-		        // at most the number of rows, and id * P + part id is a safe
-		        // integer key for any set that fits in memory.
-		        const P = partIds.size;
-		        const len = Math.max(0, ...ids.map(r => r.length));
-		        const keys = ids.map(r => ({
-		            pre: [0],
-		            suf: new Array(r.length + 1).fill(0),
-		        }));
-		        for (let k = 0; k < len; k++) {
-		            const m = new Map();
-		            ids.forEach((r, i) => {
-		                if (k >= r.length)
-		                    return;
-		                const { pre } = keys[i];
-		                const key = pre[k] * P + r[k];
-		                let id = m.get(key);
-		                if (id === undefined)
-		                    m.set(key, (id = m.size + 1));
-		                pre.push(id);
-		            });
-		        }
-		        for (let k = len - 1; k >= 0; k--) {
-		            const m = new Map();
-		            ids.forEach((r, i) => {
-		                if (k >= r.length)
-		                    return;
-		                const { suf } = keys[i];
-		                const key = suf[k + 1] * P + r[k];
-		                let id = m.get(key);
-		                if (id === undefined)
-		                    m.set(key, (id = m.size + 1));
-		                suf[k] = id;
-		            });
-		        }
-		        return keys;
-		    }
-		    // various transforms to equivalent pattern sets that are
-		    // faster to process in a filesystem walk.  The goal is to
-		    // eliminate what we can, and push all ** patterns as far
-		    // to the right as possible, even if it increases the number
-		    // of patterns that we have to process.
-		    preprocess(globParts) {
-		        // if we're not in globstar mode, then turn ** into *
-		        if (this.options.noglobstar) {
-		            for (const partset of globParts) {
-		                for (let j = 0; j < partset.length; j++) {
-		                    if (partset[j] === '**') {
-		                        partset[j] = '*';
-		                    }
-		                }
-		            }
-		        }
-		        const { optimizationLevel = 1 } = this.options;
-		        if (optimizationLevel >= 2) {
-		            // aggressive optimization for the purpose of fs walking
-		            globParts = this.firstPhasePreProcess(globParts);
-		            globParts = this.secondPhasePreProcess(globParts);
-		        }
-		        else if (optimizationLevel >= 1) {
-		            // just basic optimizations to remove some .. parts
-		            globParts = this.levelOneOptimize(globParts);
-		        }
-		        else {
-		            // just collapse multiple ** portions into one
-		            globParts = this.adjascentGlobstarOptimize(globParts);
-		        }
-		        return globParts;
-		    }
-		    // just get rid of adjascent ** portions
-		    adjascentGlobstarOptimize(globParts) {
-		        return globParts.map(parts => {
-		            let gs = -1;
-		            while (-1 !== (gs = parts.indexOf('**', gs + 1))) {
-		                let i = gs;
-		                while (parts[i + 1] === '**') {
-		                    i++;
-		                }
-		                if (i !== gs) {
-		                    parts.splice(gs, i - gs);
-		                }
-		            }
-		            return parts;
-		        });
-		    }
-		    // get rid of adjascent ** and resolve .. portions
-		    levelOneOptimize(globParts) {
-		        return globParts.map(parts => {
-		            // .. can not remove the root of a Windows path
-		            const root = this.#rootIndex(parts) + 1;
-		            parts = parts.reduce((set, part) => {
-		                const prev = set[set.length - 1];
-		                if (part === '**' && prev === '**') {
-		                    return set;
-		                }
-		                if (part === '..') {
-		                    if (set.length > root &&
-		                        prev &&
-		                        prev !== '..' &&
-		                        prev !== '.' &&
-		                        prev !== '**') {
-		                        set.pop();
-		                        return set;
-		                    }
-		                }
-		                set.push(part);
-		                return set;
-		            }, []);
-		            return parts.length === 0 ? [''] : parts;
-		        });
-		    }
-		    // Check the path against each row before it is split. 'no' if no
-		    // row can match, so it does not need to be split. 'yes' if a row of
-		    // `**` and one more portion matches. 'maybe' if it must be split to
-		    // know. None of this applies with partial, where the path can end
-		    // before the row does.
-		    //
-		    // On Windows, `\` is a separator in the path too, and the portions of
-		    // a row up to its drive letter or UNC share are not checked (see
-		    // #rootIndex).
-		    //
-		    // Each string portion of a row must be a portion of the path, so the
-		    // path must contain it. Level 2 can only take portions out of the
-		    // path, so this is still true then.
-		    //
-		    // The last portion of a row must match the last portion of the path,
-		    // or the one before a trailing `/` (as a/* and a/**/* match a/b/).
-		    // This does not apply to rows that end in **, rows that end in a
-		    // root, or preserveMultipleSlashes (which can leave more
-		    // than one '' at the end). At level 2, it does not apply if that
-		    // portion is `.` or `..`, which can be
-		    // resolved away. Level 2 only takes other portions out of the
-		    // middle of the path.
-		    //
-		    // A row of `**/x` then matches if the ** can walk the portions
-		    // before the one that x matches, the same as #matchGlobstar. At
-		    // level 2, this is only known if none of them are `.` or `..`, so
-		    // that the path does not change when it is resolved.
-		    #canMatch(f) {
-		        const sep = !this.isWindows || !f.includes('\\')
-		            ? '/'
-		            : f.includes('/')
-		                ? 'both'
-		                : '\\';
-		        // the portions that f.split(/\/+/) would end with, and where they
-		        // start in f, found when a row needs them. `ends` is 0 until they
-		        // are found, then 1, or -1 if they can not be used.
-		        let ends = this.#endCheck ? 0 : -1;
-		        let last = '';
-		        let lastStart = 0;
-		        let prev;
-		        let prevStart = 0;
-		        const dot = !!this.options.dot;
-		        // A string compare is cheaper than includes(), and a Matcher test
-		        // costs more, so the cheaper check goes first.
-		        ROWS: for (let r = 0; r < this.set.length; r++) {
-		            const row = this.set[r];
-		            const p = row[row.length - 1];
-		            let end = ends !== -1 && this.#endRows[r] && p !== exports.GLOBSTAR;
-		            if (end && ends === 0) {
-		                const i = lastSep(f, f.length, sep);
-		                lastStart = i + 1;
-		                last = f.slice(lastStart);
-		                if (last === '' && i >= 0) {
-		                    let j = i;
-		                    while (j > 0 && isSep(f.charCodeAt(j - 1), sep))
-		                        j--;
-		                    prevStart = j === 0 ? 0 : lastSep(f, j - 1, sep) + 1;
-		                    prev = f.slice(prevStart, j);
-		                }
-		                const resolves = this.#level2 &&
-		                    (isDots(last) ||
-		                        (last === '' && prev !== undefined && isDots(prev)));
-		                ends = resolves ? -1 : 1;
-		                end = !resolves;
-		            }
-		            let tailStart = -1;
-		            if (end && typeof p === 'string') {
-		                tailStart = endIndex(p, last, lastStart, prev, prevStart);
-		                if (tailStart === -1)
-		                    continue;
-		            }
-		            if (this.#literalCheck) {
-		                for (const l of this.#literals[r]) {
-		                    if (!f.includes(l))
-		                        continue ROWS;
-		                }
-		            }
-		            if (end && typeof p === 'object') {
-		                tailStart = endIndex(p, last, lastStart, prev, prevStart);
-		                if (tailStart === -1)
-		                    continue;
-		            }
-		            const shape = this.#shapes[r];
-		            if (shape === 'base' && end)
-		                return 'yes';
-		            if (shape === 'tail' && end) {
-		                if (this.#level2 && dotPortion(f, 0, tailStart, true, sep)) {
-		                    return 'maybe';
-		                }
-		                if (!dotPortion(f, 0, tailStart, dot, sep))
-		                    return 'yes';
-		                continue;
-		            }
-		            if (shape === 'mid' || shape === 'head') {
-		                const m = this.#walk(f, row, shape === 'head', dot, sep);
-		                if (m !== 'no')
-		                    return m;
-		                continue;
-		            }
-		            return 'maybe';
-		        }
-		        return 'no';
-		    }
-		    // Match a row of a known shape against the split path, the same as
-		    // #matchGlobstar and #matchGlobStarBodySections do. None of these
-		    // rows have a drive letter, so they start at the first portion.
-		    #matchShape(file, row, shape) {
-		        const dot = !!this.options.dot;
-		        const n = file.length;
-		        if (shape === 'head') {
-		            // x, then at least one portion that ** can walk
-		            if (n < 2 || !portionMatch(row[0], file[0])) {
-		                return false;
-		            }
-		            for (let i = 1; i < n; i++)
-		                if (!walkable(file[i], dot))
-		                    return false;
-		            return true;
-		        }
-		        const x = row[1];
-		        if (shape === 'tail') {
-		            // x is the last portion, or the one before a trailing ''
-		            let t = n - 1;
-		            if (!portionMatch(x, file[t])) {
-		                if (file[t] !== '' || n === 1 || !portionMatch(x, file[--t])) {
-		                    return false;
-		                }
-		            }
-		            for (let i = 0; i < t; i++)
-		                if (!walkable(file[i], dot))
-		                    return false;
-		            return true;
-		        }
-		        // mid: the first x that ** can walk to, with a portion after it,
-		        // and ** can walk all of those
-		        for (let k = 0; k < n; k++) {
-		            if (portionMatch(x, file[k]) && k + 1 < n) {
-		                let i = k + 1;
-		                while (i < n && walkable(file[i], dot))
-		                    i++;
-		                if (i === n)
-		                    return true;
-		            }
-		            if (!walkable(file[k], dot))
-		                return false;
-		        }
-		        return false;
-		    }
-		    // Match a row of `**/x/**` or `x/**` against the path, the same as
-		    // #matchGlobstar and #matchGlobStarBodySections do once it is split.
-		    // x must match a portion (the first one, for `x/**`), the ** before
-		    // it must be able to walk the portions before that one, and there
-		    // must be a portion after it, which the ** after it can walk. At
-		    // level 2, this is only known if no portion is `.` or `..`.
-		    #walk(f, row, head, dot, sep) {
-		        if (this.#level2 && dotPortion(f, 0, f.length, true, sep))
-		            return 'maybe';
-		        const x = row[head ? 0 : 1];
-		        // the last portion has none after it, so it can not be x
-		        let s = 0;
-		        for (let e = nextSep(f, s, sep); e !== -1; e = nextSep(f, s, sep)) {
-		            // the start of the next portion
-		            let next = e + 1;
-		            while (next < f.length && isSep(f.charCodeAt(next), sep))
-		                next++;
-		            const hit = typeof x === 'string'
-		                ? e - s === x.length && f.startsWith(x, s)
-		                : e > s && x.testUnchecked(f.slice(s, e));
-		            if (hit && !dotPortion(f, next, f.length, dot, sep))
-		                return 'yes';
-		            if (head || dotPortion(f, s, next, dot, sep))
-		                return 'no';
-		            s = next;
-		        }
-		        return 'no';
-		    }
-		    // the last split, if it was the same path with the same split
-		    // settings
-		    #cachedSplit(f) {
-		        const last = lastSplit;
-		        return last?.f === f &&
-		            last.isWindows === this.isWindows &&
-		            last.preserveMultipleSlashes === this.preserveMultipleSlashes &&
-		            last.normalize === this.#form
-		            ? last
-		            : undefined;
-		    }
-		    // split a path for match(), and keep the parts for the next call
-		    #split(f) {
-		        const { isWindows, preserveMultipleSlashes } = this;
-		        // windows: need to use /, not \
-		        let parts = this.#slashSplit(isWindows ? f.split('\\').join('/') : f);
-		        // normalize each portion, so that a char that normalizes to `/`
-		        // does not make a new portion
-		        const normalize = this.#form;
-		        if (normalize)
-		            parts = parts.map(p => p.normalize(normalize));
-		        lastSplit = {
-		            f,
-		            isWindows,
-		            preserveMultipleSlashes,
-		            normalize,
-		            parts,
-		        };
-		        return lastSplit;
-		    }
-		    // resolve `.` and `..` portions of a path, for level 2
-		    #levelTwoFileOptimize(file) {
-		        // work on a copy, so that the cached parts do not change
-		        const parts = [...file];
-		        let didSomething = false;
-		        do {
-		            didSomething = false;
-		            // <pre>/<e>/<rest> -> <pre>/<rest>
-		            if (!this.preserveMultipleSlashes) {
-		                for (let i = 1; i < parts.length - 1; i++) {
-		                    const p = parts[i];
-		                    // don't squeeze out UNC patterns
-		                    if (i === 1 && p === '' && parts[0] === '')
-		                        continue;
-		                    if (p === '.' || p === '') {
-		                        didSomething = true;
-		                        parts.splice(i, 1);
-		                        i--;
-		                    }
-		                }
-		                if (parts[0] === '.' &&
-		                    parts.length === 2 &&
-		                    (parts[1] === '.' || parts[1] === '')) {
-		                    didSomething = true;
-		                    parts.pop();
-		                }
-		            }
-		            // <pre>/<p>/../<rest> -> <pre>/<rest>
-		            // .. can not remove the root of a Windows path
-		            const root = this.#rootIndex(parts) + 1;
-		            let dd = root;
-		            while (-1 !== (dd = parts.indexOf('..', dd + 1))) {
-		                const p = parts[dd - 1];
-		                if (p && p !== '.' && p !== '..' && p !== '**') {
-		                    didSomething = true;
-		                    parts.splice(dd - 1, 2);
-		                    dd = Math.max(dd - 2, root);
-		                }
-		            }
-		        } while (didSomething);
-		        return parts.length === 0 ? [''] : parts;
-		    }
-		    // First phase: single-pattern processing
-		    // <pre> is 1 or more portions
-		    // <rest> is 1 or more portions
-		    // <p> is any portion other than ., .., '', or **
-		    // <e> is . or ''
-		    //
-		    // **/.. is *brutal* for filesystem walking performance, because
-		    // it effectively resets the recursive walk each time it occurs,
-		    // and ** cannot be reduced out by a .. pattern part like a regexp
-		    // or most strings (other than .., ., and '') can be.
-		    //
-		    // <pre>/**/../<p>/<p>/<rest> -> {<pre>/../<p>/<p>/<rest>,<pre>/**/<p>/<p>/<rest>}
-		    // <pre>/<e>/<rest> -> <pre>/<rest>
-		    // <pre>/<p>/../<rest> -> <pre>/<rest>
-		    // **/**/<rest> -> **/<rest>
-		    //
-		    // **/*/<rest> -> */**/<rest> <== not valid because ** doesn't follow
-		    // this WOULD be allowed if ** did follow symlinks, or * didn't
-		    firstPhasePreProcess(globParts) {
-		        // each **/.. split doubles the patterns, and adds a copy of the
-		        // whole pattern. Throw if either gets too large. A partial split
-		        // would match some paths and not others, depending on which rows
-		        // the pass reached first.
-		        const braceExpandMax = limit(this.options.braceExpandMax) ?? DEFAULT_BRACE_EXPAND_MAX;
-		        let splitCells = 0;
-		        const maxSplitCells = 1_000_000;
-		        let didSomething = false;
-		        do {
-		            didSomething = false;
-		            // <pre>/**/../<p>/<p>/<rest> -> {<pre>/../<p>/<p>/<rest>,<pre>/**/<p>/<p>/<rest>}
-		            for (let parts of globParts) {
-		                let gs = -1;
-		                while (-1 !== (gs = parts.indexOf('**', gs + 1))) {
-		                    let gss = gs;
-		                    while (parts[gss + 1] === '**') {
-		                        // <pre>/**/**/<rest> -> <pre>/**/<rest>
-		                        gss++;
-		                    }
-		                    // eg, if gs is 2 and gss is 4, that means we have 3 **
-		                    // parts, and can remove 2 of them.
-		                    if (gss > gs) {
-		                        parts.splice(gs + 1, gss - gs);
-		                    }
-		                    let next = parts[gs + 1];
-		                    const p = parts[gs + 2];
-		                    const p2 = parts[gs + 3];
-		                    if (next !== '..')
-		                        continue;
-		                    if (!p ||
-		                        p === '.' ||
-		                        p === '..' ||
-		                        !p2 ||
-		                        p2 === '.' ||
-		                        p2 === '..') {
-		                        continue;
-		                    }
-		                    // Check before changing parts or allocating the new row.
-		                    const addedCells = parts.length - 1;
-		                    if (globParts.length >= braceExpandMax ||
-		                        splitCells + addedCells > maxSplitCells) {
-		                        throw new RangeError(`optimizationLevel 2: too many patterns from '**/..'`);
-		                    }
-		                    didSomething = true;
-		                    // edit parts in place, and push the new one
-		                    parts.splice(gs, 1);
-		                    const other = parts.slice(0);
-		                    other[gs] = '**';
-		                    splitCells += addedCells;
-		                    globParts.push(other);
-		                    gs--;
-		                }
-		                // <pre>/<e>/<rest> -> <pre>/<rest>
-		                if (!this.preserveMultipleSlashes) {
-		                    for (let i = 1; i < parts.length - 1; i++) {
-		                        const p = parts[i];
-		                        // don't squeeze out UNC patterns
-		                        if (i === 1 && p === '' && parts[0] === '')
-		                            continue;
-		                        if (p === '.' || p === '') {
-		                            didSomething = true;
-		                            parts.splice(i, 1);
-		                            i--;
-		                        }
-		                    }
-		                    if (parts[0] === '.' &&
-		                        parts.length === 2 &&
-		                        (parts[1] === '.' || parts[1] === '')) {
-		                        didSomething = true;
-		                        parts.pop();
-		                    }
-		                }
-		                // <pre>/<p>/../<rest> -> <pre>/<rest>
-		                // .. can not remove the root of a Windows path
-		                const root = this.#rootIndex(parts) + 1;
-		                let dd = root;
-		                while (-1 !== (dd = parts.indexOf('..', dd + 1))) {
-		                    const p = parts[dd - 1];
-		                    if (p && p !== '.' && p !== '..' && p !== '**') {
-		                        didSomething = true;
-		                        const needDot = dd === 1 && parts[dd + 1] === '**';
-		                        const splin = needDot ? ['.'] : [];
-		                        parts.splice(dd - 1, 2, ...splin);
-		                        if (parts.length === 0)
-		                            parts.push('');
-		                        dd = Math.max(dd - 2, root);
-		                    }
-		                }
-		            }
-		        } while (didSomething);
-		        return globParts;
-		    }
-		    // second phase: multi-pattern dedupes
-		    // {<pre>/<rest>,<pre>/<rest>} -> <pre>/<rest>
-		    // {<pre>/*/<rest>,<pre>/<p>/<rest>} -> <pre>/*/<rest>
-		    secondPhasePreProcess(globParts) {
-		        const keys = new Set();
-		        const rows = globParts.filter(parts => {
-		            const key = parts.join('/');
-		            if (keys.has(key))
-		                return false;
-		            keys.add(key);
-		            return true;
-		        });
-		        // A row is covered by another row that has `*` at some positions,
-		        // and is the same at all others. Collect each distinct set of `*`
-		        // positions, then look up each row with `*` put at those positions.
-		        const stars = new Map();
-		        for (const parts of rows) {
-		            const s = [];
-		            for (let i = 0; i < parts.length; i++) {
-		                if (parts[i] === '*')
-		                    s.push(i);
-		            }
-		            if (s.length)
-		                stars.set(s.join(','), s);
-		        }
-		        // Each row is checked against each set of `*` positions, so skip
-		        // this if there are too many. The patterns match the same paths
-		        // either way.
-		        if (!stars.size || rows.length * stars.size > 100_000)
-		            return rows;
-		        const { dot } = this.options;
-		        return rows.filter(parts => {
-		            for (const s of stars.values()) {
-		                if (s[s.length - 1] >= parts.length)
-		                    continue;
-		                const c = [...parts];
-		                let ok = true;
-		                let changed = false;
-		                for (const i of s) {
-		                    const p = parts[i];
-		                    if (p === '*')
-		                        continue;
-		                    if (!p || p === '**' || (!dot && p.startsWith('.'))) {
-		                        ok = false;
-		                        break;
-		                    }
-		                    c[i] = '*';
-		                    changed = true;
-		                }
-		                if (ok && changed && keys.has(c.join('/')))
-		                    return false;
-		            }
-		            return true;
-		        });
-		    }
-		    parseNegate() {
-		        if (this.nonegate)
-		            return;
-		        const pattern = this.pattern;
-		        let negate = false;
-		        let negateOffset = 0;
-		        for (let i = 0; i < pattern.length && pattern.charAt(i) === '!'; i++) {
-		            negate = !negate;
-		            negateOffset++;
-		        }
-		        if (negateOffset)
-		            this.pattern = pattern.slice(negateOffset);
-		        this.negate = negate;
-		    }
-		    // Match the parts of a path against one row of the set. `resolved`
-		    // is the parts after level 2 resolves `.` and `..` in them, or the
-		    // same parts below level 2. Set partial to true to test if, for
-		    // example, "/a/b" matches the start of "/*/b/*/d". Partial means, if
-		    // you run out of file before you run out of pattern, then that's
-		    // fine, as long as all the parts match.
-		    #matchRow(file, resolved, pattern, partial) {
-		        let fileStartIndex = 0;
-		        let patternStartIndex = 0;
-		        // UNC paths like //?/X:/... can match X:/... and vice versa, and
-		        // //?/UNC/host/share/... can match //host/share/... and vice versa.
-		        // Drive letters in absolute drive or unc paths, and the host and
-		        // share of UNC paths, are always compared case-insensitively.
-		        const fh = this.isWindows ? uncHost(resolved) : -1;
-		        const ph = fh === -1 ? -1 : uncHost(pattern);
-		        if (ph !== -1) {
-		            const host = pattern[ph];
-		            const share = pattern[ph + 1];
-		            if (typeof host !== 'string' || typeof share !== 'string') {
-		                // a host or share with magic is matched as usual
-		                fileStartIndex = fh;
-		                patternStartIndex = ph;
-		            }
-		            else if (resolved[fh].toLowerCase() === host.toLowerCase() &&
-		                resolved[fh + 1].toLowerCase() === share.toLowerCase()) {
-		                fileStartIndex = fh + 2;
-		                patternStartIndex = ph + 2;
-		            }
-		        }
-		        else if (this.isWindows) {
-		            const fileDrive = typeof file[0] === 'string' && /^[a-z]:$/i.test(file[0]);
-		            const fileUNC = !fileDrive &&
-		                file[0] === '' &&
-		                file[1] === '' &&
-		                file[2] === '?' &&
-		                /^[a-z]:$/i.test(file[3]);
-		            const patternDrive = typeof pattern[0] === 'string' && /^[a-z]:$/i.test(pattern[0]);
-		            const patternUNC = !patternDrive &&
-		                pattern[0] === '' &&
-		                pattern[1] === '' &&
-		                pattern[2] === '?' &&
-		                typeof pattern[3] === 'string' &&
-		                /^[a-z]:$/i.test(pattern[3]);
-		            const fdi = fileUNC ? 3 : fileDrive ? 0 : undefined;
-		            const pdi = patternUNC ? 3 : patternDrive ? 0 : undefined;
-		            if (typeof fdi === 'number' && typeof pdi === 'number') {
-		                const [fd, pd] = [
-		                    file[fdi],
-		                    pattern[pdi],
-		                ];
-		                // the drives match, so start matching after them
-		                if (fd.toLowerCase() === pd.toLowerCase()) {
-		                    patternStartIndex = pdi + 1;
-		                    fileStartIndex = fdi + 1;
-		                }
-		            }
-		        }
-		        // the drive letters are found in the parts before level 2 resolves
-		        // them, and the match uses the resolved parts
-		        file = resolved;
-		        if (pattern.includes(exports.GLOBSTAR)) {
-		            return this.#matchGlobstar(file, pattern, partial, fileStartIndex, patternStartIndex);
-		        }
-		        return this.#matchOne(file, pattern, partial, fileStartIndex, patternStartIndex);
-		    }
-		    #matchGlobstar(file, pattern, partial, fileIndex, patternIndex) {
-		        const { head, body, tail, segments } = this.#getGlobstarParts(pattern, partial, patternIndex);
-		        // check the head, from the current file/pattern index.
-		        if (head.length) {
-		            const headEnd = fileIndex + head.length;
-		            if (!this.#matchOne(file, head, partial, fileIndex, 0, headEnd)) {
-		                return false;
-		            }
-		            fileIndex += head.length;
-		            patternIndex += head.length;
-		        }
-		        // now we know the head matches!
-		        // if the last portion is not empty, it MUST match the end
-		        // check the tail
-		        let fileTailMatch = 0;
-		        if (tail.length) {
-		            // if head + tail > file, then we cannot possibly match
-		            if (tail.length + fileIndex > file.length)
-		                return false;
-		            // try to match the tail
-		            let tailStart = file.length - tail.length;
-		            if (this.#matchOne(file, tail, partial, tailStart, 0)) {
-		                fileTailMatch = tail.length;
-		            }
-		            else {
-		                // affordance for stuff like a/**/* matching a/b/
-		                // if the last file portion is '', and there's more to the pattern
-		                // then try without the '' bit.
-		                if (file[file.length - 1] !== '' ||
-		                    fileIndex + tail.length === file.length) {
-		                    return false;
-		                }
-		                tailStart--;
-		                if (!this.#matchOne(file, tail, partial, tailStart, 0)) {
-		                    return false;
-		                }
-		                fileTailMatch = tail.length + 1;
-		            }
-		        }
-		        // now we know the tail matches!
-		        // the middle is zero or more portions wrapped in **, possibly
-		        // containing more ** sections.
-		        // so a/**/b/**/c/**/d has become **/b/**/c/**
-		        // if it's empty, it means a/**/b, just verify we have no bad dots
-		        // if there's no tail, so it ends on /**, then we must have *something*
-		        // after the head, or it's not a matc
-		        if (!body.length) {
-		            let sawSome = !!fileTailMatch;
-		            for (let i = fileIndex; i < file.length - fileTailMatch; i++) {
-		                const f = String(file[i]);
-		                sawSome = true;
-		                if (f === '.' ||
-		                    f === '..' ||
-		                    (!this.options.dot && f.startsWith('.'))) {
-		                    return false;
-		                }
-		            }
-		            // in partial mode, we just need to get past all file parts
-		            return partial || sawSome;
-		        }
-		        // now we know that there's one or more body sections, which can
-		        // be matched anywhere from the 0 index (because the head was pruned)
-		        // through to the length-fileTailMatch index.
-		        return !!this.#matchGlobStarBodySections(file, segments, file.length - fileTailMatch, fileIndex, 0, partial, 0, !!fileTailMatch, new Array(segments.length).fill(-1));
-		    }
-		    // Split the pattern into head, tail, and middle of ** delimited
-		    // parts. The tail has to be at the end, and the others just have to
-		    // be found in order from the head. These only depend on the pattern
-		    // row, so they are kept for the next path.
-		    #getGlobstarParts(pattern, partial, patternIndex) {
-		        let byStart = this.#globstarParts.get(pattern);
-		        if (!byStart) {
-		            byStart = [];
-		            this.#globstarParts.set(pattern, byStart);
-		        }
-		        const key = patternIndex * 2 + (partial ? 1 : 0);
-		        const found = byStart[key];
-		        if (found)
-		            return found;
-		        const firstgs = pattern.indexOf(exports.GLOBSTAR, patternIndex);
-		        const lastgs = pattern.lastIndexOf(exports.GLOBSTAR);
-		        const head = pattern.slice(patternIndex, firstgs);
-		        const body = pattern.slice(firstgs + 1, partial ? undefined : lastgs);
-		        const tail = partial ? [] : pattern.slice(lastgs + 1);
-		        // split the body up into sections, and note the number of
-		        // portions that must come after the start of each one
-		        const segments = [[[], 0]];
-		        let current = segments[0];
-		        let nonGsParts = 0;
-		        const nonGsPartsSums = [0];
-		        for (const b of body) {
-		            if (b === exports.GLOBSTAR) {
-		                nonGsPartsSums.push(nonGsParts);
-		                current = [[], 0];
-		                segments.push(current);
-		            }
-		            else {
-		                current[0].push(b);
-		                nonGsParts++;
-		            }
-		        }
-		        // the portions in this section and the ones after it
-		        segments.forEach((b, i) => {
-		            b[1] = nonGsParts - nonGsPartsSums[i];
-		        });
-		        const parts = { head, body, tail, segments };
-		        byStart[key] = parts;
-		        return parts;
-		    }
-		    // return false for "nope, not matching"
-		    // return null for "not matching, cannot keep trying"
-		    #matchGlobStarBodySections(file, 
-		    // pattern section, and the portions that it and the rest need
-		    bodySegments, 
-		    // the end of the file portions that the body can match
-		    fileLength, fileIndex, bodyIndex, partial, globStarDepth, sawTail, 
-		    // for each body segment, the last file index that a walk has
-		    // already tried it at, or -1. A walk from a place does the same no
-		    // matter how it got there, and it only comes back if it found no
-		    // match, so a walk that gets to one stops. The walks of a segment
-		    // only go forward: each walk of the one before it tries it at
-		    // later places, and starts after the places that walk tried. So
-		    // the places it was tried at are the ones up to this index.
-		    tried) {
-		        // take the first body segment, and walk from fileIndex to its "after"
-		        // value at the end
-		        // If it doesn't match at that position, we increment, until we hit
-		        // that final possible position, and give up.
-		        // If it does match, then advance and try to rest.
-		        // If any of them fail we keep walking forward.
-		        // this is still a bit recursively painful, but it's more constrained
-		        // than previous implementations, because we never test something that
-		        // can't possibly be a valid matching condition.
-		        const bs = bodySegments[bodyIndex];
-		        if (!bs) {
-		            // with partial, the body is the rest of the pattern, so it
-		            // matches if no portions are left, or only the '' of a trailing
-		            // / (as a/* matches a/b/). A ** at the end walks them as its own
-		            // empty section.
-		            if (partial) {
-		                return (fileIndex >= fileLength ||
-		                    (fileIndex === fileLength - 1 && file[fileIndex] === ''));
-		            }
-		            // just make sure that there's no bad dots before the tail
-		            for (let i = fileIndex; i < fileLength; i++) {
-		                sawTail = true;
-		                const f = file[i];
-		                if (f === '.' ||
-		                    f === '..' ||
-		                    (!this.options.dot && f.startsWith('.'))) {
-		                    return false;
-		                }
-		            }
-		            return sawTail;
-		        }
-		        // have a non-globstar body section to test, up to the last index
-		        // where it can start
-		        const [body, need] = bs;
-		        // with partial, the path can end before the body does
-		        const after = partial ? fileLength : fileLength - need;
-		        while (fileIndex <= after) {
-		            if (fileIndex <= tried[bodyIndex])
-		                return false;
-		            tried[bodyIndex] = fileIndex;
-		            const m = this.#matchOne(file, body, partial, fileIndex, 0, fileIndex + body.length);
-		            // if limit exceeded, no match. intentional false negative,
-		            // acceptable break in correctness for security.
-		            if (m && globStarDepth < this.maxGlobstarRecursion) {
-		                // match! see if the rest match. if so, we're done!
-		                const sub = this.#matchGlobStarBodySections(file, bodySegments, fileLength, fileIndex + body.length, bodyIndex + 1, partial, globStarDepth + 1, sawTail, tried);
-		                if (sub !== false) {
-		                    return sub;
-		                }
-		            }
-		            // the ** does not walk past the last place the body can start
-		            if (fileIndex === after)
-		                break;
-		            const f = file[fileIndex];
-		            if (f === '.' ||
-		                f === '..' ||
-		                (!this.options.dot && f.startsWith('.'))) {
-		                return false;
-		            }
-		            fileIndex++;
-		        }
-		        // walked off. no point continuing
-		        return partial || null;
-		    }
-		    #matchOne(file, pattern, partial, fileIndex, patternIndex, 
-		    // only match the file portions before this index
-		    fileEnd = file.length) {
-		        let fi;
-		        let pi;
-		        let pl;
-		        let fl;
-		        for (fi = fileIndex,
-		            pi = patternIndex,
-		            fl = Math.min(fileEnd, file.length),
-		            pl = pattern.length; fi < fl && pi < pl; fi++, pi++) {
-		            let p = pattern[pi];
-		            let f = file[fi];
-		            // ubq: not measured: should be impossible
-		            if (p === false || p === exports.GLOBSTAR) {
-		                return false;
-		            }
-		            // something other than **
-		            // non-magic patterns just have to match exactly
-		            // patterns with magic have been turned into Matchers.
-		            if (!portionMatch(p, f))
-		                return false;
-		        }
-		        // Note: ending in / means that we'll get a final ""
-		        // at the end of the pattern.  This can only match a
-		        // corresponding "" at the end of the file.
-		        // If the file ends in /, then it can only match a
-		        // a pattern that ends in /, unless the pattern just
-		        // doesn't have any more for it. But, a/b/ should *not*
-		        // match "a/b/*", even though * can match "", except in
-		        // partial mode, where it might simply not be reached yet.
-		        // However, a/b/ should still satisfy a/*
-		        // now either we fell off the end of the pattern, or we're done.
-		        if (fi === fl && pi === pl) {
-		            // ran out of pattern and filename at the same time.
-		            // an exact hit!
-		            return true;
-		        }
-		        else if (fi === fl) {
-		            // ran out of file, but still had pattern left.
-		            // this is ok if we're doing the match as part of
-		            // a glob fs traversal.
-		            return partial;
-		        }
-		        else if (pi === pl) {
-		            // ran out of pattern, still have file left.
-		            // this is only acceptable if we're on the very last
-		            // empty segment of a file with a trailing slash.
-		            // a/* should match a/b/
-		            return fi === fl - 1 && file[fi] === '';
-		        }
-		        else {
-		            // ubq: not measured: should be unreachable
-		            throw new Error('wtf?');
-		        }
-		    }
-		    braceExpand() {
-		        return (0, exports.braceExpand)(this.pattern, this.options);
-		    }
-		    // Expand braces, except numeric ranges such as {0..999} with at
-		    // least RANGE_MIN values. Each of those stays in its pattern as
-		    // `<mark>0..999<mark>`, for the Matcher to test. If a range might
-		    // be inside a [...] class, expand all of them instead.
-		    #expandBraces() {
-		        const { pattern } = this;
-		        if (this.options.nobrace)
-		            return this.braceExpand();
-		        let code = 0xe000;
-		        while (pattern.includes(String.fromCharCode(code))) {
-		            if (++code > 0xf8ff)
-		                return this.braceExpand();
-		        }
-		        const mark = String.fromCharCode(code);
-		        let found = false;
-		        const marked = pattern.replace(rangeRe, (m, lo, hi) => {
-		            const a = Number(lo);
-		            const b = Number(hi);
-		            if (!Number.isSafeInteger(a) ||
-		                !Number.isSafeInteger(b) ||
-		                Math.abs(a - b) + 1 < RANGE_MIN) {
-		                return m;
-		            }
-		            found = true;
-		            return `${mark}${lo}..${hi}${mark}`;
-		        });
-		        if (!found)
-		            return this.braceExpand();
-		        const set = (0, exports.braceExpand)(marked, this.options);
-		        for (const p of set) {
-		            for (const portion of p.split('/')) {
-		                const c = portion.indexOf('[');
-		                if (c !== -1 && c < portion.lastIndexOf(mark)) {
-		                    return this.braceExpand();
-		                }
-		                if (!this.options.noext && inRepeatOrNegExt(portion, mark)) {
-		                    return this.braceExpand();
-		                }
-		            }
-		        }
-		        this.#rangeMark = mark;
-		        return set;
-		    }
-		    parse(pattern) {
-		        (0, assert_valid_pattern_js_1.assertValidPattern)(pattern);
-		        const options = this.options;
-		        // shortcuts
-		        if (pattern === '**')
-		            return exports.GLOBSTAR;
-		        if (pattern === '')
-		            return '';
-		        const { nocase, nocaseMagicOnly, noext = false, dot, normalize, } = options;
-		        const rangeMark = this.#rangeMark;
-		        const lit = rangeMark && pattern.includes(rangeMark)
-		            ? undefined
-		            : literal(pattern, noext);
-		        // in nocase mode, a literal with cased chars still needs a
-		        // Matcher, unless nocaseMagicOnly is set.
-		        if (lit !== undefined &&
-		            !(nocase &&
-		                !nocaseMagicOnly &&
-		                pattern.toUpperCase() !== pattern.toLowerCase())) {
-		            return this.#norm(lit);
-		        }
-		        if (this.#pending)
-		            return PENDING;
-		        let m = this.#matchers.get(pattern);
-		        if (!m) {
-		            if (!noext)
-		                assertValidExtglobs(pattern);
-		            m = new nonrecursive_glob_match_1.Matcher(pattern, {
-		                nocase,
-		                noext,
-		                dot,
-		                normalize,
-		                ...(rangeMark && { rangeMark }),
-		            });
-		            this.#matchers.set(pattern, m);
-		        }
-		        return m;
-		    }
-		    #slashSplit(p) {
-		        // if p starts with // on windows, we preserve that
-		        // so that UNC paths aren't broken.  Otherwise, any number of
-		        // / characters are coalesced into one, unless
-		        // preserveMultipleSlashes is set to true.
-		        if (this.preserveMultipleSlashes) {
-		            return p.split('/');
-		        }
-		        else if (this.isWindows && /^\/\/[^/]+/.test(p)) {
-		            // add an extra '' for the one we lose
-		            return ['', ...p.split(/\/+/)];
-		        }
-		        else {
-		            return p.split(/\/+/);
-		        }
-		    }
-		    match(f, partial = this.partial) {
-		        // short-circuit in the case of busted things.
-		        // comments, etc.
-		        if (this.comment) {
-		            return false;
-		        }
-		        if (this.empty) {
-		            return f === '';
-		        }
-		        if (f === '/' && partial) {
-		            return true;
-		        }
-		        const options = this.options;
-		        // treat the test path as a set of pathparts. If it was not just
-		        // split or checked, check that it can match before splitting it.
-		        let split = this.#cachedSplit(f);
-		        if (!split) {
-		            // the checks look at the path as given, so not if it is
-		            // normalized
-		            if (!partial &&
-		                !this.#form &&
-		                (this.#endCheck || this.#literalCheck) &&
-		                lastChecked !== f) {
-		                lastChecked = f;
-		                const can = this.#canMatch(f);
-		                if (can === 'no')
-		                    return options.flipNegate ? false : this.negate;
-		                if (can === 'yes')
-		                    return options.flipNegate ? true : !this.negate;
-		            }
-		            split = this.#split(f);
-		        }
-		        const ff = split.parts;
-		        // the parts after level 2 resolves them, kept for the next pattern
-		        // that tests the same path
-		        const resolved = this.#level2
-		            ? (split.resolved ??= this.#levelTwoFileOptimize(ff))
-		            : ff;
-		        // just ONE of the pattern sets in this.set needs to match
-		        // in order for it to be valid.  If negating, then just one
-		        // match means that we have failed.
-		        // Either way, return on the first hit.
-		        const set = this.set;
-		        // Find the basename of the path by looking for the last non-empty segment
-		        let filename = ff[ff.length - 1];
-		        if (!filename) {
-		            for (let i = ff.length - 2; !filename && i >= 0; i--) {
-		                filename = ff[i];
-		            }
-		        }
-		        for (let r = 0; r < set.length; r++) {
-		            const pattern = set[r];
-		            const shape = partial ? undefined : this.#shapes[r];
-		            // level 2 does not change a path of one portion
-		            const hit = shape === 'base'
-		                ? portionMatch(pattern[0], filename)
-		                : shape
-		                    ? this.#matchShape(resolved, pattern, shape)
-		                    : options.matchBase && pattern.length === 1
-		                        ? this.#matchRow([filename], [filename], pattern, partial)
-		                        : this.#matchRow(ff, resolved, pattern, partial);
-		            if (hit) {
-		                if (options.flipNegate) {
-		                    return true;
-		                }
-		                return !this.negate;
-		            }
-		        }
-		        // didn't get any hits.  this is success if it's a negative
-		        // pattern, failure otherwise.
-		        if (options.flipNegate) {
-		            return false;
-		        }
-		        return this.negate;
-		    }
-		    static defaults(def) {
-		        return exports.minimatch.defaults(def).Minimatch;
-		    }
-		}
-		exports.Minimatch = Minimatch;
-		var escape_js_2 = require_escape();
-		Object.defineProperty(exports, "escape", { enumerable: true, get: function () { return escape_js_2.escape; } });
-		var unescape_js_2 = require_unescape();
-		Object.defineProperty(exports, "unescape", { enumerable: true, get: function () { return unescape_js_2.unescape; } });
-		exports.minimatch.Minimatch = Minimatch;
-		exports.minimatch.escape = escape_js_1.escape;
-		exports.minimatch.unescape = unescape_js_1.unescape;
-		
-	} (commonjs$3));
-	return commonjs$3;
+	} (index_min));
+	return index_min;
 }
 
 var hasRequiredRole;
@@ -137154,7 +133236,7 @@ function requireRole () {
 	Object.defineProperty(role, "__esModule", { value: true });
 	role.SuccinctRoles = role.DelegatedRole = role.Role = role.TOP_LEVEL_ROLE_NAMES = void 0;
 	const crypto_1 = __importDefault(crypto__default);
-	const minimatch_1 = requireCommonjs();
+	const minimatch_1 = requireIndex_min();
 	const util_1 = __importDefault(require$$0__default);
 	const error_1 = requireError$3();
 	const utils_1 = requireUtils();
