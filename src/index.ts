@@ -69,7 +69,13 @@ import {
   selectMiseRelease
 } from './release-index.js'
 import { toolVersionOutputs } from './tool-versions.js'
-import { buildInstallCommand } from './install-args.js'
+import { buildInstallCommand, installArgsCacheInput } from './install-args.js'
+import {
+  installedTools,
+  readInstalledTools,
+  recordInstalledTools,
+  uncachedToolsWarning
+} from './uncached-tools.js'
 import { exportMiseEnvironment } from './env-export.js'
 import { misePathDirs, withPathOutside } from './mise-path.js'
 import {
@@ -191,6 +197,7 @@ async function run(): Promise<void> {
           await withActionPath(() => saveCache(cacheKey))
         }
       }
+      if (core.getBooleanInput('cache')) recordCachedTools()
     }
     await miseLs()
     await setToolVersionOutputs()
@@ -1820,10 +1827,48 @@ async function post(): Promise<void> {
       core.warning(`Failed to save mise cache: ${errorMessage(err)}`)
     }
   }
+  warnUncachedTools(Boolean(cacheKey))
   try {
     await withActionPath(() => saveTaskCache())
   } catch (err) {
     core.warning(`Failed to save mise task cache: ${errorMessage(err)}`)
+  }
+}
+
+/** Remember what the action installed, to compare with in the post step. */
+function recordCachedTools(): void {
+  const tempDir = process.env.RUNNER_TEMP
+  if (!tempDir) return
+  try {
+    recordInstalledTools(tempDir, miseDir(), installedTools(miseDir()))
+    core.saveState('CACHED_TOOLS_RECORDED', 'true')
+  } catch (err) {
+    core.debug(`Failed to record installed tools: ${errorMessage(err)}`)
+  }
+}
+
+/** Point out tools that later steps installed and no cache will hold. */
+function warnUncachedTools(savedInPost: boolean): void {
+  const tempDir = process.env.RUNNER_TEMP
+  if (!tempDir || !core.getState('CACHED_TOOLS_RECORDED')) return
+  try {
+    const before = readInstalledTools(tempDir, miseDir())
+    if (!before) return
+    const after = installedTools(miseDir())
+    // Another use of the action in this job runs its post step after this one
+    // and should not repeat the warning.
+    recordInstalledTools(tempDir, miseDir(), after)
+    if (savedInPost) return
+    const warning = uncachedToolsWarning(
+      before,
+      after,
+      core.getBooleanInput('bootstrap')
+        ? undefined
+        : core.getInput('install_args')
+    )
+    if (warning) core.warning(warning)
+  } catch (err) {
+    core.debug(`Failed to check for uncached tools: ${errorMessage(err)}`)
   }
 }
 
@@ -2065,13 +2110,9 @@ async function processCacheKeyTemplate(template: string): Promise<string> {
   // Calculate install args hash
   let installArgsHash = ''
   if (installArgs) {
-    const tools = installArgs
-      .split(' ')
-      .filter(arg => !arg.startsWith('-'))
-      .sort()
-      .join(' ')
-    if (tools) {
-      installArgsHash = crypto.createHash('sha256').update(tools).digest('hex')
+    const input = installArgsCacheInput(installArgs)
+    if (input) {
+      installArgsHash = crypto.createHash('sha256').update(input).digest('hex')
     }
   }
 
