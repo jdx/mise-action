@@ -56,6 +56,16 @@ test('a flag without tools does not share the cache of a plain install', () => {
   )
 })
 
+test('a flag value stays with its flag', () => {
+  for (const flag of ['-E', '--env', '-C', '--cd', '--shared', '--before']) {
+    assert.notEqual(
+      installArgsCacheInput(`${flag} bun node`),
+      installArgsCacheInput(`${flag} node bun`),
+      flag
+    )
+  }
+})
+
 test('flag order does not change the cache input', () => {
   assert.equal(
     installArgsCacheInput('--include-lazy --monorepo bun'),

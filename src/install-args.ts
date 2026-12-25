@@ -20,6 +20,10 @@ const NEUTRAL_FLAG =
   /^(?:-[fqvy]+|-j=?\d+|--(?:force|locked|quiet|raw|silent|verbose|yes)|--jobs=.*)$/
 /** Flags whose value may follow as a separate argument. */
 const VALUE_FLAGS = new Set([
+  '-C',
+  '--cd',
+  '-E',
+  '--env',
   '-j',
   '--jobs',
   '--before',
