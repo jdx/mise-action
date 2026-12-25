@@ -4133,7 +4133,7 @@ Author: bdehamer@github.com
 ---
 
 Name: packslip
-Version: 1.12.0
+Version: 1.12.1
 License: MIT
 Private: false
 Description: Verify a packslip release bundle and the files downloaded from it
