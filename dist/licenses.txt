@@ -841,7 +841,7 @@ Private: false
 ---
 
 Name: fast-xml-parser
-Version: 5.12.1
+Version: 5.12.2
 License: MIT
 Private: false
 Description: Validate XML, Parse XML, Build XML without C/C++ based libraries
@@ -1022,7 +1022,7 @@ SOFTWARE.
 ---
 
 Name: is-unsafe
-Version: 2.0.3
+Version: 2.0.4
 License: MIT
 Private: false
 Description: Zero-dependency, DOM-free, pure predicate for detecting unsafe strings across HTML, XML, SVG, SQL, SHELL, and REGEX contexts
@@ -1056,7 +1056,7 @@ SOFTWARE.
 ---
 
 Name: fast-xml-builder
-Version: 1.3.2
+Version: 1.3.4
 License: MIT
 Private: false
 Description: Build XML from JSON without C/C++ based libraries
@@ -3386,7 +3386,7 @@ USE OR PERFORMANCE OF THIS SOFTWARE.
 ---
 
 Name: lru-cache
-Version: 11.6.0
+Version: 11.6.6
 License: BlueOak-1.0.0
 Private: false
 Description: A cache object that deletes the least-recently-used items.
@@ -3714,7 +3714,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ---
 
 Name: ip-address
-Version: 10.7.7
+Version: 10.7.8
 License: MIT
 Private: false
 Description: A library for parsing IPv4 and IPv6 IP addresses in node and the browser.
@@ -4121,73 +4121,6 @@ SOFTWARE.
 
 ---
 
-Name: @isaacs/nonrecursive-glob-match
-Version: 1.1.4
-License: BlueOak-1.0.0
-Private: false
-Description: a single-path-portion glob matcher not subject to recursive backtracking ReDoS
-Repository: git+https://github.com/isaacs/nonrecursive-glob-match.git
-License Text:
-===
-
-# Blue Oak Model License
-
-Version 1.0.0
-
-## Purpose
-
-This license gives everyone as much permission to work with
-this software as possible, while protecting contributors
-from liability.
-
-## Acceptance
-
-In order to receive this license, you must agree to its
-rules.  The rules of this license are both obligations
-under that agreement and conditions to your license.
-You must not do anything with this software that triggers
-a rule that you cannot or will not follow.
-
-## Copyright
-
-Each contributor licenses you to do everything with this
-software that would otherwise infringe that contributor's
-copyright in it.
-
-## Notices
-
-You must ensure that everyone who gets a copy of
-any part of this software from you, with or without
-changes, also gets the text of this license or a link to
-<https://blueoakcouncil.org/license/1.0.0>.
-
-## Excuse
-
-If anyone notifies you in writing that you have not
-complied with [Notices](#notices), you can keep your
-license by taking all practical steps to comply within 30
-days after the notice.  If you do not do so, your license
-ends immediately.
-
-## Patent
-
-Each contributor licenses you to do everything with this
-software that would otherwise infringe any patent claims
-they can license or become able to license.
-
-## Reliability
-
-No contributor can revoke this license.
-
-## No Liability
-
-***As far as the law allows, this software comes as is,
-without any warranty or condition, and no contributor
-will be liable to anyone for any damages related to this
-software or this license, under any kind of legal claim.***
-
----
-
 Name: @sigstore/verify
 Version: 4.1.5
 License: Apache-2.0
@@ -4200,7 +4133,7 @@ Author: bdehamer@github.com
 ---
 
 Name: packslip
-Version: 1.12.0
+Version: 1.12.1
 License: MIT
 Private: false
 Description: Verify a packslip release bundle and the files downloaded from it
