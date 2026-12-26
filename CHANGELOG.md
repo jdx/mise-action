@@ -1,6 +1,24 @@
 # Changelog
 
 ---
+## [5.7.1](https://github.com/jdx/mise-action/compare/v5.7.0..v5.7.1) - 2026-12-26
+
+### 🐛 Bug Fixes
+
+- **(upgrade)** give update tools a read token when another token publishes (#799) by [@jdx](https://github.com/jdx) in [#799](https://github.com/jdx/mise-action/pull/799)
+- include install flags in the cache key and warn about uncached tools (#804) by [@jdx](https://github.com/jdx) in [#804](https://github.com/jdx/mise-action/pull/804)
+
+### 📚 Documentation
+
+- tell agents to end fix replies with a 👍 request (#796) by [@jdx](https://github.com/jdx) in [#796](https://github.com/jdx/mise-action/pull/796)
+
+### ⚙️ Miscellaneous Tasks
+
+- drop the MISE_CEILING_PATHS workaround from the OSS Scanner workflow (#794) by [@jdx](https://github.com/jdx) in [#794](https://github.com/jdx/mise-action/pull/794)
+- let the OSS Scanner's cached run pass offline (#797) by [@jdx](https://github.com/jdx) in [#797](https://github.com/jdx/mise-action/pull/797)
+- restore the release label when updating a release PR (#798) by [@jdx](https://github.com/jdx) in [#798](https://github.com/jdx/mise-action/pull/798)
+
+---
 ## [5.7.0](https://github.com/jdx/mise-action/compare/v5.6.2..v5.7.0) - 2026-12-23
 
 ### 🚀 Features
