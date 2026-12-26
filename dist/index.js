@@ -139868,6 +139868,134 @@ function buildInstallCommand(installArgs, useLocked, useMonorepo) {
         ...(args ? [args] : [])
     ].join(' ');
 }
+/** `mise install` flags that leave the installed tools the same. */
+const NEUTRAL_FLAG = /^(?:-[fqvy]+|-j=?\d+|--(?:force|locked|quiet|raw|silent|verbose|yes)|--jobs=.*)$/;
+/** Flags whose value may follow as a separate argument. */
+const VALUE_FLAGS = new Set([
+    '-C',
+    '--cd',
+    '-E',
+    '--env',
+    '-j',
+    '--jobs',
+    '--before',
+    '--minimum-release-age',
+    '--shared'
+]);
+/**
+ * What `install_args` contributes to the cache key: the sorted tools and the
+ * flags that affect which tools end up installed. An unknown flag counts, since
+ * splitting a cache costs less than restoring the wrong tools. Args without
+ * flags must keep returning the plain sorted list, or existing caches are lost.
+ */
+function installArgsCacheInput(installArgs) {
+    const args = installArgs.split(' ');
+    const kept = [];
+    for (let i = 0; i < args.length; i++) {
+        let arg = args[i];
+        if (VALUE_FLAGS.has(arg)) {
+            while (i + 1 < args.length && !args[i + 1])
+                i++;
+            // Keep the value next to its flag, so sorting can't mix up two values.
+            arg += `=${args[++i] ?? ''}`;
+        }
+        if (NEUTRAL_FLAG.test(arg))
+            continue;
+        kept.push(arg);
+    }
+    return kept.sort().join(' ');
+}
+
+// Shared by every use of the action in a job, so that a later use that installs
+// and caches more tools replaces what an earlier one recorded.
+const RECORD_FILE = 'mise-action-cached-tools.json';
+const MAX_LISTED = 10;
+/**
+ * Every installed `tool@version` in a mise data directory. Read from disk
+ * rather than `mise ls` so the post step can't trigger installs or hooks.
+ */
+function installedTools(dataDir) {
+    const installs = path$2.join(dataDir, 'installs');
+    const tools = [];
+    for (const dir of subdirectories(installs)) {
+        const versions = subdirectories(path$2.join(installs, dir));
+        if (!versions.length)
+            continue;
+        const name = toolName(path$2.join(installs, dir)) ?? dir;
+        tools.push(...versions.map(version => `${name}@${version}`));
+    }
+    return tools.sort();
+}
+/** Real subdirectories: aliases such as `24` or `latest` are links or files. */
+function subdirectories(dir) {
+    let entries;
+    try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+    }
+    catch (err) {
+        if (err.code === 'ENOENT')
+            return [];
+        throw err;
+    }
+    return entries
+        .filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+        .map(entry => entry.name);
+}
+/** The name used in mise.toml, such as `npm:cowsay` for `npm-cowsay`. */
+function toolName(toolDir) {
+    try {
+        const manifest = fs.readFileSync(path$2.join(toolDir, '.mise.backend.toml'), 'utf8');
+        return /^short\s*=\s*"([^"\\]+)"/m.exec(manifest)?.[1];
+    }
+    catch {
+        return undefined;
+    }
+}
+function readRecords(tempDir) {
+    try {
+        const records = JSON.parse(fs.readFileSync(path$2.join(tempDir, RECORD_FILE), 'utf8'));
+        if (records && typeof records === 'object' && !Array.isArray(records)) {
+            return records;
+        }
+    }
+    catch {
+        // No record yet, or not one this action wrote.
+    }
+    return {};
+}
+function recordInstalledTools(tempDir, dataDir, tools) {
+    const records = { ...readRecords(tempDir), [dataDir]: tools };
+    fs.writeFileSync(path$2.join(tempDir, RECORD_FILE), JSON.stringify(records));
+}
+function readInstalledTools(tempDir, dataDir) {
+    const tools = readRecords(tempDir)[dataDir];
+    return Array.isArray(tools) && tools.every(tool => typeof tool === 'string')
+        ? tools
+        : undefined;
+}
+/**
+ * The warning for tools installed since the action's own install, if any.
+ * `installArgs` is undefined with `bootstrap`, which doesn't accept them.
+ */
+function uncachedToolsWarning(before, after, installArgs) {
+    const cached = new Set(before);
+    const added = after.filter(tool => !cached.has(tool));
+    if (!added.length)
+        return undefined;
+    const more = added.length - MAX_LISTED;
+    const names = added.slice(0, MAX_LISTED).join(', ') +
+        (more > 0 ? ` and ${more} more` : '');
+    let advice = 'Set `cache_save_post: true` to cache tools that tasks install.';
+    if (installArgs?.trim()) {
+        advice =
+            'Add them to `install_args` to cache them. If `mise run` installed them and does not need them, set MISE_TASK_RUN_AUTO_INSTALL=false.';
+    }
+    else if (installArgs !== undefined) {
+        advice =
+            'If they are lazy tools, set `install_args: --include-lazy` to cache them.';
+    }
+    return `Later steps installed tools that are not in the mise cache, so every run installs them again: ${names}. ${advice} See https://github.com/jdx/mise-action#tools-installed-after-the-cache-is-saved`;
+}
 
 /** The first mise release with `mise env --redacted`. */
 const REDACTED_SINCE = [2025, 8, 18];
@@ -140838,6 +140966,8 @@ async function run() {
                     await withActionPath(() => saveCache(cacheKey));
                 }
             }
+            if (getBooleanInput('cache'))
+                recordCachedTools();
         }
         await miseLs();
         await setToolVersionOutputs();
@@ -142097,11 +142227,50 @@ async function post() {
             warning(`Failed to save mise cache: ${errorMessage(err)}`);
         }
     }
+    warnUncachedTools(Boolean(cacheKey));
     try {
         await withActionPath(() => saveTaskCache());
     }
     catch (err) {
         warning(`Failed to save mise task cache: ${errorMessage(err)}`);
+    }
+}
+/** Remember what the action installed, to compare with in the post step. */
+function recordCachedTools() {
+    const tempDir = process.env.RUNNER_TEMP;
+    if (!tempDir)
+        return;
+    try {
+        recordInstalledTools(tempDir, miseDir(), installedTools(miseDir()));
+        saveState('CACHED_TOOLS_RECORDED', 'true');
+    }
+    catch (err) {
+        debug$4(`Failed to record installed tools: ${errorMessage(err)}`);
+    }
+}
+/** Point out tools that later steps installed and no cache will hold. */
+function warnUncachedTools(savedInPost) {
+    const tempDir = process.env.RUNNER_TEMP;
+    if (!tempDir || !getState('CACHED_TOOLS_RECORDED'))
+        return;
+    try {
+        const before = readInstalledTools(tempDir, miseDir());
+        if (!before)
+            return;
+        const after = installedTools(miseDir());
+        // Another use of the action in this job runs its post step after this one
+        // and should not repeat the warning.
+        recordInstalledTools(tempDir, miseDir(), after);
+        if (savedInPost)
+            return;
+        const warning$1 = uncachedToolsWarning(before, after, getBooleanInput('bootstrap')
+            ? undefined
+            : getInput('install_args'));
+        if (warning$1)
+            warning(warning$1);
+    }
+    catch (err) {
+        debug$4(`Failed to check for uncached tools: ${errorMessage(err)}`);
     }
 }
 async function resolveTaskCacheDir() {
@@ -142290,13 +142459,9 @@ async function processCacheKeyTemplate(template) {
     // Calculate install args hash
     let installArgsHash = '';
     if (installArgs) {
-        const tools = installArgs
-            .split(' ')
-            .filter(arg => !arg.startsWith('-'))
-            .sort()
-            .join(' ');
-        if (tools) {
-            installArgsHash = crypto$1.createHash('sha256').update(tools).digest('hex');
+        const input = installArgsCacheInput(installArgs);
+        if (input) {
+            installArgsHash = crypto$1.createHash('sha256').update(input).digest('hex');
         }
     }
     // Plugins are cached with the rest of mise's data and an installed plugin is

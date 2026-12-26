@@ -310,6 +310,34 @@ If you set `MISE_CACHE_DIR` to a different location, cache `downloads-cas` under
 
 This is a separate cache from the action's built-in installed-tools cache. The action's `cache-hit` output describes only its built-in cache and does not report hits from this external downloads cache.
 
+### Tools installed after the cache is saved
+
+The action saves its cache right after its own `mise install`. Tools that a later step installs are not in it, so every run installs them again. The action warns at the end of the job and names them. Two setups run into this:
+
+- **`install_args` followed by `mise run`:** by default `mise run` first installs every other missing tool in the config, not only those the task needs.
+- **[Lazy tools](https://mise.jdx.dev/dev-tools/shims.html#lazy-tools):** `mise install` skips them, and mise installs each one the first time it is used.
+
+The two work well together. Mark the tools that only some jobs need as `lazy`, and name the ones a job uses in `install_args`:
+
+```toml
+[tools]
+node = "24"
+cargo-deny = { version = "latest", lazy = true }
+```
+
+```yaml
+- uses: jdx/mise-action@v5
+  with:
+    install_args: node cargo-deny
+- run: mise run deny
+```
+
+`cargo-deny` is cached here, and `mise run` leaves out lazy tools that no step uses. Other options:
+
+- `install_args: --include-lazy` installs and caches every tool, lazy ones included.
+- `MISE_TASK_RUN_AUTO_INSTALL: "false"` in the job's `env:` stops `mise run` from installing the other tools, for tasks that don't need them.
+- `cache_save_post: true` saves the cache at the end of the job. It only covers tools used in the run that creates the cache: a run that restores an existing cache doesn't add to it.
+
 ### Release workflows
 
 Don't restore a cache in a workflow that publishes artifacts. A release job can restore caches written on the default branch, so a lower-trust workflow that can write there, such as one triggered by `pull_request_target`, `workflow_run` or `issue_comment` that runs untrusted code, can put files of an attacker's choosing into the release. An ordinary `pull_request` build only writes to its own merge-ref scope, which a release job doesn't restore. This action's cache holds installed tools. Turn it off in release jobs:
@@ -346,7 +374,7 @@ Available template variables:
 - `{{platform}}` - The target platform, including the runner image (e.g., "linux-x64-ubuntu24", "macos-arm64-macos15", "linux-x64-self-hosted"). The trailing segment is `process.env.ImageOS` on github-hosted runners and falls back to `"self-hosted"` elsewhere — preventing cache collisions when the same repo runs on different runner providers (github-hosted, namespace.so, self-hosted).
 - `{{file_hash}}` - Hash of all mise configuration files
 - `{{mise_env}}` - The `MISE_ENV` value (from the `mise_env` input or the environment)
-- `{{install_args_hash}}` - SHA256 hash of the sorted tools from install args
+- `{{install_args_hash}}` - SHA256 hash of the sorted tools from install args, plus any flags that change which tools are installed, such as `--before` or `--include-lazy` (not `--jobs`, `--locked` or `--verbose`)
 - `{{bootstrap_hash}}` - SHA256 hash of bootstrap mode, skip list, and args
 - `{{plugins_hash}}` - SHA256 hash of the `plugins` input (empty when unset)
 - `{{cache_period}}` - The current `cache_max_age_days` period number (empty when that is `0`)
