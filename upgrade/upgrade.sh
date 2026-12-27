@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs `mise upgrade --pr` for the pull request in $REBASE, or for the groups
-# this run takes.
+# Runs `mise upgrade --pr` for the pull request in $REBASE, for the ones with
+# merge conflicts when $CONFLICTS is true, or for the groups this run takes.
 set -euo pipefail
 
 args=()
@@ -26,6 +26,9 @@ add_groups() {
 
 if [ -n "${REBASE:-}" ]; then
   args+=(--pr-rebase "$REBASE")
+elif [ "${CONFLICTS:-}" = true ]; then
+  # Of every group: only the ones with such a pull request run.
+  args+=(--pr-conflicts)
 elif [ -n "${GROUPS_INPUT//[[:space:]]/}" ]; then
   add_groups groups "$GROUPS_INPUT"
 elif [ -n "${DAILY_GROUPS//[[:space:]]/}" ]; then

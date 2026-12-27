@@ -61,7 +61,7 @@ async function request(event, pull, env = {}) {
   const seen = []
   const server = createServer((req, res) => {
     seen.push(req.url)
-    res.end(JSON.stringify(pull))
+    res.end(JSON.stringify(typeof pull === 'function' ? pull(req.url) : pull))
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -150,6 +150,81 @@ test('schedules and manual runs go ahead, other events fail', { skip }, async ()
   assert.match(other.stderr, /not pull_request_target/)
 })
 
+const push = (pulls, env = {}) => {
+  const asked = {}
+  const reply = url => {
+    const { pathname, searchParams } = new URL(url, 'http://x')
+    if (pathname.endsWith('/pulls')) {
+      const page = Number(searchParams.get('page'))
+      return pulls.slice((page - 1) * 100, page * 100)
+    }
+    const number = Number(pathname.split('/').pop())
+    asked[number] = (asked[number] ?? 0) + 1
+    // GitHub answers null until it has worked it out.
+    const { mergeable } = pulls.find(pull => pull.number === number)
+    return { mergeable: asked[number] === 1 ? null : mergeable }
+  }
+  const event = { repository: { default_branch: 'main' } }
+  const vars = { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', ...env }
+  return request(event, reply, vars)
+}
+
+const conflicting = (number, ...args) => ({ number, mergeable: false, ...pull(...args) })
+
+test('a push that leaves conflicts redoes them', { skip }, async () => {
+  const clean = { ...conflicting(1, 'acme/app', 'mise/upgrade-a'), mergeable: true }
+  const { code, output } = await push([clean, conflicting(2, 'acme/app', 'mise/upgrade-b')])
+  assert.equal(code, 0)
+  assert.equal(output, 'run=true\nconflicts=true\nref=refs/heads/main\n')
+})
+
+test('finds a conflict after the first page', { skip }, async () => {
+  const others = Array.from({ length: 100 }, (_, i) => conflicting(i + 10, 'acme/app', 'feature'))
+  const { output } = await push([...others, conflicting(2, 'acme/app', 'mise/upgrade-b')])
+  assert.match(output, /^conflicts=true$/m)
+})
+
+test('a push that leaves no upgrade pull request with conflicts does nothing', { skip }, async () => {
+  const { code, output, seen } = await push([
+    { ...conflicting(1, 'acme/app', 'mise/upgrade-a'), mergeable: true },
+    conflicting(2, 'evil/app', 'mise/upgrade-b'),
+    conflicting(3, 'acme/app', 'feature'),
+    conflicting(4, 'acme/app', 'mise/upgrade-c', 'other'),
+    { ...conflicting(5, 'acme/app', 'mise/upgrade-d'), head: { ref: 'mise/upgrade-d', repo: null } }
+  ])
+  assert.equal(code, 0)
+  assert.equal(output, 'run=false\n')
+  assert.ok(seen.slice(1).every(url => url.endsWith('/pulls/1')))
+})
+
+test('a push fails when GitHub does not answer', { skip }, async () => {
+  const pulls = [conflicting(1, 'acme/app', 'mise/upgrade-a')]
+  const curl = 'case "$*" in */pulls/1) exit 22;; esac; printf %s "$PULLS"'
+  const { code, output } = await run(
+    'request.sh',
+    {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/heads/main',
+      GITHUB_API_URL: 'http://x',
+      TOKEN: 't',
+      BRANCH_PREFIX: 'mise/upgrade',
+      PULLS: JSON.stringify(pulls),
+      event: { repository: { default_branch: 'main' } }
+    },
+    { curl }
+  )
+  assert.equal(code, 1)
+  assert.equal(output, '')
+})
+
+test('a push to another branch asks nothing', { skip }, async () => {
+  const pulls = [conflicting(1, 'acme/app', 'mise/upgrade-a')]
+  const { code, output, seen } = await push(pulls, { GITHUB_REF: 'refs/heads/dev' })
+  assert.equal(code, 0)
+  assert.equal(output, 'run=false\n')
+  assert.deepEqual(seen, [])
+})
+
 test('an app without its key fails', { skip }, async () => {
   const { code, stderr } = await run('request.sh', {
     GITHUB_EVENT_NAME: 'schedule',
@@ -193,6 +268,11 @@ test('picks the groups to run', { skip }, async () => {
   assert.deepEqual((await upgrade({ DAILY_GROUPS, REBASE: '7', ARGS: '--bump  --deps' })).args, [
     ...all, '--bump', '--deps', '--pr-rebase', '7'
   ])
+})
+
+test('a push with conflicts runs every group', { skip }, async () => {
+  const env = { CONFLICTS: 'true', DAILY_GROUPS: 'a', GROUPS_INPUT: 'b' }
+  assert.deepEqual((await upgrade(env)).args, ['upgrade', '--pr', '--pr-conflicts'])
 })
 
 test('refuses inputs that name nothing', { skip }, async () => {

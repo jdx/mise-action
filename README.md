@@ -570,6 +570,9 @@ name: mise-upgrade
 on:
   schedule:
     - cron: "21 13 * * 1"
+  # Merging one upgrade pull request can leave others with merge conflicts.
+  push:
+    branches: [main]
   # Someone ticked the rebase box of an upgrade pull request.
   issue_comment:
     types: [edited]
@@ -630,11 +633,16 @@ What goes into each pull request, and whether it merges by itself, is set by
   branch's `mise.toml` in the job that holds the app's token. Only a box
   commented by the account that opened the pull request counts, so after
   switching to a GitHub App, it does nothing on the pull requests opened before.
+- **Merge conflicts.** On a push to the default branch, the action asks GitHub
+  whether any upgrade pull request has merge conflicts, and redoes those with
+  `mise upgrade --pr --pr-conflicts`, which needs a mise newer than 2026.12.20.
+  When none has any, the run ends after its first step. Use your default
+  branch's name in the trigger if it is not `main`.
 - **Installed tools.** The action installs the tools in `mise.toml` first,
   because dependency upgrades run package managers such as npm or cargo.
 
-The action runs on `schedule`, `workflow_dispatch` and `issue_comment`, and
-fails on other events. It is not available on GitHub Enterprise Server.
+The action runs on `schedule`, `workflow_dispatch`, `issue_comment` and `push`,
+and fails on other events. It is not available on GitHub Enterprise Server.
 
 ## Alternative Installation
 

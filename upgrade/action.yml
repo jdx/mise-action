@@ -1,5 +1,5 @@
 name: mise upgrade pull requests
-description: Open and update mise's upgrade pull requests, and redo one when its rebase box is ticked
+description: Open and update mise's upgrade pull requests, and redo one when its rebase box is ticked or a push leaves it with merge conflicts
 author: Jeff Dickey <@jdx>
 branding:
   icon: arrow-up-circle
@@ -21,7 +21,7 @@ inputs:
     description: The token to publish with when `app_client_id` is not set.
   groups:
     required: false
-    description: Comma-separated `[upgrade_prs]` groups to run, such as `cargo,npm-*`. Every group runs when empty. A ticked rebase box ignores it.
+    description: Comma-separated `[upgrade_prs]` groups to run, such as `cargo,npm-*`. Every group runs when empty. A ticked rebase box and a push ignore it.
   daily_groups:
     required: false
     description: Comma-separated `[upgrade_prs]` groups to run on every scheduled run. The other groups then run only on `weekly_day`. Needs a schedule that starts the workflow every day.
@@ -47,7 +47,8 @@ runs:
   using: composite
   steps:
     # Decides whether this event asks for anything. The later steps are skipped
-    # for a comment edit that did not tick a rebase box.
+    # for a comment edit that did not tick a rebase box, and for a push that left
+    # no upgrade pull request with merge conflicts.
     - id: request
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/request.sh"
@@ -85,6 +86,7 @@ runs:
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.token }}
         READ_TOKEN: ${{ github.token }}
         REBASE: ${{ steps.request.outputs.rebase }}
+        CONFLICTS: ${{ steps.request.outputs.conflicts }}
         GROUPS_INPUT: ${{ inputs.groups }}
         DAILY_GROUPS: ${{ inputs.daily_groups }}
         WEEKLY_DAY: ${{ inputs.weekly_day }}

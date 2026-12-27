@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Writes the step outputs `run`, and for a ticked rebase box `rebase` (the pull
-# request's number) and `ref` (the base branch its rebase starts from).
+# Writes the step outputs `run`, for a ticked rebase box `rebase` (the pull
+# request's number), for a push that left pull requests with merge conflicts
+# `conflicts`, and for both `ref` (the base branch the run starts from).
 set -euo pipefail
 
 if [ -n "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" != true ]; then
@@ -14,15 +15,77 @@ if [ -z "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" = true ]; then
   exit 1
 fi
 
+api() {
+  curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
+}
+
+# Whether pull request $1 has merge conflicts. GitHub works that out in the
+# background after a push, and says null until then.
+has_conflicts() {
+  local mergeable
+  for wait in 1 2 4 8 16 0; do
+    # A caller that tests this function turns `set -e` off in it.
+    mergeable=$(api "pulls/$1" | jq -r .mergeable) || exit 1
+    if [ "$mergeable" != null ]; then
+      [ "$mergeable" = false ]
+      return
+    fi
+    sleep "$wait"
+  done
+  echo "::warning::GitHub has not worked out whether pull request #$1 has merge conflicts"
+  return 1
+}
+
+# A push to the default branch can leave upgrade pull requests with merge
+# conflicts. Most don't, so this looks before anything is installed.
+after_push() {
+  local default pulls numbers page=1 number
+  default=$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")
+  if [ -z "$default" ] || [ "$GITHUB_REF" != "refs/heads/$default" ]; then
+    echo "This push is not to the default branch; nothing to do."
+    echo "run=false" >>"$GITHUB_OUTPUT"
+    return
+  fi
+  while :; do
+    pulls=$(api "pulls?state=open&per_page=100&page=$page")
+    numbers=$(DEFAULT=$default jq -r '.[]
+      | select(.base.ref == env.DEFAULT
+          and .head.repo.full_name == env.GITHUB_REPOSITORY
+          and (.head.ref | startswith(env.BRANCH_PREFIX)))
+      | .number' <<<"$pulls")
+    for number in $numbers; do
+      if has_conflicts "$number"; then
+        echo "Pull request #$number has merge conflicts."
+        {
+          echo "run=true"
+          echo "conflicts=true"
+          echo "ref=$GITHUB_REF"
+        } >>"$GITHUB_OUTPUT"
+        return
+      fi
+    done
+    if [ "$(jq length <<<"$pulls")" -lt 100 ]; then
+      break
+    fi
+    page=$((page + 1))
+  done
+  echo "No upgrade pull request has merge conflicts; nothing to do."
+  echo "run=false" >>"$GITHUB_OUTPUT"
+}
+
 case "$GITHUB_EVENT_NAME" in
 issue_comment) ;;
+push)
+  after_push
+  exit 0
+  ;;
 schedule | workflow_dispatch)
   echo "run=true" >>"$GITHUB_OUTPUT"
   exit 0
   ;;
 *)
   # Other events can run with code or text from outside the repository.
-  echo "::error::jdx/mise-action/upgrade runs on schedule, workflow_dispatch and issue_comment, not $GITHUB_EVENT_NAME" >&2
+  echo "::error::jdx/mise-action/upgrade runs on schedule, workflow_dispatch, issue_comment and push, not $GITHUB_EVENT_NAME" >&2
   exit 1
   ;;
 esac
@@ -49,7 +112,7 @@ fi
 
 # The event does not name the base branch. A pull request from a fork, or from
 # a branch mise does not use, is refused.
-pull=$(curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/pulls/$number")
+pull=$(api "pulls/$number")
 base=$(jq -r 'select(.head.repo.full_name == env.GITHUB_REPOSITORY
   and (.head.ref | startswith(env.BRANCH_PREFIX))) | .base.ref' <<<"$pull")
 if [ -z "$base" ]; then
