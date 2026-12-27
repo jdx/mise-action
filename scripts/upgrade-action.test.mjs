@@ -143,7 +143,8 @@ test('a box on a pull request to another base branch is refused', { skip }, asyn
 
 test('schedules and manual runs go ahead, other events fail', { skip }, async () => {
   for (const name of ['schedule', 'workflow_dispatch']) {
-    assert.equal((await run('request.sh', { GITHUB_EVENT_NAME: name })).output, 'run=true\n')
+    const env = { GITHUB_EVENT_NAME: name, GITHUB_REF: 'refs/heads/main' }
+    assert.equal((await run('request.sh', env)).output, 'run=true\nref=refs/heads/main\n')
   }
   const other = await run('request.sh', { GITHUB_EVENT_NAME: 'pull_request_target' })
   assert.equal(other.code, 1)

@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Writes the step outputs `run`, for a ticked rebase box `rebase` (the pull
 # request's number), for a push that left pull requests with merge conflicts
-# `conflicts` and `min_version`, and for both `ref` (the base branch the run
-# starts from).
+# `conflicts` and `min_version`, and `ref` (the branch the run starts from).
 set -euo pipefail
 
 # The first mise with `--pr-conflicts`.
@@ -85,7 +84,12 @@ push)
   exit 0
   ;;
 schedule | workflow_dispatch)
-  echo "run=true" >>"$GITHUB_OUTPUT"
+  # A run can wait for another one first. Naming the branch checks out its
+  # latest commit, not the one from when this run was queued.
+  {
+    echo "run=true"
+    echo "ref=$GITHUB_REF"
+  } >>"$GITHUB_OUTPUT"
   exit 0
   ;;
 *)
