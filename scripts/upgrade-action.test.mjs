@@ -61,7 +61,7 @@ async function request(event, pull, env = {}) {
   const seen = []
   const server = createServer((req, res) => {
     seen.push(req.url)
-    res.end(JSON.stringify(pull))
+    res.end(JSON.stringify(typeof pull === 'function' ? pull(req.url) : pull))
   })
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
@@ -143,11 +143,124 @@ test('a box on a pull request to another base branch is refused', { skip }, asyn
 
 test('schedules and manual runs go ahead, other events fail', { skip }, async () => {
   for (const name of ['schedule', 'workflow_dispatch']) {
-    assert.equal((await run('request.sh', { GITHUB_EVENT_NAME: name })).output, 'run=true\n')
+    const env = { GITHUB_EVENT_NAME: name, GITHUB_REF: 'refs/heads/main' }
+    assert.equal((await run('request.sh', env)).output, 'run=true\nref=refs/heads/main\n')
   }
   const other = await run('request.sh', { GITHUB_EVENT_NAME: 'pull_request_target' })
   assert.equal(other.code, 1)
   assert.match(other.stderr, /not pull_request_target/)
+})
+
+const push = (pulls, env = {}) => {
+  const asked = {}
+  const reply = url => {
+    const { pathname, searchParams } = new URL(url, 'http://x')
+    if (pathname.endsWith('/pulls')) {
+      const page = Number(searchParams.get('page'))
+      return pulls.slice((page - 1) * 100, page * 100)
+    }
+    const number = Number(pathname.split('/').pop())
+    asked[number] = (asked[number] ?? 0) + 1
+    // GitHub answers null until it has worked it out.
+    const { mergeable } = pulls.find(pull => pull.number === number)
+    return { mergeable: asked[number] === 1 ? null : mergeable }
+  }
+  const event = { repository: { default_branch: 'main' } }
+  const vars = { GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/heads/main', ...env }
+  return request(event, reply, vars)
+}
+
+const conflicting = (number, ...args) => ({ number, mergeable: false, ...pull(...args) })
+
+test('a push that leaves conflicts redoes them', { skip }, async () => {
+  const clean = { ...conflicting(1, 'acme/app', 'mise/upgrade-a'), mergeable: true }
+  const { code, output } = await push([clean, conflicting(2, 'acme/app', 'mise/upgrade-b')])
+  assert.equal(code, 0)
+  assert.equal(output, 'run=true\nconflicts=true\nmin_version=2026.12.21\nref=refs/heads/main\n')
+})
+
+test('a push that leaves conflicts needs a mise with the flag', { skip }, async () => {
+  const pulls = [conflicting(1, 'acme/app', 'mise/upgrade-a')]
+  for (const [input, expected] of [
+    ['', '2026.12.21'],
+    ['2026.12.16', '2026.12.21'],
+    ['2026.12.9', '2026.12.21'],
+    ['v2026.12.30', '2026.12.30'],
+    [' v2026.12.16 ', '2026.12.21'],
+    ['2027.1.0', '2027.1.0']
+  ]) {
+    const { output } = await push(pulls, { MIN_VERSION: input })
+    assert.match(output, new RegExp(`^min_version=${expected}$`, 'm'))
+  }
+})
+
+test('finds a conflict after the first page', { skip }, async () => {
+  const others = Array.from({ length: 100 }, (_, i) => conflicting(i + 10, 'acme/app', 'feature'))
+  const { output } = await push([...others, conflicting(2, 'acme/app', 'mise/upgrade-b')])
+  assert.match(output, /^conflicts=true$/m)
+})
+
+test('a push that leaves no upgrade pull request with conflicts does nothing', { skip }, async () => {
+  const { code, output, seen } = await push([
+    { ...conflicting(1, 'acme/app', 'mise/upgrade-a'), mergeable: true },
+    conflicting(2, 'evil/app', 'mise/upgrade-b'),
+    conflicting(3, 'acme/app', 'feature'),
+    conflicting(4, 'acme/app', 'mise/upgrade-c', 'other'),
+    { ...conflicting(5, 'acme/app', 'mise/upgrade-d'), head: { ref: 'mise/upgrade-d', repo: null } }
+  ])
+  assert.equal(code, 0)
+  assert.equal(output, 'run=false\n')
+  assert.ok(seen.slice(1).every(url => url.endsWith('/pulls/1')))
+})
+
+test('a push runs mise when GitHub cannot say in time', { skip }, async () => {
+  const { code, stdout, output } = await run(
+    'request.sh',
+    {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/heads/main',
+      GITHUB_API_URL: 'http://x',
+      TOKEN: 't',
+      BRANCH_PREFIX: 'mise/upgrade',
+      PULLS: JSON.stringify([conflicting(1, 'acme/app', 'mise/upgrade-a')]),
+      event: { repository: { default_branch: 'main' } }
+    },
+    {
+      curl: `case "$*" in */pulls/1) echo '{"mergeable":null}';; *) printf %s "$PULLS";; esac`,
+      sleep: 'exit 0'
+    }
+  )
+  assert.equal(code, 0)
+  assert.match(stdout, /::warning::GitHub has not worked out/)
+  assert.match(output, /^run=true\nconflicts=true$/m)
+})
+
+test('a push fails when GitHub does not answer', { skip }, async () => {
+  const pulls = [conflicting(1, 'acme/app', 'mise/upgrade-a')]
+  const curl = 'case "$*" in */pulls/1) exit 22;; esac; printf %s "$PULLS"'
+  const { code, output } = await run(
+    'request.sh',
+    {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/heads/main',
+      GITHUB_API_URL: 'http://x',
+      TOKEN: 't',
+      BRANCH_PREFIX: 'mise/upgrade',
+      PULLS: JSON.stringify(pulls),
+      event: { repository: { default_branch: 'main' } }
+    },
+    { curl }
+  )
+  assert.equal(code, 1)
+  assert.equal(output, '')
+})
+
+test('a push to another branch asks nothing', { skip }, async () => {
+  const pulls = [conflicting(1, 'acme/app', 'mise/upgrade-a')]
+  const { code, output, seen } = await push(pulls, { GITHUB_REF: 'refs/heads/dev' })
+  assert.equal(code, 0)
+  assert.equal(output, 'run=false\n')
+  assert.deepEqual(seen, [])
 })
 
 test('an app without its key fails', { skip }, async () => {
@@ -193,6 +306,11 @@ test('picks the groups to run', { skip }, async () => {
   assert.deepEqual((await upgrade({ DAILY_GROUPS, REBASE: '7', ARGS: '--bump  --deps' })).args, [
     ...all, '--bump', '--deps', '--pr-rebase', '7'
   ])
+})
+
+test('a push with conflicts runs every group', { skip }, async () => {
+  const env = { CONFLICTS: 'true', DAILY_GROUPS: 'a', GROUPS_INPUT: 'b' }
+  assert.deepEqual((await upgrade(env)).args, ['upgrade', '--pr', '--pr-conflicts'])
 })
 
 test('refuses inputs that name nothing', { skip }, async () => {
