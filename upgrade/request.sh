@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Writes the step outputs `run`, for a ticked rebase box `rebase` (the pull
 # request's number), for a push that left pull requests with merge conflicts
-# `conflicts`, and for both `ref` (the base branch the run starts from).
+# `conflicts` and `min_version`, and for both `ref` (the base branch the run
+# starts from).
 set -euo pipefail
+
+# The first mise with `--pr-conflicts`.
+CONFLICTS_MIN_VERSION=2026.12.21
 
 if [ -n "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" != true ]; then
   echo "::error::app_client_id is set but app_private_key is empty" >&2
@@ -39,7 +43,7 @@ has_conflicts() {
 # A push to the default branch can leave upgrade pull requests with merge
 # conflicts. Most don't, so this looks before anything is installed.
 after_push() {
-  local default pulls numbers page=1 number
+  local default pulls numbers page=1 number min_version=${MIN_VERSION:-}
   default=$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")
   if [ -z "$default" ] || [ "$GITHUB_REF" != "refs/heads/$default" ]; then
     echo "This push is not to the default branch; nothing to do."
@@ -59,6 +63,8 @@ after_push() {
         {
           echo "run=true"
           echo "conflicts=true"
+          # A cached mise that meets the input can be too old for the flag.
+          echo "min_version=$(printf '%s\n' "$CONFLICTS_MIN_VERSION" "${min_version#v}" | sort -V | tail -n 1)"
           echo "ref=$GITHUB_REF"
         } >>"$GITHUB_OUTPUT"
         return

@@ -635,9 +635,10 @@ What goes into each pull request, and whether it merges by itself, is set by
   switching to a GitHub App, it does nothing on the pull requests opened before.
 - **Merge conflicts.** On a push to the default branch, the action asks GitHub
   whether any upgrade pull request has merge conflicts, and redoes those with
-  `mise upgrade --pr --pr-conflicts`, which needs a mise newer than 2026.12.20.
-  When none has any, the run ends after its first step. Use your default
-  branch's name in the trigger if it is not `main`.
+  `mise upgrade --pr --pr-conflicts`, which needs mise 2026.12.21 or
+  newer. These runs replace an older cached mise, and fail when `version` pins
+  an older one. When none has any, the run ends after its first step. Use your
+  default branch's name in the trigger if it is not `main`.
 - **Installed tools.** The action installs the tools in `mise.toml` first,
   because dependency upgrades run package managers such as npm or cargo.
 

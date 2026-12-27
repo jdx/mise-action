@@ -175,7 +175,21 @@ test('a push that leaves conflicts redoes them', { skip }, async () => {
   const clean = { ...conflicting(1, 'acme/app', 'mise/upgrade-a'), mergeable: true }
   const { code, output } = await push([clean, conflicting(2, 'acme/app', 'mise/upgrade-b')])
   assert.equal(code, 0)
-  assert.equal(output, 'run=true\nconflicts=true\nref=refs/heads/main\n')
+  assert.equal(output, 'run=true\nconflicts=true\nmin_version=2026.12.21\nref=refs/heads/main\n')
+})
+
+test('a push that leaves conflicts needs a mise with the flag', { skip }, async () => {
+  const pulls = [conflicting(1, 'acme/app', 'mise/upgrade-a')]
+  for (const [input, expected] of [
+    ['', '2026.12.21'],
+    ['2026.12.16', '2026.12.21'],
+    ['2026.12.9', '2026.12.21'],
+    ['v2026.12.30', '2026.12.30'],
+    ['2027.1.0', '2027.1.0']
+  ]) {
+    const { output } = await push(pulls, { MIN_VERSION: input })
+    assert.match(output, new RegExp(`^min_version=${expected}$`, 'm'))
+  }
 })
 
 test('finds a conflict after the first page', { skip }, async () => {

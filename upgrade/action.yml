@@ -42,7 +42,7 @@ inputs:
   min_version:
     required: false
     default: 2026.12.16
-    description: The oldest mise to accept when `version` is not set, as in jdx/mise-action.
+    description: The oldest mise to accept when `version` is not set, as in jdx/mise-action. Redoing pull requests with merge conflicts after a push needs at least 2026.12.21, whatever this says.
 runs:
   using: composite
   steps:
@@ -55,6 +55,7 @@ runs:
       env:
         TOKEN: ${{ github.token }}
         BRANCH_PREFIX: ${{ inputs.branch_prefix }}
+        MIN_VERSION: ${{ inputs.min_version }}
         APP_CLIENT_ID: ${{ inputs.app_client_id }}
         HAS_APP_PRIVATE_KEY: ${{ inputs.app_private_key != '' }}
     # mise pushes with the publishing token, and a credential the checkout kept
@@ -68,7 +69,7 @@ runs:
       uses: $/
       with:
         version: ${{ inputs.version }}
-        min_version: ${{ inputs.min_version }}
+        min_version: ${{ steps.request.outputs.min_version || inputs.min_version }}
     - id: app
       if: steps.request.outputs.run == 'true' && inputs.app_client_id != ''
       uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
