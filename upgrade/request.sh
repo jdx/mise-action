@@ -43,6 +43,7 @@ may_have_conflicts() {
 # conflicts. Most don't, so this looks before anything is installed.
 after_push() {
   local default pulls numbers page=1 number min_version=${MIN_VERSION:-}
+  min_version=${min_version//[[:space:]]/}
   default=$(jq -r '.repository.default_branch // empty' "$GITHUB_EVENT_PATH")
   if [ -z "$default" ] || [ "$GITHUB_REF" != "refs/heads/$default" ]; then
     echo "This push is not to the default branch; nothing to do."

@@ -186,6 +186,7 @@ test('a push that leaves conflicts needs a mise with the flag', { skip }, async 
     ['2026.12.16', '2026.12.21'],
     ['2026.12.9', '2026.12.21'],
     ['v2026.12.30', '2026.12.30'],
+    [' v2026.12.16 ', '2026.12.21'],
     ['2027.1.0', '2027.1.0']
   ]) {
     const { output } = await push(pulls, { MIN_VERSION: input })
