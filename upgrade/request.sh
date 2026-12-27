@@ -20,24 +20,24 @@ if [ -z "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" = true ]; then
 fi
 
 api() {
-  curl -fsSL -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
+  curl -fsSL --max-time 30 -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/$1"
 }
 
-# Whether pull request $1 has merge conflicts. GitHub works that out in the
-# background after a push, and says null until then.
-has_conflicts() {
+# Whether pull request $1 has merge conflicts, or may have. GitHub works that
+# out in the background after a push, and says null until then.
+may_have_conflicts() {
   local mergeable
   for wait in 1 2 4 8 16 0; do
     # A caller that tests this function turns `set -e` off in it.
     mergeable=$(api "pulls/$1" | jq -r .mergeable) || exit 1
     if [ "$mergeable" != null ]; then
-      [ "$mergeable" = false ]
-      return
+      [ "$mergeable" = false ] || return 1
+      echo "Pull request #$1 has merge conflicts."
+      return 0
     fi
     sleep "$wait"
   done
-  echo "::warning::GitHub has not worked out whether pull request #$1 has merge conflicts"
-  return 1
+  echo "::warning::GitHub has not worked out whether pull request #$1 has merge conflicts, so mise will ask again"
 }
 
 # A push to the default branch can leave upgrade pull requests with merge
@@ -58,8 +58,7 @@ after_push() {
           and (.head.ref | startswith(env.BRANCH_PREFIX)))
       | .number' <<<"$pulls")
     for number in $numbers; do
-      if has_conflicts "$number"; then
-        echo "Pull request #$number has merge conflicts."
+      if may_have_conflicts "$number"; then
         {
           echo "run=true"
           echo "conflicts=true"

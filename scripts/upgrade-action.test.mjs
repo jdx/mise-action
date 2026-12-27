@@ -211,6 +211,28 @@ test('a push that leaves no upgrade pull request with conflicts does nothing', {
   assert.ok(seen.slice(1).every(url => url.endsWith('/pulls/1')))
 })
 
+test('a push runs mise when GitHub cannot say in time', { skip }, async () => {
+  const { code, stdout, output } = await run(
+    'request.sh',
+    {
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_REF: 'refs/heads/main',
+      GITHUB_API_URL: 'http://x',
+      TOKEN: 't',
+      BRANCH_PREFIX: 'mise/upgrade',
+      PULLS: JSON.stringify([conflicting(1, 'acme/app', 'mise/upgrade-a')]),
+      event: { repository: { default_branch: 'main' } }
+    },
+    {
+      curl: `case "$*" in */pulls/1) echo '{"mergeable":null}';; *) printf %s "$PULLS";; esac`,
+      sleep: 'exit 0'
+    }
+  )
+  assert.equal(code, 0)
+  assert.match(stdout, /::warning::GitHub has not worked out/)
+  assert.match(output, /^run=true\nconflicts=true$/m)
+})
+
 test('a push fails when GitHub does not answer', { skip }, async () => {
   const pulls = [conflicting(1, 'acme/app', 'mise/upgrade-a')]
   const curl = 'case "$*" in */pulls/1) exit 22;; esac; printf %s "$PULLS"'
