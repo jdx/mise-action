@@ -15,6 +15,10 @@ inputs:
     required: false
     default: "false"
     description: if true, the app token may also change files in .github/workflows, which GitHub Actions updates need. The app must have the workflows permission.
+  dashboard:
+    required: false
+    default: "false"
+    description: if true, the app token may also write issues, which the dependency dashboard (`dashboard = true` in `[upgrade_prs]`) needs. The app must have read and write access to issues, or creating the token fails.
   token:
     required: false
     default: ${{ github.token }}
@@ -79,6 +83,8 @@ runs:
         permission-contents: write
         permission-pull-requests: write
         permission-workflows: ${{ inputs.update_workflows == 'true' && 'write' || '' }}
+        # Asking for a permission the app does not have fails the run.
+        permission-issues: ${{ inputs.dashboard == 'true' && 'write' || '' }}
     - if: steps.request.outputs.run == 'true'
       shell: bash
       run: bash "$GITHUB_ACTION_PATH/upgrade.sh"
