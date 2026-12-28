@@ -615,6 +615,17 @@ What goes into each pull request, and whether it merges by itself, is set by
   allow GitHub Actions to create pull requests in the repository settings. Pull
   requests opened that way do not start your other workflows. To publish with a
   personal access token instead, pass it as `token`.
+- **Dependency dashboard.** With `dashboard = true` in `[upgrade_prs]`, mise
+  keeps one issue that lists the open, waiting, closed and failed updates. This
+  needs a mise release that includes
+  [jdx/mise#17677](https://github.com/jdx/mise/pull/17677), so if you set
+  `version`, pick one that does. To
+  let it write that issue with a GitHub App, give the app read and write access
+  to issues, accept the new permission where the app is installed, and then set
+  `dashboard: true` on the action. In the other order, creating the token fails
+  and no pull requests are updated. Without an app, give the workflow
+  `issues: write` instead; the input changes nothing there. A personal access
+  token needs read and write access to issues.
 - **What the tools can read.** mise keeps the token that publishes away from the
   tools it runs. When you publish with an app or a token of your own, the action
   gives those tools the workflow's own token through `gh`, because arbitre and
