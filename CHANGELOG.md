@@ -1,6 +1,14 @@
 # Changelog
 
 ---
+## [5.8.0](https://github.com/jdx/mise-action/compare/v5.7.1..v5.8.0) - 2026-12-28
+
+### 🚀 Features
+
+- **(upgrade)** redo pull requests with merge conflicts after a push (#807) by [@jdx](https://github.com/jdx) in [#807](https://github.com/jdx/mise-action/pull/807)
+- **(upgrade)** let the app token write the dependency dashboard issue (#809) by [@jdx](https://github.com/jdx) in [#809](https://github.com/jdx/mise-action/pull/809)
+
+---
 ## [5.7.1](https://github.com/jdx/mise-action/compare/v5.7.0..v5.7.1) - 2026-12-26
 
 ### 🐛 Bug Fixes
