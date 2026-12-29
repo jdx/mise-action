@@ -17,10 +17,10 @@ import {
 } from '../src/download-retry.ts'
 
 test('retries transport errors and transient statuses only', () => {
-  for (const s of [undefined, 0, 200, 302, 408, 429, 500, 502, 503, 504]) {
+  for (const s of [undefined, 0, 200, 302, 403, 408, 429, 500, 502, 503, 504]) {
     assert.equal(isRetryableStatus(s), true, String(s))
   }
-  for (const s of [400, 401, 403, 404, 410]) {
+  for (const s of [400, 401, 404, 410]) {
     assert.equal(isRetryableStatus(s), false, String(s))
   }
 })
@@ -71,6 +71,21 @@ test('retries a 503 then succeeds, sleeping with backoff', async () => {
   assert.equal(result, 'ok')
   assert.deepEqual(sleeps, [2000, 4000])
   assert.match(logs[0], /attempt 1\/6 failed.*HTTP 503 from h/)
+})
+
+test('retries a 403 then succeeds', async () => {
+  let calls = 0
+  const result = await retryDownload(
+    async () => {
+      if (++calls === 1) {
+        throw downloadError({ url: 'https://github.com/x', status: 403 })
+      }
+      return 'ok'
+    },
+    { sleep: async () => {} }
+  )
+  assert.equal(result, 'ok')
+  assert.equal(calls, 2)
 })
 
 test('a permanent error is not retried', async () => {

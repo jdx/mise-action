@@ -94562,8 +94562,8 @@ async function withThrottleRetry(op, opts) {
  *
  * Failed attempts wait for a capped exponential backoff with jitter. Only
  * transient failures are retried: transport errors (no HTTP status) and the
- * statuses 408, 429 and 5xx. Other 4xx responses and integrity failures end
- * the loop at once.
+ * statuses 403, 408, 429 and 5xx. Other 4xx responses and integrity failures
+ * end the loop at once.
  */
 const DOWNLOAD_RETRIES = 5;
 const BASE_DELAY_MS = 2000;
@@ -94580,12 +94580,14 @@ function isNotFoundError(err) {
 /**
  * Whether another attempt could succeed. `undefined` means no HTTP response; a
  * status below 400 on a failed attempt means the transfer broke after the
- * headers arrived, which is just as transient.
+ * headers arrived, which is just as transient. A 403 is retried because every
+ * file downloaded here is public, and GitHub sometimes answers one with a 403
+ * that is gone moments later.
  */
 function isRetryableStatus(status) {
     if (status === undefined || status < 400)
         return true;
-    return status === 408 || status === 429 || status >= 500;
+    return [403, 408, 429].includes(status) || status >= 500;
 }
 /**
  * Delay before retry number `retry` (0-based): 2s, 4s, 8s, 16s, 30s, each
