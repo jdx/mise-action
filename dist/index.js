@@ -141148,13 +141148,18 @@ async function checkMiseUnchangedBy(what) {
         return;
     throw new Error(`${what} changed the verified mise binary at ${miseBin()}. Delete the mise task cache entries for this repository and rerun.`);
 }
-/** Run a cache call, retrying while GitHub throttles it (see cache-retry.ts). */
 function cacheRetryBudgetMs(kind) {
     const input = `cache_${kind}_retry_budget`;
     return parseDuration(getInput(input), input);
 }
+/**
+ * Run a cache call, retrying while GitHub throttles it (see cache-retry.ts).
+ * Every `@actions/cache` restore and save goes through here, because the output
+ * is guarded too: both can print file names from an untrusted archive, such as
+ * a restored file that `tar` can't read while saving.
+ */
 function retryCache(kind, op) {
-    return withThrottleRetry(op, {
+    return withThrottleRetry(() => withGuardedStdout(op), {
         budgetMs: cacheRetryBudgetMs(kind),
         onRetry: (delayMs, remainingMs) => info(`GitHub throttled the cache ${kind}; retrying in ${(delayMs / 1000).toFixed(1)}s (${(remainingMs / 1000).toFixed(1)}s of retry budget left)`)
     });
@@ -141167,7 +141172,7 @@ async function restoreMiseCache() {
     const primaryKey = await processCacheKeyTemplate(cacheKeyTemplate);
     saveState('PRIMARY_KEY', primaryKey);
     saveState('MISE_DIR', cachePath);
-    const cacheKey = await restoreChecked(cachePath, () => retryCache('restore', () => withGuardedStdout(() => restoreCache([cachePath], primaryKey))), warning);
+    const cacheKey = await restoreChecked(cachePath, () => retryCache('restore', () => restoreCache([cachePath], primaryKey)), warning);
     setOutput('cache-hit', Boolean(cacheKey));
     if (!cacheKey) {
         info(`mise cache not found for ${primaryKey}`);
@@ -141499,7 +141504,7 @@ async function restoreMiseBinCache(key, paths) {
     const dir = miseDir();
     try {
         // The restored files are untrusted like the main cache's.
-        const restored = await restoreChecked(dir, () => retryCache('restore', () => withGuardedStdout(() => restoreCache(paths, key))), warning);
+        const restored = await restoreChecked(dir, () => retryCache('restore', () => restoreCache(paths, key)), warning);
         if (restored)
             info(`mise binary restored from key: ${key}`);
     }
@@ -142167,7 +142172,11 @@ const miseBootstrap = async () => {
     }
     return mise([command]);
 };
-const miseLs = async () => mise([`ls`]);
+/**
+ * Guarded because it prints the names of installed version directories, which a
+ * restored cache can choose, before `exportMiseEnv` masks redacted values.
+ */
+const miseLs = async () => withGuardedStdout(() => mise([`ls`]));
 /**
  * Install the plugins from the `plugins` input before tools are installed, so
  * tools and idiomatic version files that need them resolve. Installing a
@@ -142325,7 +142334,7 @@ async function restoreTaskCache() {
         saveState('TASK_CACHE_KEY', saveKey);
         // Only the restore runs without the mise directory on PATH: mise itself,
         // run above to find the directory, keeps the full PATH.
-        const restored = await withActionPath(() => restoreChecked(dir, () => retryCache('restore', () => withGuardedStdout(() => restoreCache([dir], saveKey, restoreKeys))), warning));
+        const restored = await withActionPath(() => restoreChecked(dir, () => retryCache('restore', () => restoreCache([dir], saveKey, restoreKeys)), warning));
         info(restored
             ? `mise task cache restored from key: ${quoteForLog(restored)}`
             : `mise task cache not found for ${restoreKeys[0]}`);
