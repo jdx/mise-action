@@ -396,17 +396,22 @@ async function checkMiseUnchangedBy(what: string): Promise<void> {
   )
 }
 
-/** Run a cache call, retrying while GitHub throttles it (see cache-retry.ts). */
 function cacheRetryBudgetMs(kind: 'restore' | 'save'): number {
   const input = `cache_${kind}_retry_budget`
   return parseDuration(core.getInput(input), input)
 }
 
+/**
+ * Run a cache call, retrying while GitHub throttles it (see cache-retry.ts).
+ * Every `@actions/cache` restore and save goes through here, because the output
+ * is guarded too: both can print file names from an untrusted archive, such as
+ * a restored file that `tar` can't read while saving.
+ */
 function retryCache<T>(
   kind: 'restore' | 'save',
   op: () => Promise<T>
 ): Promise<T> {
-  return withThrottleRetry(op, {
+  return withThrottleRetry(() => withGuardedStdout(op), {
     budgetMs: cacheRetryBudgetMs(kind),
     onRetry: (delayMs, remainingMs) =>
       core.info(
@@ -430,9 +435,7 @@ async function restoreMiseCache(): Promise<string | undefined> {
   const cacheKey = await restoreChecked(
     cachePath,
     () =>
-      retryCache('restore', () =>
-        withGuardedStdout(() => cache.restoreCache([cachePath], primaryKey))
-      ),
+      retryCache('restore', () => cache.restoreCache([cachePath], primaryKey)),
     core.warning
   )
   core.setOutput('cache-hit', Boolean(cacheKey))
@@ -872,10 +875,7 @@ async function restoreMiseBinCache(
     // The restored files are untrusted like the main cache's.
     const restored = await restoreChecked(
       dir,
-      () =>
-        retryCache('restore', () =>
-          withGuardedStdout(() => cache.restoreCache(paths, key))
-        ),
+      () => retryCache('restore', () => cache.restoreCache(paths, key)),
       core.warning
     )
     if (restored) core.info(`mise binary restored from key: ${key}`)
@@ -1753,7 +1753,12 @@ const miseBootstrap = async (): Promise<number> => {
 
   return mise([command])
 }
-const miseLs = async (): Promise<number> => mise([`ls`])
+/**
+ * Guarded because it prints the names of installed version directories, which a
+ * restored cache can choose, before `exportMiseEnv` masks redacted values.
+ */
+const miseLs = async (): Promise<number> =>
+  withGuardedStdout(() => mise([`ls`]))
 
 /**
  * Install the plugins from the `plugins` input before tools are installed, so
@@ -1933,9 +1938,7 @@ async function restoreTaskCache(): Promise<void> {
         dir,
         () =>
           retryCache('restore', () =>
-            withGuardedStdout(() =>
-              cache.restoreCache([dir], saveKey, restoreKeys)
-            )
+            cache.restoreCache([dir], saveKey, restoreKeys)
           ),
         core.warning
       )
