@@ -263,14 +263,55 @@ test('a push to another branch asks nothing', { skip }, async () => {
   assert.deepEqual(seen, [])
 })
 
-test('an app without its key fails', { skip }, async () => {
-  const { code, stderr } = await run('request.sh', {
+test('an app without its key fails when the job has no OIDC', { skip }, async () => {
+  const { code, output, stderr } = await run('request.sh', {
     GITHUB_EVENT_NAME: 'schedule',
     APP_CLIENT_ID: 'Iv1',
     HAS_APP_PRIVATE_KEY: 'false'
   })
   assert.equal(code, 1)
+  assert.equal(output, '')
   assert.match(stderr, /app_private_key is empty/)
+  assert.match(stderr, /add `id-token: write`.*, or pass app_private_key/)
+})
+
+test('an app without its key runs when the job has OIDC', { skip }, async () => {
+  const { code, output, stderr } = await run('request.sh', {
+    GITHUB_EVENT_NAME: 'schedule',
+    GITHUB_REF: 'refs/heads/main',
+    APP_CLIENT_ID: 'Iv1',
+    HAS_APP_PRIVATE_KEY: 'false',
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example'
+  })
+  assert.equal(code, 0, stderr)
+  assert.equal(output, 'run=true\nref=refs/heads/main\n')
+})
+
+test('drops the OIDC variables for every command when the app has no key', { skip }, async () => {
+  const show =
+    'echo "saw ${ACTIONS_ID_TOKEN_REQUEST_URL-none} ${ACTIONS_ID_TOKEN_REQUEST_TOKEN-none}" >&2'
+  for (const [APP_OIDC, seen] of [
+    ['true', 'saw none none'],
+    ['false', 'saw url token']
+  ]) {
+    const { code, stderr } = await run(
+      'upgrade.sh',
+      {
+        GITHUB_EVENT_NAME: 'schedule',
+        WEEKLY_DAY: 'monday',
+        DAILY_GROUPS: 'aube',
+        GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_TOKEN: 'publishes',
+        READ_TOKEN: 'reads',
+        APP_OIDC,
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'url',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'token'
+      },
+      { date: `${show}\necho Tuesday`, gh: show, mise: show }
+    )
+    assert.equal(code, 0, stderr)
+    assert.deepEqual(stderr.match(/^saw .*/gm), [seen, seen, seen])
+  }
 })
 
 test('a key without its app fails', { skip }, async () => {
