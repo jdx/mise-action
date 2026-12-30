@@ -65,6 +65,12 @@ if [ -n "${READ_TOKEN:-}" ] && [ "$READ_TOKEN" != "${GITHUB_TOKEN:-}" ] && comma
 fi
 unset READ_TOKEN
 
+# Without a key, an OIDC token of this job is all it takes to publish as the
+# app, so the tools mise runs must not be able to request one.
+if [ "${APP_OIDC:-}" = true ]; then
+  unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+fi
+
 read -ra extra <<<"${ARGS//$'\n'/ }"
 set -x
 mise upgrade --pr ${extra[@]+"${extra[@]}"} ${args[@]+"${args[@]}"}

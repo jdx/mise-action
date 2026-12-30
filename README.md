@@ -615,6 +615,25 @@ What goes into each pull request, and whether it merges by itself, is set by
   allow GitHub Actions to create pull requests in the repository settings. Pull
   requests opened that way do not start your other workflows. To publish with a
   personal access token instead, pass it as `token`.
+- **App without a private key.** An app that an organization owns can log in with
+  GitHub Actions OIDC, so there is no key to store. This is a
+  [GitHub public preview](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/workload-federation-in-github-apps)
+  and may change. An app owned by a personal account still needs its key.
+  1. Make the app installable only on the organization that owns it, and install
+     it on the repository.
+  2. [Add a workload federation policy](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/creating-a-workload-federation-policy-for-a-github-app)
+     to the app. Each policy names one workflow file in one repository, one
+     branch, and the events. Pick this workflow, the default branch, and the
+     events the workflow uses: `schedule`, `workflow_dispatch`, `push` and
+     `issue_comment` for the one above.
+  3. Add `id-token: write` to the workflow's `permissions`, next to the ones
+     above, and leave out `app_private_key`.
+
+  Any code in the job that can request an OIDC token can act as the app, with
+  all of the app's permissions. The action hides OIDC from the tools that
+  `mise upgrade --pr` runs, but not from the step before it, which installs the
+  tools in `mise.toml`. Give the app only the permissions it needs, and add no
+  other steps to the job.
 - **Dependency dashboard.** With `dashboard = true` in `[upgrade_prs]`, mise
   keeps one issue that lists the open, waiting, closed and failed updates. This
   needs a mise release that includes

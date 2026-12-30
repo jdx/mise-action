@@ -10,7 +10,7 @@ inputs:
     description: Client ID of a GitHub App to publish the pull requests with. The app needs read and write access to contents and pull requests. Pull requests published with the default `token` do not start other workflows.
   app_private_key:
     required: false
-    description: Private key of the GitHub App in `app_client_id`.
+    description: "Private key of the GitHub App in `app_client_id`. Leave it out to log in with GitHub Actions OIDC, which needs `id-token: write` and an app that an organization owns, with a workload federation policy for the workflow (GitHub public preview)."
   update_workflows:
     required: false
     default: "false"
@@ -92,6 +92,7 @@ runs:
         MISE_EXPERIMENTAL: "1"
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.token }}
         READ_TOKEN: ${{ github.token }}
+        APP_OIDC: ${{ inputs.app_client_id != '' && inputs.app_private_key == '' }}
         REBASE: ${{ steps.request.outputs.rebase }}
         CONFLICTS: ${{ steps.request.outputs.conflicts }}
         GROUPS_INPUT: ${{ inputs.groups }}

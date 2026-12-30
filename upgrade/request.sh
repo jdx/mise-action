@@ -7,8 +7,11 @@ set -euo pipefail
 # The first mise with `--pr-conflicts`.
 CONFLICTS_MIN_VERSION=2026.12.21
 
-if [ -n "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" != true ]; then
-  echo "::error::app_client_id is set but app_private_key is empty" >&2
+# Without a key, the token comes from GitHub Actions OIDC. The runner sets this
+# variable only in a job that has `id-token: write`.
+if [ -n "${APP_CLIENT_ID:-}" ] && [ "${HAS_APP_PRIVATE_KEY:-}" != true ] &&
+  [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+  echo "::error::app_client_id is set but app_private_key is empty, and the job cannot request an OIDC token: add \`id-token: write\` to the job's permissions, or pass app_private_key" >&2
   exit 1
 fi
 # Falling back to the workflow's token would open pull requests that start no

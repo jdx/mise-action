@@ -263,14 +263,48 @@ test('a push to another branch asks nothing', { skip }, async () => {
   assert.deepEqual(seen, [])
 })
 
-test('an app without its key fails', { skip }, async () => {
-  const { code, stderr } = await run('request.sh', {
+test('an app without its key fails when the job has no OIDC', { skip }, async () => {
+  const { code, output, stderr } = await run('request.sh', {
     GITHUB_EVENT_NAME: 'schedule',
     APP_CLIENT_ID: 'Iv1',
     HAS_APP_PRIVATE_KEY: 'false'
   })
   assert.equal(code, 1)
+  assert.equal(output, '')
   assert.match(stderr, /app_private_key is empty/)
+  assert.match(stderr, /add `id-token: write`.*, or pass app_private_key/)
+})
+
+test('an app without its key runs when the job has OIDC', { skip }, async () => {
+  const { code, output, stderr } = await run('request.sh', {
+    GITHUB_EVENT_NAME: 'schedule',
+    GITHUB_REF: 'refs/heads/main',
+    APP_CLIENT_ID: 'Iv1',
+    HAS_APP_PRIVATE_KEY: 'false',
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://oidc.example'
+  })
+  assert.equal(code, 0, stderr)
+  assert.equal(output, 'run=true\nref=refs/heads/main\n')
+})
+
+test('hides OIDC from the tools when the app has no key', { skip }, async () => {
+  const mise =
+    'echo "${ACTIONS_ID_TOKEN_REQUEST_URL-none} ${ACTIONS_ID_TOKEN_REQUEST_TOKEN-none}"'
+  for (const [APP_OIDC, seen] of [
+    ['true', 'none none\n'],
+    ['false', 'url token\n']
+  ]) {
+    const { stdout } = await run(
+      'upgrade.sh',
+      {
+        APP_OIDC,
+        ACTIONS_ID_TOKEN_REQUEST_URL: 'url',
+        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'token'
+      },
+      { mise }
+    )
+    assert.equal(stdout, seen)
+  }
 })
 
 test('a key without its app fails', { skip }, async () => {
