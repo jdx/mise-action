@@ -287,23 +287,30 @@ test('an app without its key runs when the job has OIDC', { skip }, async () => 
   assert.equal(output, 'run=true\nref=refs/heads/main\n')
 })
 
-test('hides OIDC from the tools when the app has no key', { skip }, async () => {
-  const mise =
-    'echo "${ACTIONS_ID_TOKEN_REQUEST_URL-none} ${ACTIONS_ID_TOKEN_REQUEST_TOKEN-none}"'
+test('drops the OIDC variables for every command when the app has no key', { skip }, async () => {
+  const show =
+    'echo "saw ${ACTIONS_ID_TOKEN_REQUEST_URL-none} ${ACTIONS_ID_TOKEN_REQUEST_TOKEN-none}" >&2'
   for (const [APP_OIDC, seen] of [
-    ['true', 'none none\n'],
-    ['false', 'url token\n']
+    ['true', 'saw none none'],
+    ['false', 'saw url token']
   ]) {
-    const { stdout } = await run(
+    const { code, stderr } = await run(
       'upgrade.sh',
       {
+        GITHUB_EVENT_NAME: 'schedule',
+        WEEKLY_DAY: 'monday',
+        DAILY_GROUPS: 'aube',
+        GITHUB_SERVER_URL: 'https://github.com',
+        GITHUB_TOKEN: 'publishes',
+        READ_TOKEN: 'reads',
         APP_OIDC,
         ACTIONS_ID_TOKEN_REQUEST_URL: 'url',
         ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'token'
       },
-      { mise }
+      { date: `${show}\necho Tuesday`, gh: show, mise: show }
     )
-    assert.equal(stdout, seen)
+    assert.equal(code, 0, stderr)
+    assert.deepEqual(stderr.match(/^saw .*/gm), [seen, seen, seen])
   }
 })
 

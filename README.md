@@ -630,10 +630,11 @@ What goes into each pull request, and whether it merges by itself, is set by
      above, and leave out `app_private_key`.
 
   Any code in the job that can request an OIDC token can act as the app, with
-  all of the app's permissions. The action hides OIDC from the tools that
-  `mise upgrade --pr` runs, but not from the step before it, which installs the
-  tools in `mise.toml`. Give the app only the permissions it needs, and add no
-  other steps to the job.
+  all of the app's permissions. The action removes the OIDC variables from the
+  environment of the tools that `mise upgrade --pr` runs, but that does not stop
+  a malicious tool, which can read them from another process. The step before it,
+  which installs the tools in `mise.toml`, still has them. Give the app only the
+  permissions it needs, and add no other steps to the job.
 - **Dependency dashboard.** With `dashboard = true` in `[upgrade_prs]`, mise
   keeps one issue that lists the open, waiting, closed and failed updates. This
   needs a mise release that includes

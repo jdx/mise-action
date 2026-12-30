@@ -3,6 +3,14 @@
 # merge conflicts when $CONFLICTS is true, or for the groups this run takes.
 set -euo pipefail
 
+# Without a key, an OIDC token of this job is all it takes to publish as the
+# app. This comes first, because PATH already has the repository's tools. It only
+# keeps the variables out of what this script starts: a process of the same user
+# can still read them from a parent in /proc.
+if [ "${APP_OIDC:-}" = true ]; then
+  unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+fi
+
 args=()
 GROUPS_INPUT=${GROUPS_INPUT:-}
 DAILY_GROUPS=${DAILY_GROUPS:-}
@@ -64,12 +72,6 @@ if [ -n "${READ_TOKEN:-}" ] && [ "$READ_TOKEN" != "${GITHUB_TOKEN:-}" ] && comma
   fi
 fi
 unset READ_TOKEN
-
-# Without a key, an OIDC token of this job is all it takes to publish as the
-# app, so the tools mise runs must not be able to request one.
-if [ "${APP_OIDC:-}" = true ]; then
-  unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
-fi
 
 read -ra extra <<<"${ARGS//$'\n'/ }"
 set -x
