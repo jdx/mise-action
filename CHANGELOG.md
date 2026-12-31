@@ -1,6 +1,23 @@
 # Changelog
 
 ---
+## [5.9.0](https://github.com/jdx/mise-action/compare/v5.8.0..v5.9.0) - 2026-12-31
+
+### 🚀 Features
+
+- **(upgrade)** publish with a GitHub App without a private key (#814) by [@jdx](https://github.com/jdx) in [#814](https://github.com/jdx/mise-action/pull/814)
+- install the mise that min_version in mise.toml asks for (#816) by [@jdx](https://github.com/jdx) in [#816](https://github.com/jdx/mise-action/pull/816)
+
+### 🐛 Bug Fixes
+
+- retry mise downloads that get an HTTP 403 (#811) by [@jdx](https://github.com/jdx) in [#811](https://github.com/jdx/mise-action/pull/811)
+- keep names in a restored cache from turning off secret masking (#813) by [@jdx](https://github.com/jdx) in [#813](https://github.com/jdx/mise-action/pull/813)
+
+### ⚙️ Miscellaneous Tasks
+
+- **(release)** sign in to Claude without a stored API key (#815) by [@jdx](https://github.com/jdx) in [#815](https://github.com/jdx/mise-action/pull/815)
+
+---
 ## [5.8.0](https://github.com/jdx/mise-action/compare/v5.7.1..v5.8.0) - 2026-12-28
 
 ### 🚀 Features
