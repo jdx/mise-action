@@ -141909,9 +141909,11 @@ function readMinVersion(file) {
         const value = parse(fs.readFileSync(file, 'utf8')).min_version;
         // Either a version, or a table where only `hard` stops mise.
         const hard = value && typeof value === 'object' && 'hard' in value ? value.hard : value;
-        return typeof hard === 'string'
-            ? parseMinVersion(hard) || undefined
-            : undefined;
+        if (typeof hard !== 'string')
+            return undefined;
+        // mise takes `2026.11` too, which allows the same releases as `2026.11.0`.
+        const full = hard.trim().replace(/^v?\d+\.\d+$/, '$&.0');
+        return parseMinVersion(full) || undefined;
     }
     catch {
         return undefined;

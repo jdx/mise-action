@@ -26,6 +26,11 @@ test('reads min_version from mise.toml', t => {
   })
 })
 
+test('takes a version without its last part, as mise does', t => {
+  const root = workspace(t, { 'mise.toml': min('2026.11') })
+  assert.equal(configMinVersion(root, root).version, '2026.11.0')
+})
+
 test('is unset without a config or a min_version', t => {
   const root = workspace(t, { 'sub/mise.toml': '[tools]\nnode = "24"\n' })
   assert.equal(configMinVersion(root, root), undefined)
