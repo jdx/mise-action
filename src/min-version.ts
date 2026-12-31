@@ -127,18 +127,21 @@ export function configMinVersion(
   return newest
 }
 
-/** `cwd` and its parents up to `workspace`, or only `cwd` outside of it. */
-function dirsUpTo(cwd: string, workspace: string): string[] {
-  const root = path.resolve(workspace)
-  const start = path.resolve(cwd)
-  const rel = path.relative(root, start)
-  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
-    return [start]
-  }
-  const dirs = [start]
-  while (dirs[dirs.length - 1] !== root) {
-    dirs.push(path.dirname(dirs[dirs.length - 1]))
-  }
+/**
+ * `cwd` and its parents up to `workspace`, or only `cwd` outside of it. Counts
+ * the steps up instead of comparing paths, whose letter case can differ on
+ * Windows.
+ */
+export function dirsUpTo(
+  cwd: string,
+  workspace: string,
+  { resolve, relative, isAbsolute, dirname, sep }: typeof path.posix = path
+): string[] {
+  const dirs = [resolve(cwd)]
+  const rel = relative(resolve(workspace), dirs[0])
+  const parts = rel ? rel.split(sep) : []
+  if (parts[0] === '..' || isAbsolute(rel)) return dirs
+  while (dirs.length <= parts.length) dirs.push(dirname(dirs[dirs.length - 1]))
   return dirs
 }
 

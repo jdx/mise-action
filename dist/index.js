@@ -141889,18 +141889,19 @@ function configMinVersion(cwd, workspace, miseEnv = '') {
     }
     return newest;
 }
-/** `cwd` and its parents up to `workspace`, or only `cwd` outside of it. */
-function dirsUpTo(cwd, workspace) {
-    const root = path$2.resolve(workspace);
-    const start = path$2.resolve(cwd);
-    const rel = path$2.relative(root, start);
-    if (rel === '..' || rel.startsWith(`..${path$2.sep}`) || path$2.isAbsolute(rel)) {
-        return [start];
-    }
-    const dirs = [start];
-    while (dirs[dirs.length - 1] !== root) {
-        dirs.push(path$2.dirname(dirs[dirs.length - 1]));
-    }
+/**
+ * `cwd` and its parents up to `workspace`, or only `cwd` outside of it. Counts
+ * the steps up instead of comparing paths, whose letter case can differ on
+ * Windows.
+ */
+function dirsUpTo(cwd, workspace, { resolve, relative, isAbsolute, dirname, sep } = path$2) {
+    const dirs = [resolve(cwd)];
+    const rel = relative(resolve(workspace), dirs[0]);
+    const parts = rel ? rel.split(sep) : [];
+    if (parts[0] === '..' || isAbsolute(rel))
+        return dirs;
+    while (dirs.length <= parts.length)
+        dirs.push(dirname(dirs[dirs.length - 1]));
     return dirs;
 }
 function readMinVersion(file) {

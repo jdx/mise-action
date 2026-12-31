@@ -3,7 +3,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import test from 'node:test'
-import { configMinVersion } from '../src/min-version.ts'
+import { configMinVersion, dirsUpTo } from '../src/min-version.ts'
 
 function workspace(t, files) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'config-min-version-'))
@@ -86,4 +86,11 @@ test('leaves what it cannot read to mise', t => {
     assert.equal(configMinVersion(path.join(root, dir), root), undefined, dir)
   }
   assert.equal(configMinVersion(path.join(root, 'd'), root).version, '2026.12.0')
+})
+
+test('walks up to a workspace whose letter case differs on Windows', () => {
+  assert.deepEqual(dirsUpTo('d:\\a\\Repo\\repo\\app', 'D:\\a\\repo\\repo', path.win32), ['d:\\a\\Repo\\repo\\app', 'd:\\a\\Repo\\repo'])
+  assert.deepEqual(dirsUpTo('d:\\a', 'D:\\a', path.win32), ['d:\\a'])
+  assert.deepEqual(dirsUpTo('C:\\other', 'D:\\a', path.win32), ['C:\\other'])
+  assert.deepEqual(dirsUpTo('D:\\b', 'D:\\a', path.win32), ['D:\\b'])
 })
