@@ -321,6 +321,23 @@ jobs:
       - name: Check min_version replaced the older release
         shell: bash
         run: test "$("$RUNNER_TEMP/mise-min-version/bin/mise" version --json | jq -r '.version | split(" ")[0]')" = 2026.11.0
+      - name: Write a config that needs a newer mise
+        shell: bash
+        run: |
+          mkdir min-version-config
+          echo 'min_version = "2026.11.0"' > min-version-config/mise.toml
+      - name: Install the mise that the config needs
+        uses: $/
+        with:
+          cache: false
+          env: false
+          install: false
+          minimum_release_age: ${{ env.MIN_VERSION_AGE }}
+          mise_dir: ${{ runner.temp }}/mise-min-version-config
+          working_directory: min-version-config
+      - name: Check min_version from the config was installed
+        shell: bash
+        run: test "$("$RUNNER_TEMP/mise-min-version-config/bin/mise" version --json | jq -r '.version | split(" ")[0]')" = 2026.11.0
       # Before downloads are blocked, so an accepted pin would install and fail the check.
       - name: Reject a version older than min_version
         id: version-below-min

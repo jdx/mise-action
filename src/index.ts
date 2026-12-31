@@ -99,6 +99,7 @@ import { workspaceDataDir } from './data-dir.js'
 import {
   cachedMiseUpdateReason,
   checkUnpinnedFloor,
+  configMinVersion,
   isOlderThan,
   parseMinVersion
 } from './min-version.js'
@@ -158,7 +159,7 @@ async function run(): Promise<void> {
     const version = core.getInput('version')
     const minimumReleaseAge = core.getInput('minimum_release_age')
     const autoUpdate = core.getBooleanInput('auto_update')
-    const minVersion = parseMinVersion(core.getInput('min_version'))
+    const minVersion = effectiveMinVersion(version)
     const fetchFromGitHub = core.getBooleanInput('fetch_from_github')
     await withActionPath(() =>
       setupMise(
@@ -1991,6 +1992,26 @@ if (core.getState('IS_POST')) {
 } else {
   core.saveState('IS_POST', 'true')
   void exitWhenDone(run(), exitDeps)
+}
+
+/**
+ * The `min_version` input, or the one the project's config asks for when that
+ * is newer. mise fails on such a config with an older release, so installing
+ * one is never useful. A pinned `version` is installed as asked.
+ */
+function effectiveMinVersion(version: string): string {
+  const input = parseMinVersion(core.getInput('min_version'))
+  if (version) return input
+  const config = configMinVersion(
+    getCwd(),
+    process.env.GITHUB_WORKSPACE || process.cwd(),
+    process.env.MISE_ENV
+  )
+  if (!config || (input && !isOlderThan(input, config.version))) return input
+  core.info(
+    `${quoteForLog(config.file)} needs mise ${config.version} or newer (min_version)`
+  )
+  return config.version
 }
 
 function getCwd(): string {
