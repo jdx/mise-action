@@ -1,3 +1,7 @@
+import * as fs from 'fs'
+import * as path from 'path'
+import { parse } from 'smol-toml'
+
 /**
  * Parses a mise version such as `2026.12.0` or `v2026.12.0` into its numeric
  * parts. Returns undefined for anything else, including prereleases.
@@ -74,4 +78,80 @@ export function cachedMiseUpdateReason(
     return `older than ${UNPINNED_MISE_FLOOR}, the oldest mise this action keeps when \`version\` is not set`
   }
   return undefined
+}
+
+// The config files mise reads from a directory, without `.toml`. `conf.d` is
+// left out: a project's oldest mise belongs in its main config.
+const CONFIG_NAMES = [
+  '.config/mise/config',
+  '.config/mise/mise',
+  '.config/mise',
+  '.mise/config',
+  'mise/config',
+  '.mise',
+  'mise'
+]
+
+export type ConfigMinVersion = { version: string; file: string }
+
+/**
+ * The newest `min_version` among the config files mise would load from `cwd`,
+ * in it and its parents up to `workspace`. mise refuses to run with an older
+ * release than any of them asks for.
+ *
+ * mise is not installed yet, so it can't be asked. A file that can't be read
+ * here is skipped: mise reports what is wrong with it once it runs.
+ */
+export function configMinVersion(
+  cwd: string,
+  workspace: string,
+  miseEnv = ''
+): ConfigMinVersion | undefined {
+  const suffixes = ['', '.local']
+  for (const env of miseEnv.split(',').map(name => name.trim())) {
+    if (env) suffixes.push(`.${env}`, `.${env}.local`)
+  }
+
+  let newest: ConfigMinVersion | undefined
+  for (const dir of dirsUpTo(cwd, workspace)) {
+    for (const name of CONFIG_NAMES) {
+      for (const suffix of suffixes) {
+        const file = path.join(dir, `${name}${suffix}.toml`)
+        const version = readMinVersion(file)
+        if (version && (!newest || isOlderThan(newest.version, version))) {
+          newest = { version, file }
+        }
+      }
+    }
+  }
+  return newest
+}
+
+/** `cwd` and its parents up to `workspace`, or only `cwd` outside of it. */
+function dirsUpTo(cwd: string, workspace: string): string[] {
+  const root = path.resolve(workspace)
+  const start = path.resolve(cwd)
+  const rel = path.relative(root, start)
+  if (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return [start]
+  }
+  const dirs = [start]
+  while (dirs[dirs.length - 1] !== root) {
+    dirs.push(path.dirname(dirs[dirs.length - 1]))
+  }
+  return dirs
+}
+
+function readMinVersion(file: string): string | undefined {
+  try {
+    const value = parse(fs.readFileSync(file, 'utf8')).min_version
+    // Either a version, or a table where only `hard` stops mise.
+    const hard =
+      value && typeof value === 'object' && 'hard' in value ? value.hard : value
+    return typeof hard === 'string'
+      ? parseMinVersion(hard) || undefined
+      : undefined
+  } catch {
+    return undefined
+  }
 }

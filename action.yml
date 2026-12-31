@@ -15,7 +15,7 @@ inputs:
   min_version:
     required: false
     description: |
-      When version is not specified, the oldest mise to accept, such as 2026.12.0. A cached mise older than this is updated, and this version is installed if the newest release allowed by minimum_release_age is older.
+      When version is not specified, the oldest mise to accept, such as 2026.12.0. A cached mise older than this is updated, and this version is installed if the newest release allowed by minimum_release_age is older. A newer min_version in the project's mise.toml is used instead.
       Fails if version is set to an older release.
   minimum_release_age:
     required: false

@@ -77,9 +77,16 @@ A cached mise older than `min_version` is replaced with the newest release that
 older. A cached mise at or above `min_version` is kept as before. Setting
 `version` to a release older than `min_version` fails the step.
 
+You don't need the input for a
+[`min_version` in `mise.toml`](https://mise.jdx.dev/configuration.html#minimum-mise-version).
+When `version` is not set, the action reads it from the config files in the
+working directory and its parents in the workspace, and uses the newest of those
+and the input. It does not look in `conf.d` directories or included files.
+
 This also lets one release through `minimum_release_age` early. If mise
 2026.12.0 shipped an hour ago, `min_version: 2026.12.0` installs it now, and
-releases after it still wait out the age as usual.
+releases after it still wait out the age as usual. A `min_version` in `mise.toml`
+does the same.
 
 ### Oldest mise without a pinned `version`
 
