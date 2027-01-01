@@ -118,11 +118,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: read
+      contents: write
     steps:
       - uses: jdx/communique/release-publish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
-          token: ${{ secrets.RELEASE_PLZ_GITHUB_TOKEN }}
+          token: ${{ github.token }}
           branch: ${{ inputs.branch }}
           commit: ${{ needs.plan.outputs.commit }}
           crates: none
@@ -137,22 +137,30 @@ jobs:
       (needs.publish.result == 'success' ||
       (needs.publish.result == 'skipped' && needs.plan.outputs.publish == 'false'))
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 40
+    # octroi's rule asks for this environment. Otherwise the other jobs that sign in
+    # somewhere could get this job's token too.
+    environment: octroi
     permissions:
       contents: read
+      id-token: write # octroi
     steps:
+      # With the built-in token, the merge would start no checks on main, and the next
+      # release couldn't start from it.
+      - uses: jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e # v0.1.1
+        id: octroi
+        with:
+          url: ${{ vars.OCTROI_URL }}
+          rule: release-finish-main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      # Only the tested commit is merged, with a merge commit. With the built-in
-      # token, the merge would start no checks on main, and the next release couldn't
-      # start from it.
+      # Only the tested commit is merged, with a merge commit.
       - uses: jdx/communique/release-finish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
-          token: ${{ secrets.RELEASE_PLZ_GITHUB_TOKEN }}
+          token: ${{ steps.octroi.outputs.token }}
           release: ${{ needs.plan.outputs.tag }}
           tested-commit: ${{ needs.plan.outputs.commit }}
           wait: true
-          wait-minutes: "60"

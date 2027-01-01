@@ -21,6 +21,12 @@ on:
 
 permissions: {}
 
+# Shared with publishing, so that a release isn't replaced while it goes out.
+concurrency:
+  group: release-branch
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   # communique.toml can't leave out scopes such as `fix(deps)`.
   due:
@@ -44,16 +50,31 @@ jobs:
   start:
     needs: due
     if: >-
-      !cancelled() && github.repository == 'jdx/mise-action' &&
+      !cancelled() && github.repository == 'jdx/mise-action' && github.ref == 'refs/heads/main' &&
       (github.event_name != 'schedule' || needs.due.outputs.due == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      contents: read
       actions: write # starts release.yml
-    uses: jdx/communique/.github/workflows/shared-start.yml@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
-    with:
-      publish-workflow: release.yml
-      replace: ${{ inputs.replace || false }}
-      dry-run: ${{ inputs.dry-run || false }}
-    secrets:
-      # Not the built-in token: GitHub starts no checks for what that one pushes.
-      token: ${{ secrets.RELEASE_PLZ_GITHUB_TOKEN }}
+      contents: read
+      id-token: write # octroi
+    # Every step here could get the token, so nothing is installed or built.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # A token for this job only. GitHub starts no checks for what the built-in one
+      # pushes.
+      - uses: jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e # v0.1.1
+        id: octroi
+        with:
+          url: ${{ vars.OCTROI_URL }}
+          rule: release-start
+      - uses: jdx/communique/release-start@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ steps.octroi.outputs.token }}
+          replace: ${{ inputs.replace || false }}
+          dry-run: ${{ inputs.dry-run || false }}
+          if-due: ${{ github.event_name == 'schedule' }}
+          publish-workflow: release.yml
