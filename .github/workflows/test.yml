@@ -1,4 +1,8 @@
 name: "build-test"
+
+# The action is used as `./`, never as `$/`: release.yml calls this on main to
+# test a release commit, and `$/` would be the action on main instead.
+
 on: # rebuild any PRs and main branch changes
   pull_request:
   push:
@@ -6,12 +10,18 @@ on: # rebuild any PRs and main branch changes
       - main
       - 'releases/*'
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Release commit to test
+        type: string
 
 permissions:
   contents: read
 
+# Runs on main aren't cancelled: a release starts from a commit that passed.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref_name }}
+  group: test-${{ github.workflow }}-${{ inputs.ref || github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
@@ -21,6 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
@@ -53,6 +64,7 @@ jobs:
         run: ${{ matrix.requirements }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Create mise PATH fixtures
         shell: bash
@@ -63,7 +75,7 @@ jobs:
             chmod +x "mise-env-path-$fixture/mise-path-order"
           done
       - name: Setup mise
-        uses: $/
+        uses: ./
         with:
           mise_toml: |
             [tools]
@@ -81,7 +93,7 @@ jobs:
         shell: bash
         run: test -z "${MISE_GITHUB_TOKEN:-}"
       - name: Reuse verified mise
-        uses: $/
+        uses: ./
         with:
           install: false
           persist_github_token: true
@@ -106,7 +118,7 @@ jobs:
       - run: . scripts/test.sh
         shell: bash
       - name: Persist a separate GitHub token
-        uses: $/
+        uses: ./
         with:
           install: false
           persist_github_token: mise-action-persist-test-token
@@ -120,9 +132,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Setup mise without PATH export
-        uses: $/
+        uses: ./
         with:
           install: false
           export_path: false
@@ -147,9 +160,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Setup mise
-        uses: $/
+        uses: ./
         with:
           cache_save: ${{ github.ref_name == 'main' }}
           cache_key_prefix: mise-v1
@@ -162,7 +176,7 @@ jobs:
       - run: which bun
       - run: bun -v
       - name: Update mise
-        uses: $/
+        uses: ./
         with:
           cache_save: ${{ github.ref_name == 'main' }}
           cache_key_prefix: mise-v1
@@ -175,6 +189,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Record index requests and block GitHub API requests
         shell: bash
@@ -199,7 +214,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/age-network-bin/curl"
           echo "$RUNNER_TEMP/age-network-bin" >> "$GITHUB_PATH"
       - name: Install mise with the default release age
-        uses: $/
+        uses: ./
         env:
           NODE_OPTIONS: --import=${{ github.workspace }}/scripts/block-github-api.mjs
         with:
@@ -209,7 +224,7 @@ jobs:
       - name: Check fresh selection used one CDN request
         run: test "$(wc -l < "$MISE_ACTION_REQUEST_LOG")" -eq 1
       - name: Reuse the installed binary with the default release age
-        uses: $/
+        uses: ./
         env:
           NODE_OPTIONS: --import=${{ github.workspace }}/scripts/block-github-api.mjs
         with:
@@ -228,7 +243,7 @@ jobs:
           gh api "repos/jdx/mise/releases/tags/v$version" | jq -e --argjson cutoff "$cutoff" \
             '.draft == false and .prerelease == false and (.published_at | fromdateiso8601) <= $cutoff'
       - name: Install an age-filtered older mise release
-        uses: $/
+        uses: ./
         with:
           cache: false
           env: false
@@ -242,7 +257,7 @@ jobs:
           test "$version" = 2026.1.2
       - name: Reject a release older than the action installs without a pin
         id: age-below-floor
-        uses: $/
+        uses: ./
         continue-on-error: true
         with:
           cache: false
@@ -257,13 +272,13 @@ jobs:
         shell: bash
         run: test ! -e "$RUNNER_TEMP/mise-age-2024/bin/mise"
       - name: Install the latest mise release
-        uses: $/
+        uses: ./
         with:
           cache: false
           install: false
           minimum_release_age: 0s
       - name: Replace it with an age-filtered release
-        uses: $/
+        uses: ./
         with:
           cache: false
           install: false
@@ -271,7 +286,7 @@ jobs:
           auto_update: true
       - name: Reject an invalid calendar date
         id: invalid-calendar-date
-        uses: $/
+        uses: ./
         continue-on-error: true
         with:
           cache: false
@@ -300,9 +315,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install mise 2026.10.0
-        uses: $/
+        uses: ./
         with:
           cache: false
           env: false
@@ -310,7 +326,7 @@ jobs:
           mise_dir: ${{ runner.temp }}/mise-min-version
           version: 2026.10.0
       - name: Raise it to min_version and cache the new binary
-        uses: $/
+        uses: ./
         with:
           cache_key: mise-min-version-${{ github.run_id }}-${{ github.run_attempt }}-first
           env: false
@@ -327,7 +343,7 @@ jobs:
           mkdir min-version-config
           echo 'min_version = "2026.11.0"' > min-version-config/mise.toml
       - name: Install the mise that the config needs
-        uses: $/
+        uses: ./
         with:
           cache: false
           env: false
@@ -341,7 +357,7 @@ jobs:
       # Before downloads are blocked, so an accepted pin would install and fail the check.
       - name: Reject a version older than min_version
         id: version-below-min
-        uses: $/
+        uses: ./
         continue-on-error: true
         with:
           cache: false
@@ -354,7 +370,7 @@ jobs:
         if: steps.version-below-min.outcome != 'failure'
         run: exit 1
       - name: Install mise 2026.10.0 again
-        uses: $/
+        uses: ./
         with:
           cache: false
           env: false
@@ -381,7 +397,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/no-mise-download-bin/curl"
           echo "$RUNNER_TEMP/no-mise-download-bin" >> "$GITHUB_PATH"
       - name: Raise it again from the binary cache
-        uses: $/
+        uses: ./
         with:
           cache_key: mise-min-version-${{ github.run_id }}-${{ github.run_attempt }}-second
           env: false
@@ -399,10 +415,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Setup mise
         id: bad
-        uses: $/
+        uses: ./
         with:
           version: 2024.9.6
           sha256: 1f0b8c3d2e4f5a6b7c8d9e0f1a2b3c4d5e6f7g8h9i0j1k2l3m4n5o6p7q8r9s0t
@@ -429,9 +446,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Cache mise 2025.7.3
-        uses: $/
+        uses: ./
         with:
           cache: false
           install: false
@@ -439,7 +457,7 @@ jobs:
           version: 2025.7.3
           sha256: d38d4993c5379a680b50661f86287731dc1d1264777880a79b786403af337948
       - name: Replace cached mise with requested 2025.7.2
-        uses: $/
+        uses: ./
         with:
           cache: false
           install: false
@@ -456,9 +474,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Cache a pre-minisign mise release
-        uses: $/
+        uses: ./
         with:
           cache: false
           install: false
@@ -478,7 +497,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/no-download-bin/curl"
           echo "$RUNNER_TEMP/no-download-bin" >> "$GITHUB_PATH"
       - name: Reuse checksum-verified legacy mise without download
-        uses: $/
+        uses: ./
         with:
           cache: false
           install: false
@@ -494,9 +513,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Setup mise with custom cache key
-        uses: $/
+        uses: ./
         with:
           cache_key: "custom-{{platform}}-{{install_args_hash}}-${{ github.run_id }}"
           install_args: "jq@1.7.1"
@@ -514,9 +534,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Setup mise with a custom mise_dir
-        uses: $/
+        uses: ./
         env:
           # The input must win over a different value set by the workflow.
           MISE_DATA_DIR: ${{ runner.temp }}/ignored-data-dir
@@ -536,9 +557,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Setup mise with a step-level MISE_DATA_DIR equal to mise_dir
-        uses: $/
+        uses: ./
         env:
           MISE_DATA_DIR: ${{ runner.temp }}/mise-data-dir
         with:
@@ -555,6 +577,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Write an environment-specific config
         shell: bash
@@ -564,7 +587,7 @@ jobs:
           printf '[env]\nMISE_ACTION_TEST_ENV = "base"\n' > mise.toml
           printf '[env]\nMISE_ACTION_TEST_ENV = "overlay"\n' > mise.ci.toml
       - name: Setup mise with mise_env
-        uses: $/
+        uses: ./
         env:
           # The input must win over a different value set by the workflow.
           MISE_ENV: ignored
@@ -582,7 +605,7 @@ jobs:
           test "$(mise env --json | jq -r '.MISE_ACTION_TEST_ENV')" = "overlay"
       - name: Restore the cache saved under the mise_env key
         id: restore
-        uses: $/
+        uses: ./
         with:
           install: false
           mise_dir: ${{ runner.temp }}/mise-env-input-data
@@ -597,7 +620,7 @@ jobs:
       - name: Restore the cache again after a miss
         id: restore-again
         if: steps.restore.outputs.cache-hit != 'true'
-        uses: $/
+        uses: ./
         with:
           install: false
           mise_dir: ${{ runner.temp }}/mise-env-input-data
@@ -615,9 +638,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Setup mise from mise.jdx.dev
-        uses: $/
+        uses: ./
         with:
           fetch_from_github: true
           cache: false
@@ -636,6 +660,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Create flaky curl wrapper
         shell: bash
@@ -662,7 +687,7 @@ jobs:
           echo "$mock_bin" >> "$GITHUB_PATH"
           echo "MISE_ACTION_CURL_ATTEMPTS=$RUNNER_TEMP/curl-attempts" >> "$GITHUB_ENV"
       - name: Setup mise after transient download failures
-        uses: $/
+        uses: ./
         with:
           cache: false
           install: false
@@ -683,6 +708,7 @@ jobs:
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       # `mise.toml` pins both Node and aube; mise-action installs
@@ -723,13 +749,13 @@ jobs:
 
     permissions:
       contents: read
-      statuses: write
 
     steps:
       - name: Checkout
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
@@ -769,6 +795,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
 
       - name: Create test mise config with sensitive values
@@ -782,7 +809,7 @@ jobs:
           EOF
 
       - name: Setup mise
-        uses: $/
+        uses: ./
 
       - name: Verify environment variables are exported
         run: |
@@ -836,6 +863,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
@@ -847,10 +875,11 @@ jobs:
           ARBITRE_ONLINE: 1
           GITHUB_TOKEN: ${{ github.token }}
 
-  # The upgrade action refuses pull_request, so this runs only by hand.
+  # The upgrade action refuses pull_request, so this runs only by hand,
+  # and not for a release, which would test the action on main.
   # A dry run publishes nothing.
   upgrade:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && !inputs.ref
     timeout-minutes: 15
     runs-on: ubuntu-latest
     env:

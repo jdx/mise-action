@@ -1,63 +1,166 @@
-name: Release
+# Tests the commit of a release branch, publishes it once the maintainer has
+# confirmed it on the release site, and merges it back into main.
+# start-release.yml makes the branch and starts this.
+#
+# This runs on main, not on the release branch. Keep the name of this file:
+# Claude's sign-in only accepts it.
+#
+# If a run stops halfway, repeat its failed jobs. To change a release that isn't
+# out, merge the fix into main and run start-release.yml with `replace`. Once the
+# tag exists, a run only tests the branch and merges it back, so a conflict with
+# main can be resolved on the release branch, followed by a new run.
+name: release
 
 on:
-  pull_request:
-    types: [closed]
-    branches: [main]
-
-# Every closed PR starts this workflow, so only release PRs share a group; any other
-# closed PR gets a group of its own and cannot displace a pending release. Every
-# release must run (each tags its own version), so queue them instead of keeping only
-# the newest pending one, and never cancel one that is publishing.
-concurrency:
-  group: ${{ github.workflow }}-${{ contains(github.event.pull_request.labels.*.name, 'release') && 'release' || github.run_id }}
-  cancel-in-progress: false
-  queue: max
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: Release branch, such as release/5.10.0
+        required: true
+        type: string
 
 permissions: {}
 
+# A run that waits for its confirmation holds this. Reject it there to let a
+# newer one through.
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+  queue: max
+
+env:
+  RELEASE_SITE: https://releases.jdx.dev
+
 jobs:
-  release:
-    timeout-minutes: 60
-    if: github.event.pull_request.merged == true && contains(github.event.pull_request.labels.*.name, 'release')
+  # Tells the release site which commit this run publishes. All later jobs use it.
+  plan:
+    if: github.repository == 'jdx/mise-action' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write # signs in to the release site
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - uses: jdx/communique/release-commit@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: release
+        with:
+          branch: ${{ inputs.branch }}
+          site: ${{ env.RELEASE_SITE }}
+
+  test:
+    needs: plan
+    permissions:
+      contents: read
+    uses: $/.github/workflows/test.yml
+    with:
+      ref: ${{ needs.plan.outputs.commit }}
+
+  # Its own job, so that repeating a failed publish doesn't pay for new notes.
+  notes:
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # signs in to Claude and to the release site
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: jdx/communique/release-notes@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          tag: ${{ needs.plan.outputs.tag }}
+          commit: ${{ needs.plan.outputs.commit }}
+          site: ${{ env.RELEASE_SITE }}
+        env:
+          # The rule only accepts this workflow file on main.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+
+  # Looks for obvious malware and shows its report on the release site, never in
+  # this log. It only informs, so nothing waits for it.
+  review:
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # signs in to Claude and to the release site
+    steps:
+      - uses: jdx/communique/release-review@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          commit: ${{ needs.plan.outputs.commit }}
+          site: ${{ env.RELEASE_SITE }}
+          max-cost: "5" # dollars
+        env:
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+
+  # Needs no draft: with `notes`, it makes the release itself.
+  #
+  # Waits until the maintainer confirms this commit on the release site. Then it
+  # makes the GitHub release and its tag, and after that moves the major tag to the
+  # newest release (`moving_tags` in communique.toml). It stops if the release
+  # branch has moved. Repeating it finishes what is missing.
+  publish:
+    needs: [plan, notes]
+    environment: release
+    # Shared with start-release, so that this release isn't replaced meanwhile.
+    concurrency:
+      group: release-branch
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/communique/release-publish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
-          fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
-          persist-credentials: false
+          token: ${{ github.token }}
+          branch: ${{ inputs.branch }}
+          commit: ${{ needs.plan.outputs.commit }}
+          crates: none
+          files: none
+          notes: notes
 
-      - name: Setup mise
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-
-      - name: Release
-        run: ./scripts/postversion.sh
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  enhance-release:
-    timeout-minutes: 30
-    needs: [release]
+  finish:
+    name: merge back
+    needs: [plan, test, publish]
+    if: >-
+      !cancelled() && needs.test.result == 'success' &&
+      (needs.publish.result == 'success' ||
+      (needs.publish.result == 'skipped' && needs.plan.outputs.publish == 'false'))
     runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # octroi's rule asks for this environment. Otherwise the other jobs that sign in
+    # somewhere could get this job's token too.
+    environment: octroi
     permissions:
       contents: read
-      id-token: write # signs in to Claude
+      id-token: write # octroi
     steps:
+      # With the built-in token, the merge would start no checks on main, and the next
+      # release couldn't start from it.
+      - uses: jdx/octroi@ff3c001d449283c2187fe657694486b99e0c840e # v0.1.1
+        id: octroi
+        with:
+          url: ${{ vars.OCTROI_URL }}
+          rule: release-finish-main
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-      - name: Enhance release notes with communique
-        run: |
-          TAG_NAME="v$(jq -r .version package.json)"
-          communique generate "$TAG_NAME" --github-release
-        env:
-          # The rule only accepts this workflow on main.
-          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
-          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_GITHUB_TOKEN }}
+      # Only the tested commit is merged, with a merge commit.
+      - uses: jdx/communique/release-finish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ steps.octroi.outputs.token }}
+          release: ${{ needs.plan.outputs.tag }}
+          tested-commit: ${{ needs.plan.outputs.commit }}
+          wait: true
