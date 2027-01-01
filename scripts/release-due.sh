@@ -16,7 +16,7 @@ tag=$(git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --abbrev=0)
 subjects=$(git log --format=%s "$tag..HEAD")
 bodies=$(git log --format=%b "$tag..HEAD")
 
-if grep -Pq '^feat(\([^)]+\))?!?: |^fix(\((?!deps|ci(?![a-z]))[^)]+\))?!?: |^[a-z]+(\([^)]+\))?!: ' <<<"$subjects" ||
+if grep -Pq '^feat(\([^)]+\))?!?: |^fix(\((?!deps|ci\))[^)]+\))?!?: |^[a-z]+(\([^)]+\))?!: ' <<<"$subjects" ||
   grep -Eq '^BREAKING[ -]CHANGE: ' <<<"$bodies"; then
   echo true
 else

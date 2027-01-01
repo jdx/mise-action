@@ -51,6 +51,8 @@ for (const message of [
   'fix: x',
   'fix(cache): x',
   'fix(cicd): x',
+  'fix(ci-cache): x',
+  'fix(ci2): x',
   'fix(deps)!: x',
   'chore!: x',
   'refactor(cache)!: x',

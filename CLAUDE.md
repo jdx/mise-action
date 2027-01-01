@@ -65,7 +65,7 @@ The action follows GitHub's standard TypeScript action structure:
 
 Never tag, publish or change the version in `package.json` by hand. `start-release.yml` cuts `release/<version>` from the newest commit on `main` that passed its checks, daily if a release is due (`communique.toml`) or by hand, and starts `release.yml` on `main`. That tests exactly this commit, writes the notes, has the changes reviewed, waits for the maintainer in the environment `release`, publishes, moves the major tag, and merges the release back with a merge commit.
 
-- The version comes from the titles of the commits since the last tag. `feat`, `fix`, `perf`, `revert`, `security` and everything with `!` call for a release, other types don't. The daily run also skips releases that would only have `fix(deps…)` and `fix(ci)`: `scripts/release-due.sh` decides that.
+- The version comes from the commits since the last tag. `feat`, `fix`, `perf`, `revert`, `security` and every breaking change (`!` in the title or a `BREAKING CHANGE:` footer) call for a release, other types don't. The daily run also skips releases that would only have `fix(deps…)` and `fix(ci)`: `scripts/release-due.sh` decides that.
 - Other pull requests can merge meanwhile. They go into the next release.
 - Never squash or rebase a release pull request, never force-push its branch, and never merge it by hand: the tag has to stay in `main`'s history.
 - If a check of the release fails, fix it on `main` and start the release again once the checks have passed there, with `replace` if the checks of its pull request had passed. If the version changes by that, close the old release pull request first. If publishing stops halfway, repeat the failed jobs of that run.
