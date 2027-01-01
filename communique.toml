@@ -1,0 +1,30 @@
+context = """
+mise-action is a GitHub Action that installs mise (https://github.com/jdx/mise), a manager for
+development tools, environment variables and tasks. It verifies and installs the mise binary, caches
+it with the installed tools, runs `mise install`, and exports the environment to later steps.
+"""
+
+system_extra = """
+Write for developers who use the action in their workflows. Many pin the major tag, so call out
+anything that changes without an edit of their workflow. Describe what changed and why, and mention
+security-relevant changes to how tokens, downloads, caches or verification are handled plainly. Don't
+present internal changes as features.
+"""
+
+[defaults]
+emoji = false
+
+[release]
+# From the last tag and the titles of the commits since then.
+version = "tag"
+version_files = ["package.json"]
+# Follows the newest release, once that is public.
+moving_tags = ["v{major}"]
+title = "chore: release v{version}"
+labels = ["release"]
+checks = ["final"]
+# The daily run of start-release.yml starts a release only then. Half a day is
+# subtracted, so that a release from just after that run's time isn't late.
+every = "2d"
+# Which changes are worth a release is in scripts/release-due.sh, not in `types`:
+# dependency updates and CI fixes wait for the next one.

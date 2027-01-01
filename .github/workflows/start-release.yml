@@ -1,0 +1,59 @@
+# Starts a release from the newest commit on main that passed its checks, on a
+# branch of its own, and then release.yml, which tests and publishes it.
+name: start-release
+
+on:
+  schedule:
+    # Every day, but only if a release is due: scripts/release-due.sh looks for a
+    # change that users notice, and communique.toml has the time between releases.
+    - cron: "0 10 * * *"
+  # By hand, a release starts whenever there is something to release.
+  workflow_dispatch:
+    inputs:
+      replace:
+        description: Replace an unpublished release even if its checks passed
+        type: boolean
+        default: false
+      dry-run:
+        description: Only show what would happen
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  # communique.toml can't leave out scopes such as `fix(deps)`.
+  due:
+    if: github.repository == 'jdx/mise-action' && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      due: ${{ steps.due.outputs.due }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: due
+        run: |
+          due=$(./scripts/release-due.sh)
+          echo "due=$due" >> "$GITHUB_OUTPUT"
+
+  start:
+    needs: due
+    if: >-
+      !cancelled() && github.repository == 'jdx/mise-action' &&
+      (github.event_name != 'schedule' || needs.due.outputs.due == 'true')
+    permissions:
+      contents: read
+      actions: write # starts release.yml
+    uses: jdx/communique/.github/workflows/shared-start.yml@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+    with:
+      publish-workflow: release.yml
+      replace: ${{ inputs.replace || false }}
+      dry-run: ${{ inputs.dry-run || false }}
+    secrets:
+      # Not the built-in token: GitHub starts no checks for what that one pushes.
+      token: ${{ secrets.RELEASE_PLZ_GITHUB_TOKEN }}
