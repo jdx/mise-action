@@ -53,6 +53,10 @@ for (const message of [
   'fix(cicd): x',
   'fix(ci-cache): x',
   'fix(ci2): x',
+  'perf: x',
+  'perf(cache): x',
+  'revert: x',
+  'security: x',
   'fix(deps)!: x',
   'chore!: x',
   'refactor(cache)!: x',
@@ -70,7 +74,6 @@ for (const message of [
   'chore: x',
   'ci(release): x',
   'docs: x\n\nfeat: not a subject',
-  'perf: x',
   'feature: x'
 ])
   test(`waits for ${JSON.stringify(message)}`, { skip }, () => {
