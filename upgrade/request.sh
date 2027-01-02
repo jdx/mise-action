@@ -65,7 +65,7 @@ after_push() {
         {
           echo "run=true"
           echo "conflicts=true"
-          # A cached mise that meets the input can be too old for the flag.
+          # An installed mise that meets the input can be too old for the flag.
           echo "min_version=$(printf '%s\n' "$CONFLICTS_MIN_VERSION" "${min_version#v}" | sort -V | tail -n 1)"
           echo "ref=$GITHUB_REF"
         } >>"$GITHUB_OUTPUT"

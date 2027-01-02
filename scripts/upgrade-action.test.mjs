@@ -287,6 +287,14 @@ test('an app without its key runs when the job has OIDC', { skip }, async () => 
   assert.equal(output, 'run=true\nref=refs/heads/main\n')
 })
 
+// Programs from a restored cache would run in the job that holds the publishing token.
+test('installs mise and the tools without the cache', () => {
+  const steps = readFileSync(script('action.yml'), 'utf8').split(/^ {4}- /m)
+  const install = steps.filter(step => /^\s*uses: \$\/$/m.test(step))
+  assert.equal(install.length, 1)
+  assert.match(install[0], /^ {8}cache: false\s*$/m)
+})
+
 test('drops the OIDC variables for every command regardless of the publisher', { skip }, async () => {
   const show =
     'echo "saw ${ACTIONS_ID_TOKEN_REQUEST_URL-none} ${ACTIONS_ID_TOKEN_REQUEST_TOKEN-none}" >&2'
