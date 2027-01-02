@@ -1,5 +1,3 @@
-min_version = "2026.12.23"
-
 tasks.pre-commit = ["aubr all", "git add dist"]
 tasks.test.alias = ["t"]
 tasks.test.run = ["aubr all"]
