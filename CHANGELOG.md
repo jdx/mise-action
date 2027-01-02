@@ -1,6 +1,15 @@
 # Changelog
 
 ---
+
+## [5.9.1](https://github.com/jdx/mise-action/compare/v5.9.0...v5.9.1) - 2027-01-02
+
+### Fixed
+
+- Drop OIDC request credentials before running tools ([#825](https://github.com/jdx/mise-action/pull/825))
+- Update dependency packslip to v1.13.0 ([#823](https://github.com/jdx/mise-action/pull/823))
+- Update dependency packslip to v1.12.2 ([#818](https://github.com/jdx/mise-action/pull/818))
+
 ## [5.9.0](https://github.com/jdx/mise-action/compare/v5.8.0..v5.9.0) - 2026-12-31
 
 ### 🚀 Features
