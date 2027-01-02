@@ -74,6 +74,8 @@ runs:
       env:
         MISE_ACTION_UPGRADE: "1"
       with:
+        # A restored cache could bring programs that read the publishing token.
+        cache: false
         version: ${{ inputs.version }}
         min_version: ${{ steps.request.outputs.min_version || inputs.min_version }}
     - id: app
