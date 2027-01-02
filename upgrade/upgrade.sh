@@ -3,13 +3,9 @@
 # merge conflicts when $CONFLICTS is true, or for the groups this run takes.
 set -euo pipefail
 
-# Without a key, an OIDC token of this job is all it takes to publish as the
-# app. This comes first, because PATH already has the repository's tools. It only
-# keeps the variables out of what this script starts: a process of the same user
-# can still read them from a parent in /proc.
-if [ "${APP_OIDC:-}" = true ]; then
-  unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
-fi
+# External publishers may also exchange the job identity for a write token.
+# Drop it before running any tools on PATH. This is not process isolation.
+unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
 
 args=()
 GROUPS_INPUT=${GROUPS_INPUT:-}

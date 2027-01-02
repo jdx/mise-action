@@ -13,6 +13,12 @@ export interface ActionTokens {
  * from these inputs.
  */
 export function takeActionTokens(): ActionTokens {
+  // A publisher can exchange this job's OIDC identity for write access
+  // even when the upgrade action receives an externally issued token.
+  if (process.env.MISE_ACTION_UPGRADE === '1') {
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL
+    delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN
+  }
   const tokens = {
     jobToken: core.getInput('github_job_token'),
     githubToken: core.getInput('github_token'),

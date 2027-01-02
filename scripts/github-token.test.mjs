@@ -318,3 +318,19 @@ test('the token inputs are read once and kept from child processes', t => {
   assert.equal(process.env.MISE_GITHUB_TOKEN, 'action-token')
   assert.equal(process.env.MISE_GITHUB_ENTERPRISE_TOKEN, 'server-token')
 })
+
+test('only upgrade setup drops the job OIDC credentials before install', t => {
+  const previous = process.env
+  t.after(() => { process.env = previous })
+  process.env = {
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'url',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'token'
+  }
+  takeActionTokens()
+  assert.equal(process.env.ACTIONS_ID_TOKEN_REQUEST_URL, 'url')
+  assert.equal(process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, 'token')
+  process.env.MISE_ACTION_UPGRADE = '1'
+  takeActionTokens()
+  assert.equal(process.env.ACTIONS_ID_TOKEN_REQUEST_URL, undefined)
+  assert.equal(process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN, undefined)
+})
