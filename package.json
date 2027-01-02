@@ -37,7 +37,7 @@
     "@actions/glob": "^0.7.0",
     "@actions/io": "^3.0.0",
     "handlebars": "^4.7.8",
-    "packslip": "1.12.2",
+    "packslip": "1.13.0",
     "smol-toml": "^1.9.1"
   },
   "devDependencies": {
