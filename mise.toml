@@ -12,3 +12,15 @@ hk = { version = 'latest', minimum_release_age = '0s' }
 pkl = 'latest'
 arbitre = { version = 'latest', minimum_release_age = '0s' }
 oxfmt = 'latest'
+
+[upgrade_prs]
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
+schedule = "friday"
+
+[upgrade_prs.groups.node]
+tools = ["node"]
+
+[upgrade_prs.groups.node-major]
+tools = ["node"]
+bump = true
+automerge = false
