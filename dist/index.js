@@ -95050,6 +95050,12 @@ function writeCachedShasums(dir, version, shasums, minisig) {
  * from these inputs.
  */
 function takeActionTokens() {
+    // A publisher can exchange this job's OIDC identity for write access
+    // even when the upgrade action receives an externally issued token.
+    if (process.env.MISE_ACTION_UPGRADE === '1') {
+        delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+        delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+    }
     const tokens = {
         jobToken: getInput('github_job_token'),
         githubToken: getInput('github_token'),

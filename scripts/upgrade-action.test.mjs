@@ -287,31 +287,26 @@ test('an app without its key runs when the job has OIDC', { skip }, async () => 
   assert.equal(output, 'run=true\nref=refs/heads/main\n')
 })
 
-test('drops the OIDC variables for every command when the app has no key', { skip }, async () => {
+test('drops the OIDC variables for every command regardless of the publisher', { skip }, async () => {
   const show =
     'echo "saw ${ACTIONS_ID_TOKEN_REQUEST_URL-none} ${ACTIONS_ID_TOKEN_REQUEST_TOKEN-none}" >&2'
-  for (const [APP_OIDC, seen] of [
-    ['true', 'saw none none'],
-    ['false', 'saw url token']
-  ]) {
-    const { code, stderr } = await run(
-      'upgrade.sh',
-      {
-        GITHUB_EVENT_NAME: 'schedule',
-        WEEKLY_DAY: 'monday',
-        DAILY_GROUPS: 'aube',
-        GITHUB_SERVER_URL: 'https://github.com',
-        GITHUB_TOKEN: 'publishes',
-        READ_TOKEN: 'reads',
-        APP_OIDC,
-        ACTIONS_ID_TOKEN_REQUEST_URL: 'url',
-        ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'token'
-      },
-      { date: `${show}\necho Tuesday`, gh: show, mise: show }
-    )
-    assert.equal(code, 0, stderr)
-    assert.deepEqual(stderr.match(/^saw .*/gm), [seen, seen, seen])
-  }
+  const seen = 'saw none none'
+  const { code, stderr } = await run(
+    'upgrade.sh',
+    {
+      GITHUB_EVENT_NAME: 'schedule',
+      WEEKLY_DAY: 'monday',
+      DAILY_GROUPS: 'aube',
+      GITHUB_SERVER_URL: 'https://github.com',
+      GITHUB_TOKEN: 'publishes',
+      READ_TOKEN: 'reads',
+      ACTIONS_ID_TOKEN_REQUEST_URL: 'url',
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'token'
+    },
+    { date: `${show}\necho Tuesday`, gh: show, mise: show }
+  )
+  assert.equal(code, 0, stderr)
+  assert.deepEqual(stderr.match(/^saw .*/gm), [seen, seen, seen])
 })
 
 test('a key without its app fails', { skip }, async () => {

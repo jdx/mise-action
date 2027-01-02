@@ -71,6 +71,8 @@ runs:
         persist-credentials: false
     - if: steps.request.outputs.run == 'true'
       uses: $/
+      env:
+        MISE_ACTION_UPGRADE: "1"
       with:
         version: ${{ inputs.version }}
         min_version: ${{ steps.request.outputs.min_version || inputs.min_version }}
@@ -92,7 +94,6 @@ runs:
         MISE_EXPERIMENTAL: "1"
         GITHUB_TOKEN: ${{ steps.app.outputs.token || inputs.token }}
         READ_TOKEN: ${{ github.token }}
-        APP_OIDC: ${{ inputs.app_client_id != '' && inputs.app_private_key == '' }}
         REBASE: ${{ steps.request.outputs.rebase }}
         CONFLICTS: ${{ steps.request.outputs.conflicts }}
         GROUPS_INPUT: ${{ inputs.groups }}
